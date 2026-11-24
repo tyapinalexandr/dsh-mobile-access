@@ -1,0 +1,50 @@
+{
+  "name": "@local/dsh-mobile-access",
+  "version": "0.1.1",
+  "private": true,
+  "description": "Publishes this DeepSeek Harness GUI on the local tailnet through tailscale serve, with a tokenized entry link and QR code in Settings",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "qr.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "README.ru.md",
+    "LICENSE",
+    "icon.svg"
+  ],
+  "icon": "./icon.svg",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "tailscale",
+    "mobile"
+  ],
+  "author": "alex",
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  }
+}

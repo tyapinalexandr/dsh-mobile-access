@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Mobile access",
+    "description": "Publishes this GUI on the machine's tailnet through tailscale serve and shows the tokenized entry link with a QR code in Settings. Runs the local tailscale CLI, adds one trusted host for the tailnet name and checks that Connection admits it; disabling it removes the serve handler again."
+  }
+}

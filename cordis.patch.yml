@@ -1,0 +1,46 @@
+# The mobile-access bundle patch.
+#
+# One row: the bundle's own plugin, which owns the `tailscale serve` handler,
+# the trusted-authority registration, the tokenized entry document and the
+# status route the Settings section reads. It deliberately does not touch the
+# shipped `connection` row: a patch on that row replaces its whole `config`, so
+# every recomposition (an install, a patch edit) reloads the transport — and a
+# synchronous config expression there blocks the host while it runs. The plugin
+# registers its authority in `ctx.connection.trustedHosts` at runtime instead,
+# and confirms with `webserver/authorize` that the grant took effect before it
+# publishes anything.
+
+- insert:
+    - id: mobile-access
+      name: '@local/dsh-mobile-access'
+
+# Pin the directory picker to its browse face.
+#
+# The shipped `directory-picker-auto` row resolves the interaction once at boot
+# from the bind host and `connection.allowsRemoteAuthorities`. On the Desktop
+# profile the trusted-host list is still empty at that moment (this bundle adds
+# the tailnet authority afterwards), so `auto` always mounted the native face:
+# its surface opens a `dialog.showOpenDialog` through the Electron
+# `__DSH_DIRECTORY_PICKER__` bridge, which only exists inside the Desktop window.
+# A phone then saw an interaction that could never finish.
+#
+# The seam carries one `ctx.directoryPicker` service, so only one face can be
+# mounted. The browse face serves every client over RPC (`directoryPicker/list`
+# and `directoryPicker/createDirectory`) and needs no host display, so pinning
+# it makes "add workspace" work on the phone and in any browser tab. The cost is
+# that the Desktop window also gets the in-app directory browser instead of the
+# native Finder dialog. Deleting these two rows restores the shipped behaviour.
+#
+# Order matters on a live recompose: the `disabled: true` patch and the browse
+# rows must reach the profile together. Swapping the live native face out while
+# the browse backend is already being created leaves `directoryPicker`
+# registered by the outgoing fiber, and the browse entry fails with a
+# duplicate-service error until the next recompose.
+- id: directory-picker
+  disabled: true
+
+- insert:
+    - id: directory-picker-browse
+      name: '@deepseek-ai/dsh-host-directory-picker-browse'
+    - id: directory-picker-browse-surface
+      name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
