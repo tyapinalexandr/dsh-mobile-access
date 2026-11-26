@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-mobile-access",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
-  "description": "Publishes this DeepSeek Harness GUI on the local tailnet through tailscale serve, with a tokenized entry link and QR code in Settings",
+  "description": "Publishes this DeepSeek Harness GUI to phones over the local network, the local tailnet through tailscale serve, and the internet through tailscale funnel, each with a tokenized link or QR code in Settings and a Google sign-in for the public one",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -14,6 +14,9 @@
   "files": [
     "index.js",
     "client.js",
+    "access.js",
+    "google.js",
+    "lan.js",
     "qr.js",
     "cordis.patch.yml",
     "locale/*.json",
@@ -23,10 +26,15 @@
     "icon.svg"
   ],
   "icon": "./icon.svg",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
     "tailscale",
+    "lan",
+    "local-network",
     "mobile"
   ],
   "author": "alex",

@@ -29,18 +29,18 @@
 # and `directoryPicker/createDirectory`) and needs no host display, so pinning
 # it makes "add workspace" work on the phone and in any browser tab. The cost is
 # that the Desktop window also gets the in-app directory browser instead of the
-# native Finder dialog. Deleting these two rows restores the shipped behaviour.
+# native Finder dialog. Deleting this row and the surface below restores the
+# shipped behaviour.
 #
-# Order matters on a live recompose: the `disabled: true` patch and the browse
-# rows must reach the profile together. Swapping the live native face out while
-# the browse backend is already being created leaves `directoryPicker`
-# registered by the outgoing fiber, and the browse entry fails with a
-# duplicate-service error until the next recompose.
+# The backend half is not a row: the plugin mounts it itself, because a patch
+# cannot wait. A group applies a patch as one `Promise.all` of creates and
+# removes, a remove disposes the outgoing fiber without awaiting it, so the
+# `directoryPicker` that fiber still owns makes the incoming backend fail with
+# a duplicate-service error — and nothing retries that entry. An effect can
+# await the outgoing fiber, so `index.js` mounts the backend there instead.
 - id: directory-picker
   disabled: true
 
 - insert:
-    - id: directory-picker-browse
-      name: '@deepseek-ai/dsh-host-directory-picker-browse'
     - id: directory-picker-browse-surface
       name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
