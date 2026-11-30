@@ -12,7 +12,9 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
-import { MENU_TTL_MS, commandPayload, botCommands, botMessages } from '../bot.js'
+import {
+  MENU_TTL_MS, botCommands, botMessages, commandPayload, renderFastMenu,
+} from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { readUpdate } from '../webhook.js'
 
@@ -1162,6 +1164,208 @@ scenario('a stale menu says so instead of selecting anything', async () => {
   assert.equal(world.controller.selections.length, 0)
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
   assert.match(String(answer.params.text), /out of date/)
+})
+
+/**
+ * Settings and LLM stubs for fast-mode scenarios.
+ *
+ * @param options - overrides for catalog, stored options and mutate behaviour.
+ */
+function fastProviderWorld (options = {}) {
+  let revision = options.revision ?? 4
+  let modelOptions = structuredClone(options.modelOptions ?? {
+    'deepseek-flash': { fast: false, context: '256k' },
+    'deepseek-pro': { context: '128k' },
+  })
+  const mutateCalls = []
+  const settings = {
+    describe: () => [{
+      ns: 'llm-deepseek',
+      revision,
+      value: {
+        liveCatalog: [
+          { id: 'deepseek-flash', hasFast: true },
+          { id: 'deepseek-pro', hasFast: false },
+        ],
+        modelOptions,
+        apiKey: 'must-not-appear-in-replies',
+      },
+    }],
+    async mutate (ns, ops, expectedRevision) {
+      mutateCalls.push({ ns, ops, expectedRevision })
+      const hook = options.onMutate?.(mutateCalls.length, ops, expectedRevision)
+      if (hook instanceof Error) throw hook
+      if (hook === 'conflict') {
+        const err = new Error('settings revision conflict')
+        err.name = 'SettingsConflictError'
+        throw err
+      }
+      const op = ops[0]
+      if (op.op === 'set' && op.path.at(-1) === 'modelOptions') modelOptions = structuredClone(op.value)
+      if (op.op === 'unset' && op.path.at(-1) === 'modelOptions') modelOptions = {}
+      revision += 1
+    },
+  }
+  const llm = {
+    listConfigurableProviders: () => [{
+      provider: 'deepseek',
+      displayName: 'DeepSeek',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [],
+    }],
+  }
+  const world = makeWorld({ services: { settings, llm, ...options.services } })
+  return { world, mutateCalls, readOptions: () => modelOptions }
+}
+
+scenario('fast mode callbacks use kind f and stay within the platform byte limit', async () => {
+  const reserved = new Set(['x', 'd', 'g', 'n', 'f'])
+  assert.equal(reserved.size, 5)
+  const menuId = 'menu.1'
+  const view = renderFastMenu({
+    entry: { provider: 'deepseek', model: { id: 'deepseek-flash', name: 'Flash' } },
+    on: false,
+    menuId,
+    messages: botMessages('en'),
+  })
+  assertCallbacksFit(view.markup.inline_keyboard)
+  for (const row of view.markup.inline_keyboard) {
+    for (const key of row) {
+      assert.match(key.callback_data, /^f:/)
+      assert.notEqual(key.callback_data.split(':')[0], 'x')
+      assert.notEqual(key.callback_data.split(':')[0], 'd')
+      assert.notEqual(key.callback_data.split(':')[0], 'g')
+      assert.notEqual(key.callback_data.split(':')[0], 'n')
+    }
+  }
+})
+
+scenario('after model and effort, fast mode can be turned on through provider settings only', async () => {
+  const { world, mutateCalls, readOptions } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const fast = lastKeyboard(world.api)[0]
+  assert.match(fast[0].callback_data, /^f:/)
+  await world.bot.handle(readUpdate(press('42', '42', fast[1].callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  assert.equal(mutateCalls[0].ns, 'llm-deepseek')
+  assert.equal(mutateCalls[0].ops.length, 1)
+  assert.equal(mutateCalls[0].ops[0].op, 'set')
+  assert.deepEqual(mutateCalls[0].ops[0].path, ['modelOptions'])
+  assert.deepEqual(mutateCalls[0].ops[0].value, {
+    'deepseek-flash': { fast: true, context: '256k' },
+    'deepseek-pro': { context: '128k' },
+  })
+  assert.deepEqual(readOptions()['deepseek-flash'].context, '256k')
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
+  assert.match(edited, /Fast mode on for: Flash$/)
+  assert.doesNotMatch(edited, /256k|apiKey|must-not-appear/)
+})
+
+scenario('turning fast off removes an empty model record and can unset the whole map', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    modelOptions: { 'deepseek-flash': { fast: true } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  assert.equal(mutateCalls[0].ops[0].op, 'unset')
+  assert.deepEqual(mutateCalls[0].ops[0].path, ['modelOptions'])
+})
+
+scenario('a revision conflict is retried once and can succeed on the second attempt', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    onMutate (attempt) {
+      if (attempt === 1) {
+        const err = new Error('settings revision conflict')
+        err.name = 'SettingsConflictError'
+        throw err
+      }
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls.length, 2)
+  assert.equal(mutateCalls[0].ops[0].op, 'set')
+  assert.equal(mutateCalls[1].ops[0].op, 'set')
+})
+
+scenario('a revision conflict retries once, then writes nothing after a second failure', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    onMutate (attempt) {
+      if (attempt <= 2) {
+        const err = new Error('settings revision conflict')
+        err.name = 'SettingsConflictError'
+        throw err
+      }
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls.length, 2)
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer.params.text), /provider settings changed or are busy/)
+  assert.match(String(answer.params.text), /settings revision conflict/)
+})
+
+scenario('a model without fast skips the extra step', async () => {
+  const { world, mutateCalls } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[1][0].callback_data)))
+  assert.equal(mutateCalls.length, 0)
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
+  assert.match(edited, /Model set: Pro$/)
+  assert.doesNotMatch(edited, /Fast/)
+})
+
+scenario('a stale, foreign or disallowed fast menu does not call mutate', async () => {
+  const { world, mutateCalls } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const data = lastKeyboard(world.api)[0][1].callback_data
+  const menuId = data.split(':')[1]
+  world.bot.menus.byId.get(menuId).at = Date.now() - MENU_TTL_MS - 1
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(mutateCalls.length, 0)
+
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const fresh = lastKeyboard(world.api)[0][1].callback_data
+  await world.bot.handle(readUpdate(press('77', '77', fresh)))
+  assert.equal(mutateCalls.length, 0)
+
+  await world.bot.handle(readUpdate(press('42', '99', fresh)))
+  assert.equal(mutateCalls.length, 0)
 })
 
 scenario('/status reports the chat, and /stop cancels a running turn', async () => {

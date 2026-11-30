@@ -552,7 +552,7 @@ Telegram redeliver the same update; the secret Telegram must present in
 | --- | --- |
 | `/new` | start a new chat |
 | `/stop` | cancel the running turn |
-| `/model` | pick a model, then its thinking level |
+| `/model` | pick a model, its thinking level when the model offers one, then fast mode when the provider offers it for that model |
 | `/status` | the chat in effect, its model and what it is doing |
 | `/chats` | list this machine's chats and switch to one |
 | `/archive` | list the archived chats; picking one restores it and switches to it |
@@ -598,7 +598,13 @@ is replaced as new text arrives; the bubble disappears on its own, and the answe
 that follows is a real message. Buttons under a message switch chats, pick a
 model, answer an approval or choose a question option; a menu remembers what its
 buttons index for thirty minutes, after which it says it is out of date instead
-of acting on a stale choice.
+of acting on a stale choice. The model menu may add a third step after the
+thinking level: when the provider's live catalog says the chosen model has fast
+mode, the bot offers **On** and **Off**. That choice is written only to the
+provider's `modelOptions` for that model id in the settings namespace the LLM
+directory names; nothing else in the profile — no API key or other fields — is
+read or changed. A revision conflict is retried once; a second failure leaves the
+settings untouched and says so in the chat.
 
 Photos and documents are sent to the model as attachments (a caption becomes the
 prompt text), staged through the same upload service the Desktop window uses. The

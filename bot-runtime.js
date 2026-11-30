@@ -38,6 +38,7 @@ import {
   renderApproval,
   renderChatList,
   renderEffortMenu,
+  renderFastMenu,
   renderGreeting,
   renderModelMenu,
   renderQuestion,
@@ -1169,6 +1170,10 @@ export class TelegramBot {
       await this.pickEffort(update.callbackId, update, id, rest[0], messages)
       return
     }
+    if (kind === 'f') {
+      await this.pickFast(update.callbackId, update, id, rest[0], messages)
+      return
+    }
     if (kind === 'x') {
       await this.onRestartChoice(update, id, rest[0], messages)
       return
@@ -1496,8 +1501,7 @@ export class TelegramBot {
     const efforts = entry.model.reasoning?.efforts ?? []
     if (efforts.length === 0) {
       const outcome = await this.select(chatId, { provider: entry.provider, model: entry.model.id }, messages)
-      await this.answerCall(callbackId, outcome.ok ? messages.modelSet : outcome.text)
-      if (outcome.ok) await this.replace(update, `${messages.modelSet}: ${entry.model.name}`)
+      await this.finishModelPick(callbackId, update, entry, { provider: entry.provider, model: entry.model.id }, outcome, messages)
       return
     }
     await this.answerCall(callbackId, undefined)
@@ -1516,13 +1520,116 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    const outcome = await this.select(
-      chatId,
-      { provider: entry.provider, model: entry.model.id, reasoningEffort: effort.id },
-      messages,
-    )
-    await this.answerCall(callbackId, outcome.ok ? messages.modelSetEffort : outcome.text)
-    if (outcome.ok) await this.replace(update, `${messages.modelSetEffort}: ${entry.model.name} · ${effort.name}`)
+    const selection = { provider: entry.provider, model: entry.model.id, reasoningEffort: effort.id }
+    const outcome = await this.select(chatId, selection, messages)
+    await this.finishModelPick(callbackId, update, entry, selection, outcome, messages, {
+      okLabel: messages.modelSetEffort,
+      okLine: `${messages.modelSetEffort}: ${entry.model.name} · ${effort.name}`,
+    })
+  }
+
+  /** Toggle fast mode for the model chosen in the fast menu. */
+  async pickFast (callbackId, update, menuId, index, messages) {
+    const menu = this.menus.get(menuId, update.chatId)
+    if (menu?.kind !== 'fast' || (index !== '0' && index !== '1')) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const on = index === '1'
+    const outcome = await this.setFast(menu.selection, on, messages)
+    await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
+    if (!outcome.ok) return
+    const label = on ? messages.fastSetOn : messages.fastSetOff
+    await this.replace(update, `${label}: ${menu.entry.model.name}`)
+  }
+
+  /**
+   * After a model is selected, either open fast mode or close the menu.
+   *
+   * @param callbackId - press to acknowledge.
+   * @param update - the callback update.
+   * @param entry - catalog row for the model.
+   * @param selection - what was written on the Session.
+   * @param outcome - result of {@link select}.
+   * @param messages - the sender's table.
+   * @param options.okLabel - short acknowledgment when fast is not offered.
+   * @param options.okLine - message text when fast is not offered.
+   */
+  async finishModelPick (callbackId, update, entry, selection, outcome, messages, options = {}) {
+    const okLabel = options.okLabel ?? messages.modelSet
+    const okLine = options.okLine ?? `${messages.modelSet}: ${entry.model.name}`
+    if (!outcome.ok) {
+      await this.answerCall(callbackId, outcome.text)
+      return
+    }
+    const fast = this.fastOf(selection)
+    if (fast?.offered === true) {
+      await this.answerCall(callbackId, undefined)
+      const menuId = this.menus.put(update.chatId, { kind: 'fast', entry, selection })
+      const view = renderFastMenu({
+        entry,
+        on: fast.on === true,
+        menuId,
+        messages,
+      })
+      await this.deliver(update.chatId, view.text, view.markup, update.messageId)
+      return
+    }
+    await this.answerCall(callbackId, okLabel)
+    await this.replace(update, okLine)
+  }
+
+  /**
+   * Write fast mode for one model through the provider settings namespace.
+   *
+   * Only `modelOptions` is touched; on a revision conflict the write is tried once more.
+   *
+   * @param selection - `{ provider, model }`.
+   * @param on - whether fast mode should be on.
+   * @param messages - the sender's table.
+   * @returns `{ ok, text? }`.
+   */
+  async setFast (selection, on, messages) {
+    const settings = this.lookup('settings')
+    const llm = this.lookup('llm')
+    if (settings === undefined || llm === undefined
+      || typeof settings.describe !== 'function' || typeof settings.mutate !== 'function'
+      || typeof llm.listConfigurableProviders !== 'function') {
+      return { ok: false, text: messages.fastFailed }
+    }
+    const entry = llm.listConfigurableProviders().find((candidate) => candidate?.provider === selection.provider)
+    if (entry === undefined) return { ok: false, text: messages.fastFailed }
+    const writeOnce = async () => {
+      const rows = settings.describe({ redactSecrets: true })
+      const row = (Array.isArray(rows) ? rows : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      if (row === undefined) throw new Error('provider settings are unreadable')
+      const config = pathOf(row?.value, entry.settingsPath)
+      if (config === null || typeof config !== 'object') throw new Error('provider settings are unreadable')
+      const current = config.modelOptions
+      const sparse = sparseModelOptions(
+        current !== null && typeof current === 'object' ? current : {},
+        selection.model,
+        on,
+      )
+      const modelOptionsPath = [...entry.settingsPath, 'modelOptions']
+      const op = Object.keys(sparse).length === 0
+        ? { op: 'unset', path: modelOptionsPath }
+        : { op: 'set', path: modelOptionsPath, value: sparse }
+      await settings.mutate(entry.settingsNs, [op], row.revision)
+      return { ok: true }
+    }
+    try {
+      return await writeOnce()
+    } catch (cause) {
+      if (!settingsConflict(cause)) {
+        return { ok: false, text: `${messages.fastFailed}: ${firstLine(cause)}` }
+      }
+      try {
+        return await writeOnce()
+      } catch (again) {
+        return { ok: false, text: `${messages.fastRefused}: ${firstLine(again)}` }
+      }
+    }
   }
 
   /**
@@ -2611,6 +2718,47 @@ function reasoningOf (reasoning, selection) {
     effort,
     ...typeof row?.name === 'string' && row.name !== '' ? { effortName: row.name } : {},
   }
+}
+
+/**
+ * Build a sparse `modelOptions` object after toggling fast mode on one model.
+ *
+ * Other models and non-fast fields on the chosen model are left unchanged; an
+ * empty per-model record is removed, and an empty map is returned for unset.
+ *
+ * @param current - stored `modelOptions`, when present.
+ * @param modelId - model whose fast flag changes.
+ * @param on - whether fast mode should be on.
+ * @returns the next sparse object.
+ */
+function sparseModelOptions (current, modelId, on) {
+  const next = {}
+  for (const [id, options] of Object.entries(current)) {
+    if (options !== null && typeof options === 'object') next[id] = { ...options }
+  }
+  if (on === true) {
+    next[modelId] = { ...(next[modelId] ?? {}), fast: true }
+    return next
+  }
+  const prior = next[modelId]
+  if (prior === undefined) return next
+  const { fast, ...rest } = prior
+  void fast
+  if (Object.keys(rest).length === 0) delete next[modelId]
+  else next[modelId] = rest
+  return next
+}
+
+/**
+ * Whether a settings write failed because the expected revision was stale.
+ *
+ * @param cause - the thrown value.
+ * @returns true when one re-read and retry is appropriate.
+ */
+function settingsConflict (cause) {
+  if (cause !== null && typeof cause === 'object' && (cause).name === 'SettingsConflictError') return true
+  const message = cause instanceof Error ? cause.message : String(cause)
+  return /revision|conflict/i.test(message)
 }
 
 /**
