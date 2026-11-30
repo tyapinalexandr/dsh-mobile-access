@@ -9,6 +9,7 @@
 //   node test/bot.mjs
 
 import assert from 'node:assert/strict'
+import { homedir } from 'node:os'
 
 import { CHAT_RECORD, createTelegramBot } from '../bot-runtime.js'
 import { commandPayload, botMessages } from '../bot.js'
@@ -1287,7 +1288,7 @@ scenario('a mirrored prompt and its answer are headed differently, with all five
   const world = makeWorld({
     echo: true,
     projectionValues: {
-      workingDirectory: '/Users/alex/projects/demo',
+      workingDirectory: `${homedir()}/projects/demo`,
       contextPressure: { contextWindow: 200000 },
     },
     services: {
