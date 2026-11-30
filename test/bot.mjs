@@ -2146,6 +2146,26 @@ scenario('a restart note from this process is not announced as a return', async 
   again()
 })
 
+scenario('an accepted restart can be asked again once its note has expired', async () => {
+  const restart = fakeRestart()
+  const world = makeWorld({ services: { appRestart: restart } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  await world.bot.handle(readUpdate(press('42', '42', restartButton(world.api))))
+  assert.equal(restart.calls.length, 1)
+  assert.equal(world.bot.restartInFlight, true, 'an accepted restart stays in flight while its note is fresh')
+
+  // The helper did not exit this process. The note is now older than the ten
+  // minutes the bot keeps it; the clock itself is not waited on.
+  world.records.get(RESTART_NOTICE_RECORD).payload.at = Date.now() - RESTART_NOTICE_TTL_MS - 1
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const again = restartButton(world.api)
+  assert.ok(again !== undefined, 'a fresh confirmation is offered')
+  await world.bot.handle(readUpdate(press('42', '42', again)))
+  assert.equal(restart.calls.length, 2, 'the expired note lets another restart run')
+})
+
 scenario('a restart notice older than ten minutes is deleted and not sent', async () => {
   const world = makeWorld()
   world.records.set(RESTART_NOTICE_RECORD, {

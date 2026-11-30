@@ -1267,7 +1267,9 @@ export class TelegramBot {
       return
     }
     // Accepted. The flag stays set and the note stays stored: the process is
-    // about to exit, and a later refusal must not erase this note.
+    // about to exit, and a later refusal must not erase this note. If this
+    // process is still here when the note expires, dropping the note also
+    // drops the flag, so another /restart can run.
   }
 
   /**
@@ -1349,6 +1351,10 @@ export class TelegramBot {
       if (notice === undefined) return
       if (Date.now() - notice.at > RESTART_NOTICE_TTL_MS) {
         await this.clearPendingNotice()
+        // The helper did not leave this process. The note was the only record
+        // that a restart was underway, and it has expired, so /restart may be
+        // asked again instead of answering "Перезапускаю…" forever.
+        this.restartInFlight = false
         return
       }
       // The bot can be started again inside the process that wrote the note,
