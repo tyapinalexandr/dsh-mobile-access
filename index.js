@@ -113,7 +113,7 @@
  * @module @local/dsh-mobile-access
  */
 
-import { execFile } from 'node:child_process'
+import childProcess from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { promisify } from 'node:util'
@@ -191,7 +191,47 @@ export const name = 'mobile-access'
  */
 export const inject = ['webServer', 'connection', 'connection.authentication', 'credentials', 'loader']
 
-const execFileAsync = promisify(execFile)
+/**
+ * Run one external command the way `promisify(execFile)` does.
+ *
+ * The function is read from `node:child_process` on each call. Production
+ * never replaces that export, so this is `execFile`, the same call as before.
+ * A test replaces it before `apply` and can then prove the real Tailscale
+ * binary was not spawned: a binding captured at import time would ignore the
+ * replacement, and a machine with Tailscale installed would publish for real.
+ *
+ * @param file - executable.
+ * @param args - arguments.
+ * @param options - `execFile` options.
+ * @returns `{ stdout, stderr }`.
+ */
+export function runCli (file, args, options) {
+  return promisify(childProcess.execFile)(file, args, options)
+}
+
+const execFileAsync = runCli
+
+/**
+ * Test double for the Tailscale CLI, when a test has installed one.
+ *
+ * Absent in production, so every publication command stays on `execFile`.
+ * @type {((file: string, args: readonly string[], options: object) => Promise<{ stdout?: string }>) | undefined}
+ */
+let tailscaleCommandOverride
+
+/**
+ * Install the Tailscale CLI runner tests use.
+ *
+ * Cordis calls `apply(ctx, config)`, and that second argument is the plugin
+ * config, so the runner cannot live there. Production never calls this; the
+ * publication then uses `execFile`, as before. Pass nothing to restore that.
+ *
+ * @param runner - `(file, args, options) => Promise<{ stdout }>`, the same
+ *   shape as promisified `execFile`, or `undefined` to use the real CLI again.
+ */
+export function setTailscaleCommand (runner) {
+  tailscaleCommandOverride = typeof runner === 'function' ? runner : undefined
+}
 
 /** HTTPS port `tailscale serve` publishes on the tailnet. */
 const HTTPS_PORT = Number.parseInt(process.env.DSH_MOBILE_HTTPS_PORT ?? '8443', 10)
@@ -790,10 +830,11 @@ function resolveCli () {
 /**
  * Read this node's tailnet DNS name.
  * @param cli - Tailscale CLI path.
+ * @param runCommand - runs the CLI. Production passes `execFile`.
  * @returns the fully qualified name without the trailing dot, or an empty string when absent.
  */
-async function readTailnetName (cli) {
-  const { stdout } = await execFileAsync(cli, ['status', '--json'], EXEC_OPTIONS)
+async function readTailnetName (cli, runCommand) {
+  const { stdout } = await runCommand(cli, ['status', '--json'], EXEC_OPTIONS)
   const status = JSON.parse(stdout)
   const raw = String(status?.Self?.DNSName ?? '')
   return raw.endsWith('.') ? raw.slice(0, -1) : raw
@@ -950,9 +991,10 @@ function tokenizedEntryUrl (ctx, baseUrl) {
  * Point the tailnet HTTPS port at the local listener.
  * @param cli - Tailscale CLI path.
  * @param target - local origin with the listening port, for example `http://127.0.0.1:51234`.
+ * @param runCommand - runs the CLI. Production passes `execFile`.
  */
-async function publishServe (cli, target) {
-  await execFileAsync(
+async function publishServe (cli, target, runCommand) {
+  await runCommand(
     cli,
     ['serve', '--bg', '--yes', `--https=${String(HTTPS_PORT)}`, target],
     EXEC_OPTIONS,
@@ -963,10 +1005,11 @@ async function publishServe (cli, target) {
  * Drop our handler for the tailnet HTTPS port. A missing handler exits non-zero
  * with "handler does not exist", which is already the desired end state.
  * @param cli - Tailscale CLI path.
+ * @param runCommand - runs the CLI. Production passes `execFile`.
  */
-async function withdrawServe (cli) {
+async function withdrawServe (cli, runCommand) {
   try {
-    await execFileAsync(cli, ['serve', `--https=${String(HTTPS_PORT)}`, 'off'], EXEC_OPTIONS)
+    await runCommand(cli, ['serve', `--https=${String(HTTPS_PORT)}`, 'off'], EXEC_OPTIONS)
   } catch {
     // Nothing was published, or another process already removed it.
   }
@@ -981,10 +1024,11 @@ async function withdrawServe (cli) {
  * the public half is really up rather than assumed.
  *
  * @param cli - Tailscale CLI path.
+ * @param runCommand - runs the CLI. Production passes `execFile`.
  * @returns the funnelled authorities, empty when the field is absent.
  */
-async function funnelledAuthorities (cli) {
-  const { stdout } = await execFileAsync(cli, ['serve', 'status', '--json'], EXEC_OPTIONS)
+async function funnelledAuthorities (cli, runCommand) {
+  const { stdout } = await runCommand(cli, ['serve', 'status', '--json'], EXEC_OPTIONS)
   const status = JSON.parse(stdout)
   const allowed = status?.AllowFunnel
   if (allowed === null || typeof allowed !== 'object') return []
@@ -1002,9 +1046,10 @@ async function funnelledAuthorities (cli) {
  *
  * @param cli - Tailscale CLI path.
  * @param target - local origin to forward to, the same one `serve` uses.
+ * @param runCommand - runs the CLI. Production passes `execFile`.
  */
-async function publishFunnel (cli, target) {
-  await execFileAsync(
+async function publishFunnel (cli, target, runCommand) {
+  await runCommand(
     cli,
     ['funnel', '--bg', '--yes', `--https=${String(HTTPS_PORT)}`, target],
     EXEC_OPTIONS,
@@ -1014,10 +1059,11 @@ async function publishFunnel (cli, target) {
 /**
  * Stop funnelling our port, leaving the tailnet handler alone.
  * @param cli - Tailscale CLI path.
+ * @param runCommand - runs the CLI. Production passes `execFile`.
  */
-async function withdrawFunnel (cli) {
+async function withdrawFunnel (cli, runCommand) {
   try {
-    await execFileAsync(cli, ['funnel', `--https=${String(HTTPS_PORT)}`, 'off'], EXEC_OPTIONS)
+    await runCommand(cli, ['funnel', `--https=${String(HTTPS_PORT)}`, 'off'], EXEC_OPTIONS)
   } catch {
     // The port was not funnelled; that is the desired end state.
   }
@@ -1848,9 +1894,19 @@ function firstLine (cause) {
  * and the Settings route.
  *
  * @param ctx - host Cordis context with `webServer`, `connection`,
- *   `credentials` and `loader`.
+ *   `credentials` and `loader`. Cordis also passes the plugin config as a
+ *   second argument; it is not read here.
  */
 export async function apply (ctx) {
+  /**
+   * How one Tailscale CLI invocation is run.
+   *
+   * One runner for `status`, `serve` and `funnel`. The default is `execFile`:
+   * a missing CLI still fails the publication instead of inventing a tailnet
+   * name. A test may have installed another runner with `setTailscaleCommand`.
+   */
+  const runCommand = tailscaleCommandOverride ?? execFileAsync
+
   /**
    * Secret that signs this plugin's own cookies.
    *
@@ -2025,9 +2081,9 @@ export async function apply (ctx) {
     try {
       // Read before writing: on the steady path this is one short CLI call, and
       // it catches a Funnel another `serve` invocation silently downgraded.
-      if (!(await funnelledAuthorities(cli)).includes(authority)) {
-        await publishFunnel(cli, target)
-        if (!(await funnelledAuthorities(cli)).includes(authority)) {
+      if (!(await funnelledAuthorities(cli, runCommand)).includes(authority)) {
+        await publishFunnel(cli, target, runCommand)
+        if (!(await funnelledAuthorities(cli, runCommand)).includes(authority)) {
           throw new Error(`Tailscale reports ${authority} as tailnet-only after enabling Funnel for it.`)
         }
       }
@@ -2053,7 +2109,7 @@ export async function apply (ctx) {
     const cli = resolveCli()
     let dns
     try {
-      dns = await readTailnetName(cli)
+      dns = await readTailnetName(cli, runCommand)
     } catch (cause) {
       return markFailed(view, cause)
     }
@@ -2090,7 +2146,7 @@ export async function apply (ctx) {
       ), authority)
     }
     try {
-      await publishServe(cli, target)
+      await publishServe(cli, target, runCommand)
     } catch (cause) {
       return markFailed(view, cause, authority)
     }
@@ -4533,7 +4589,7 @@ export async function apply (ctx) {
       // The public half is withdrawn explicitly: this plugin turned Funnel on, so
       // it turns it off rather than leaving a machine reachable from the internet
       // after the plugin is gone.
-      return Promise.all([dropped, cleared, withdrawFunnel(cli), withdrawServe(cli)])
+      return Promise.all([dropped, cleared, withdrawFunnel(cli, runCommand), withdrawServe(cli, runCommand)])
     }
   }, 'mobile-access: publication lifecycle')
 
