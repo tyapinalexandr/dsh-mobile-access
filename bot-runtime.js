@@ -204,6 +204,10 @@ export class TelegramBot {
     this.bindingAttempts = 0
     this.announcedFor = ''
     this.started = false
+    // Set synchronously when a confirmation is accepted, and left set when the
+    // service accepts the restart. A second press must not call `restart` again
+    // and must not delete the note the accepted request stored.
+    this.restartInFlight = false
     // The last model catalog read for a header, with the moment it was read: a
     // turn draws two headers, and the second must not interrogate the provider again.
     this.headerCatalog = { at: 0, groups: [] }
@@ -1206,19 +1210,33 @@ export class TelegramBot {
       await this.answerCall(update.callbackId, messages.menuStale)
       return
     }
+    // Consume before the first await. A second tap of this button is handled
+    // only once this function yields, and by then the record is gone, so it
+    // cannot start another restart or delete the note this one is about to store.
+    this.menus.take(menuId, update.chatId)
+    if (this.restartInFlight === true) {
+      await this.answerCall(update.callbackId, messages.restarting)
+      return
+    }
+    this.restartInFlight = true
     await this.answerCall(update.callbackId, undefined)
+    // The button stays on the message until the keyboard is dropped. The record
+    // is already gone, so a tap that lands before this edit still cannot restart.
+    await this.editPlain(update.chatId, update.messageId, messages.restartAsk, null)
     await this.say(update.chatId, messages.restarting)
     try {
       await this.writePendingNotice(update.chatId)
     } catch (cause) {
       // No note was stored, so there is nothing to delete. Restarting anyway
       // would quit the app with no way to say it came back.
+      this.restartInFlight = false
       this.warn(`could not remember the restart notice: ${firstLine(cause)}`)
       await this.say(update.chatId, `${messages.restartFailed}: ${firstLine(cause)}`)
       return
     }
     const service = this.lookup('appRestart')
     if (service === undefined || typeof service.restart !== 'function') {
+      this.restartInFlight = false
       await this.clearPendingNotice()
       await this.say(update.chatId, messages.restartUnavailable.replace('{reason}', messages.restartNoService))
       return
@@ -1229,17 +1247,22 @@ export class TelegramBot {
     } catch (cause) {
       // The process is still up. Leaving the note would make the next start
       // say the app came back, which it did not.
+      this.restartInFlight = false
       await this.clearPendingNotice()
       await this.say(update.chatId, `${messages.restartFailed}: ${firstLine(cause)}`)
       return
     }
     if (result?.ok !== true) {
+      this.restartInFlight = false
       await this.clearPendingNotice()
       const text = typeof result?.text === 'string' && result.text.trim() !== ''
         ? result.text
         : messages.restartFailed
       await this.say(update.chatId, text)
+      return
     }
+    // Accepted. The flag stays set and the note stays stored: the process is
+    // about to exit, and a later refusal must not erase this note.
   }
 
   /**

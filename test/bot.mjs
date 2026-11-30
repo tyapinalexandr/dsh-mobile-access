@@ -1988,6 +1988,55 @@ scenario('a failed restart drops the notice, so the next start does not say the 
   }
 })
 
+scenario('a second confirmation does not restart again or erase the note of the first', async () => {
+  const restart = fakeRestart()
+  const world = makeWorld({ services: { appRestart: restart } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const data = restartButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(restart.calls.length, 1)
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), true)
+  assert.equal(world.bot.menus.get(data.split(':')[1], '42'), undefined, 'the confirmation is consumed')
+
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(restart.calls.length, 1, 'the same button does not restart again')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), true, 'the note of the accepted restart stays')
+  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text, /out of date/)
+
+  // A second menu, pressed while the first restart is still in flight. The
+  // service would refuse it ("already underway") and that refusal must not
+  // delete the note the first request stored.
+  const again = fakeRestart()
+  const second = makeWorld({ services: { appRestart: again } })
+  const original = again.restart
+  let nested = false
+  again.restart = async (request) => {
+    if (nested === false) {
+      nested = true
+      const outcome = await original(request)
+      // The first request is still in flight from the handler's point of view.
+      // A second confirmation here is what used to start another restart and,
+      // when that one was refused, delete the note the first one had stored.
+      await second.bot.handle(readUpdate(press('42', '42', other)))
+      return outcome
+    }
+    return { ok: false, text: 'A restart is already in progress.' }
+  }
+  second.bot.start()
+  await flush()
+  await second.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const first = restartButton(second.api)
+  await second.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const other = restartButton(second.api)
+  assert.notEqual(first, other)
+  await second.bot.handle(readUpdate(press('42', '42', first)))
+  assert.equal(again.calls.length, 1, 'the in-flight restart is the only call')
+  assert.equal(second.records.has(RESTART_NOTICE_RECORD), true)
+  assert.equal(sentTexts(second.api).some((text) => text.includes('already')), false)
+})
+
 scenario('a restart notice older than ten minutes is deleted and not sent', async () => {
   const world = makeWorld()
   world.records.set(RESTART_NOTICE_RECORD, {

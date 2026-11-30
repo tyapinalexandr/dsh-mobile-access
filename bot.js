@@ -1062,6 +1062,24 @@ export class MenuStore {
     return entry.value
   }
 
+  /**
+   * Read one menu and forget it.
+   *
+   * `get` leaves the record, which is what a list wants: the same menu is
+   * pressed again to pick a different row. A confirmation must not stay
+   * pressable, and the forget has to happen before the caller awaits anything,
+   * because the next update is handled only after the first await.
+   *
+   * @param id - menu id from a callback payload.
+   * @param chatId - chat that pressed the button.
+   * @returns the value, or undefined when the menu is gone or belongs elsewhere.
+   */
+  take (id, chatId) {
+    const value = this.get(id, chatId)
+    if (value !== undefined) this.byId.delete(id)
+    return value
+  }
+
   /** Drop expired menus, then the oldest ones above the cap, for one chat. */
   sweep (chatId) {
     const at = this.now()
