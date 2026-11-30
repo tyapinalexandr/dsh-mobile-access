@@ -494,8 +494,110 @@ export class TelegramBot {
       case 'status': return this.showStatus(chatId, messages)
       case 'stop': return this.stopTurn(chatId, messages)
       case 'restart': return this.askRestart(chatId, messages)
+      case 's1probe': return this.s1ColdSessionProbe(command, update, messages)
       default: return this.greeting(chatId, messages)
     }
+  }
+
+  /**
+   * Spike S1 — try preset writes on a cold Session (hidden command, not in the menu).
+   *
+   * Reads `modelSelection.next`, attempts `permissionPresets.setPreset`, wakes the
+   * Session with `sessionController.selectModel` when the preset service reports
+   * no live Session, then retries. If `setPreset` still fails, runs `/permission`
+   * through `commands.execute` on the Agent attached after the wake-up call.
+   *
+   * @param command - `parseCommand` result; `rest` is the preset name.
+   * @param update - the message carrying the command.
+   * @param messages - the sender's table.
+   */
+  async s1ColdSessionProbe (command, update, messages) {
+    const chatId = update.chatId
+    if (!(await this.allowed(update.userId))) {
+      await this.say(chatId, messages.denied)
+      return
+    }
+    const preset = command.rest.trim()
+    if (preset === '') {
+      await this.say(chatId, 's1probe: preset required')
+      return
+    }
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.startNoChats)
+      return
+    }
+    const permissionPresets = this.lookup('permissionPresets')
+    if (permissionPresets === undefined || typeof permissionPresets.setPreset !== 'function') {
+      await this.say(chatId, 's1probe: permissionPresets unavailable')
+      return
+    }
+    const report = {
+      preset,
+      sessionId: String(sessionId),
+      selectionBefore: null,
+      selectionAfter: null,
+      currentValue: undefined,
+      path: undefined,
+      error: undefined,
+    }
+    try {
+      const valuesBefore = await this.projectionValues(sessionId)
+      report.selectionBefore = modelSelectionOf(valuesBefore?.modelSelection?.next) ?? null
+      let path
+      let currentValue
+      try {
+        const settled = permissionPresets.setPreset({ sessionId, preset })
+        currentValue = settled?.currentValue
+        path = 'direct-setPreset'
+      } catch (cause) {
+        if (!isNoLiveSessionError(cause)) throw cause
+        const selection = modelSelectionOf((await this.projectionValues(sessionId))?.modelSelection?.next)
+        if (selection === undefined) {
+          throw new Error('s1probe: no model selection to restore the session')
+        }
+        await this.ctx.sessionController.selectModel({ sessionId, ...selection })
+        try {
+          const settled = permissionPresets.setPreset({ sessionId, preset })
+          currentValue = settled?.currentValue
+          path = 'selectModel-then-setPreset'
+        } catch (retryCause) {
+          const commands = this.lookup('commands')
+          const agents = this.lookup('agents')
+          if (commands === undefined || typeof commands.execute !== 'function'
+            || agents === undefined || typeof agents.get !== 'function') {
+            throw retryCause
+          }
+          const agent = agents.get(sessionId)
+          if (agent === undefined) throw retryCause
+          const execution = await commands.execute(
+            agent,
+            `/permission ${preset}`,
+            [],
+            AbortSignal.timeout(READ_TIMEOUT_MS),
+          )
+          if (execution === undefined) {
+            throw new Error('s1probe: /permission command not registered')
+          }
+          if (execution.result?.kind === 'error') {
+            throw new Error(typeof execution.result.text === 'string' ? execution.result.text : 's1probe: command failed')
+          }
+          const afterCommand = await this.projectionValues(sessionId)
+          currentValue = typeof afterCommand?.permissions?.currentValue === 'string'
+            ? afterCommand.permissions.currentValue
+            : preset
+          path = 'selectModel-then-command'
+        }
+      }
+      const valuesAfter = await this.projectionValues(sessionId)
+      report.selectionAfter = modelSelectionOf(valuesAfter?.modelSelection?.next) ?? null
+      report.currentValue = currentValue
+      report.path = path
+    } catch (cause) {
+      report.error = firstLine(cause)
+      report.path = report.path ?? 'failed'
+    }
+    await this.say(chatId, formatS1ProbeReport(report))
   }
 
   /** Send the greeting, with the buttons that need no typing. */
@@ -2555,6 +2657,37 @@ function modelSelectionOf (value) {
   if (typeof value.model !== 'string' || value.model === '') return undefined
   return value
 }
+
+/**
+ * Whether a Host error is the permission preset refusal for a cold Session.
+ *
+ * @param cause - thrown by `permissionPresets.setPreset`.
+ * @returns true when the Session must be resumed first.
+ */
+function isNoLiveSessionError (cause) {
+  return firstLine(cause).toLowerCase().includes('no live session')
+}
+
+/**
+ * JSON for `/s1probe`; only probe fields, never credentials from the runtime.
+ *
+ * @param report - fields gathered by {@link TelegramBot.s1ColdSessionProbe}.
+ * @returns one line safe to paste into Telegram.
+ */
+function formatS1ProbeReport (report) {
+  const payload = {
+    preset: report.preset,
+    sessionId: report.sessionId,
+    selectionBefore: report.selectionBefore,
+    selectionAfter: report.selectionAfter,
+    currentValue: report.currentValue,
+    path: report.path,
+    ...(report.error === undefined ? {} : { error: report.error }),
+  }
+  return JSON.stringify(payload)
+}
+
+export { formatS1ProbeReport, isNoLiveSessionError }
 
 /**
  * The working directory a Session reports, when it reports one.

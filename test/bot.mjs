@@ -11,7 +11,14 @@
 import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 
-import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
+import {
+  CHAT_RECORD,
+  RESTART_NOTICE_RECORD,
+  RESTART_NOTICE_TTL_MS,
+  createTelegramBot,
+  formatS1ProbeReport,
+  isNoLiveSessionError,
+} from '../bot-runtime.js'
 import { MENU_TTL_MS, commandPayload, botCommands, botMessages } from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { readUpdate } from '../webhook.js'
@@ -2464,6 +2471,136 @@ scenario('a restart notice older than ten minutes is deleted and not sent', asyn
   await flush()
   assert.equal(world.api.some((call) => call.method === 'sendMessage'), false, 'an old note sends nothing')
   assert.equal(world.records.has(RESTART_NOTICE_RECORD), false, 'an old note is deleted')
+})
+
+scenario('/s1probe is hidden from the published command menu', async () => {
+  assert.equal(botCommands().includes('s1probe'), false)
+  assert.equal(commandPayload(botMessages('en')).some((entry) => entry.command === 's1probe'), false)
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  for (const call of world.api.filter((entry) => entry.method === 'setMyCommands')) {
+    assert.equal((call.params.commands ?? []).some((entry) => entry.command === 's1probe'), false)
+  }
+})
+
+scenario('a stranger running /s1probe is refused like any other command', async () => {
+  const presets = { calls: [], setPreset () { this.calls.push(1); return { currentValue: 'read-only' } } }
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  world.bot.bindings.set('999', 's1')
+  await world.bot.handle(readUpdate(message('999', '999', '/s1probe read-only')))
+  assert.match(sentTexts(world.api).at(-1), /only answers its owner/)
+  assert.equal(presets.calls.length, 0)
+})
+
+scenario('/s1probe wakes a cold session then writes the preset', async () => {
+  let live = false
+  const presets = {
+    calls: [],
+    setPreset ({ sessionId, preset }) {
+      this.calls.push({ sessionId, preset, live })
+      if (!live) throw new Error(`permission: no live session "${sessionId}"`)
+      return { currentValue: preset }
+    },
+  }
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  const select = world.controller.selectModel.bind(world.controller)
+  world.controller.selectModel = async (request) => {
+    await select(request)
+    live = true
+  }
+  world.bot.start()
+  await flush()
+  world.bot.bindings.set('42', 's1')
+  await world.bot.handle(readUpdate(message('42', '42', '/s1probe read-only')))
+  const report = JSON.parse(sentTexts(world.api).at(-1))
+  assert.equal(report.path, 'selectModel-then-setPreset')
+  assert.equal(report.currentValue, 'read-only')
+  assert.deepEqual(report.selectionBefore, world.controller.selection)
+  assert.deepEqual(report.selectionAfter, world.controller.selection)
+  assert.equal(presets.calls.length, 2)
+  assert.equal(world.controller.selections.length, 1)
+})
+
+scenario('/s1probe falls back to /permission when setPreset stays cold', async () => {
+  const presets = {
+    setPreset ({ sessionId }) {
+      throw new Error(`permission: no live session "${sessionId}"`)
+    },
+  }
+  const commandCalls = []
+  const agent = { id: 's1', session: { id: 's1' } }
+  const world = makeWorld({
+    services: {
+      permissionPresets: presets,
+      agents: { get: (id) => (id === 's1' ? agent : undefined) },
+      commands: {
+        execute (picked, line) {
+          commandCalls.push({ agent: picked.id, line })
+          return { commandId: 'cmd-test-1', result: { kind: 'success', text: 'preset read-only' } }
+        },
+      },
+    },
+    projectionValues: { permissions: { currentValue: 'read-only' } },
+  })
+  world.bot.start()
+  await flush()
+  world.bot.bindings.set('42', 's1')
+  await world.bot.handle(readUpdate(message('42', '42', '/s1probe read-only')))
+  const report = JSON.parse(sentTexts(world.api).at(-1))
+  assert.equal(report.path, 'selectModel-then-command')
+  assert.equal(report.currentValue, 'read-only')
+  assert.equal(commandCalls.length, 1)
+  assert.equal(commandCalls[0].line, '/permission read-only')
+})
+
+scenario('/s1probe JSON never carries bot credentials', async () => {
+  const presets = {
+    setPreset ({ preset }) {
+      return { currentValue: preset }
+    },
+  }
+  const world = makeWorld({ services: { permissionPresets: presets }, token: TOKEN })
+  world.bot.start()
+  await flush()
+  world.bot.bindings.set('42', 's1')
+  await world.bot.handle(readUpdate(message('42', '42', '/s1probe workspace-write')))
+  const body = sentTexts(world.api).at(-1)
+  assert.doesNotMatch(body, /424242|TEST-TOKEN|apiKey|secret/i)
+  const report = JSON.parse(body)
+  assert.deepEqual(Object.keys(report).sort(), [
+    'currentValue', 'path', 'preset', 'selectionAfter', 'selectionBefore', 'sessionId',
+  ])
+  assert.equal(report.path, 'direct-setPreset')
+})
+
+scenario('formatS1ProbeReport keeps only probe fields', () => {
+  const line = formatS1ProbeReport({
+    preset: 'read-only',
+    sessionId: 's1',
+    selectionBefore: { provider: 'deepseek', model: 'flash' },
+    selectionAfter: { provider: 'deepseek', model: 'flash' },
+    currentValue: 'read-only',
+    path: 'direct-setPreset',
+    token: 'leaked',
+    apiKey: 'nope',
+  })
+  assert.doesNotMatch(line, /leaked|nope/i)
+  assert.deepEqual(JSON.parse(line), {
+    preset: 'read-only',
+    sessionId: 's1',
+    selectionBefore: { provider: 'deepseek', model: 'flash' },
+    selectionAfter: { provider: 'deepseek', model: 'flash' },
+    currentValue: 'read-only',
+    path: 'direct-setPreset',
+  })
+})
+
+scenario('isNoLiveSessionError recognises the permission service refusal', () => {
+  assert.equal(isNoLiveSessionError(new Error('permission: no live session "s1"')), true)
+  assert.equal(isNoLiveSessionError(new Error('permission: unknown preset')), false)
 })
 
 let failed = 0
