@@ -308,6 +308,10 @@ export class TelegramBot {
    * @param update - a classified update from `readUpdate`.
    */
   async handle (update) {
+    // A start that could not reach Telegram leaves the note. The next update
+    // is the retry: waiting for another process start would usually outlive
+    // the ten-minute note.
+    await this.deliverPendingNotice()
     // Before the update is acted on, so a service that just became available
     // is already in the menu the client shows for this chat.
     await this.announce()
@@ -1325,7 +1329,19 @@ export class TelegramBot {
    * sent. The bindings are read first so the message uses the language that
    * chat last wrote in, which lives in the same store.
    */
-  async deliverPendingNotice () {
+  deliverPendingNotice () {
+    // start() does not await this, and the first update can arrive while that
+    // attempt is still in flight. One run at a time, so the chat is not told
+    // twice that the app is back.
+    if (this.deliveringNotice !== undefined) return this.deliveringNotice
+    const run = this.deliverPendingNoticeOnce().finally(() => {
+      if (this.deliveringNotice === run) this.deliveringNotice = undefined
+    })
+    this.deliveringNotice = run
+    return run
+  }
+
+  async deliverPendingNoticeOnce () {
     try {
       await this.loadBindings()
       const notice = await this.readPendingNotice()
@@ -1340,7 +1356,7 @@ export class TelegramBot {
       if (notice.pid === process.pid) return
       const messages = botMessages(this.locales.get(notice.chatId) ?? '')
       const sent = await this.say(notice.chatId, messages.restartOnline)
-      // A chat that could not be reached keeps the note, so the next start
+      // A chat that could not be reached keeps the note, so the next attempt
       // tries again. Deleting it here would lose the only copy.
       if (sent?.ok === true) await this.clearPendingNotice()
     } catch (cause) {

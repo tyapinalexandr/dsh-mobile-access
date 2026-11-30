@@ -2057,6 +2057,31 @@ scenario('a second confirmation does not restart again or erase the note of the 
   assert.equal(sentTexts(second.api).some((text) => text.includes('already')), false)
 })
 
+scenario('a restart notice the start could not send is delivered on the next update', async () => {
+  const world = makeWorld({ fail: { sendMessage: { description: 'network down' } } })
+  world.records.set(RESTART_NOTICE_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chatId: '42', at: Date.now(), pid: process.pid + 1 },
+  })
+  world.bot.start()
+  await flush()
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), true, 'a failed send keeps the note')
+  assert.equal(world.api.some((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH is back online'), true, 'the start did try')
+
+  world.api.refuse.delete('sendMessage')
+  const mark = world.api.length
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  const later = world.api.slice(mark).filter((call) => call.method === 'sendMessage')
+  assert.equal(later.some((call) => call.params.text === 'DSH is back online'), true,
+    'the next update delivers the note')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
+  const after = world.api.length
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.equal(world.api.slice(after).some((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH is back online'), false, 'a delivered note is not sent again')
+})
+
 scenario('a restart note from this process is not announced as a return', async () => {
   const restart = fakeRestart()
   const world = makeWorld({ services: { appRestart: restart } })
