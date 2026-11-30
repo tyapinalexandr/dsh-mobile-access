@@ -12,8 +12,8 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
-import { commandPayload, botCommands, botMessages } from '../bot.js'
-import { MAX_MESSAGE_LENGTH } from '../telegram.js'
+import { MENU_TTL_MS, commandPayload, botCommands, botMessages } from '../bot.js'
+import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { readUpdate } from '../webhook.js'
 
 // Deliberately synthetic: every Bot API call in this file goes to a stub, and a
@@ -278,6 +278,22 @@ function press (chatId, fromId, data) {
   }
 }
 
+/**
+ * Append real chats, so a scenario can build a list longer than one page.
+ *
+ * @param world - a {@link makeWorld} result.
+ * @param count - how many titled chats to add after the ones already there.
+ */
+function addChats (world, count) {
+  for (let i = 0; i < count; i += 1) {
+    world.controller.sessions.push({
+      sessionId: `extra-${String(i)}`,
+      origin: 'main',
+      projections: { values: { title: `Chat ${String(i)}` } },
+    })
+  }
+}
+
 /** The inline keyboard of the most recent message the bot sent. */
 function lastKeyboard (api) {
   for (let i = api.length - 1; i >= 0; i -= 1) {
@@ -342,6 +358,16 @@ function bodyOf (text) {
   const value = String(text ?? '')
   const at = value.indexOf('\n\n')
   return at === -1 ? value : value.slice(at + 2)
+}
+
+/** Every button payload has to fit the platform's 64 bytes. */
+function assertCallbacksFit (rows) {
+  for (const row of rows) {
+    for (const key of row) {
+      const bytes = Buffer.byteLength(key.callback_data, 'utf8')
+      assert.ok(bytes <= MAX_CALLBACK_BYTES, `${key.callback_data} is ${String(bytes)} bytes`)
+    }
+  }
 }
 
 const scenarios = []
@@ -832,8 +858,270 @@ scenario('a list longer than the limit says how many were left out', async () =>
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/chats')))
   const text = sentTexts(world.api).at(-1)
-  assert.match(text, /Showing 10 of 13/, 'the cut is disclosed, not passed off as the whole list')
-  assert.equal(lastKeyboard(world.api).length, 10)
+  assert.match(text, /Page 1 of 2 · 13 in all/, 'the cut is disclosed, not passed off as the whole list')
+  const rows = lastKeyboard(world.api)
+  const chats = rows.filter((row) => row[0]?.callback_data.startsWith('c:'))
+  assert.equal(chats.length, 10, 'one page is still ten chats')
+  assert.equal(/Chat 11/.test(text), false, 'a chat past this page is not printed as if it fit')
+  assert.deepEqual(rows.at(-1).map((key) => key.text), ['p. 1/2', '▶'])
+  assert.equal(/[а-яё]/i.test(rows.at(-1).map((key) => key.text).join(' ')), false, 'an English sender gets an English page chip')
+})
+
+scenario('a short chat list has no page row', async () => {
+  const none = makeWorld()
+  none.controller.sessions = []
+  none.bot.start()
+  await flush()
+  await none.bot.handle(readUpdate(message('42', '42', '/chats')))
+  assert.match(sentTexts(none.api).at(-1), /no chats yet/)
+  assert.equal(lastKeyboard(none.api), undefined, 'an empty list offers nothing to press')
+  // A page number on an empty list is still the empty list.
+  await none.bot.handle(readUpdate(message('42', '42', '/chats 3')))
+  assert.match(sentTexts(none.api).at(-1), /no chats yet/)
+
+  const ten = makeWorld()
+  addChats(ten, 9)
+  ten.bot.start()
+  await flush()
+  await ten.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const rows = lastKeyboard(ten.api)
+  assert.equal(rows.length, 10, 'ten chats are ten buttons')
+  const tenText = sentTexts(ten.api).at(-1)
+  assert.equal(/Page \d+ of \d+/.test(tenText), false, 'a single page does not announce page 1 of 1')
+  assert.equal(/in all/.test(tenText), false)
+  assert.equal(
+    rows.some((row) => row.some((key) => key.callback_data.startsWith('g:') || key.callback_data.startsWith('n:'))),
+    false,
+    'a single page has no navigation',
+  )
+  await ten.bot.handle(readUpdate(message('42', '42', '/chats', {
+    from: { id: 42, language_code: 'ru' },
+  })))
+  const ru = sentTexts(ten.api).at(-1)
+  assert.match(ru, /Чаты/)
+  assert.equal(/Страница/.test(ru), false, 'a single Russian page does not announce itself either')
+  assert.equal(/всего/.test(ru), false)
+})
+
+scenario('the eleventh chat starts the next page', async () => {
+  const world = makeWorld()
+  addChats(world, 10)
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const first = lastKeyboard(world.api)
+  assert.equal(first.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 10)
+  assert.deepEqual(first.at(-1).map((key) => key.text), ['p. 1/2', '▶'], 'the first page has no back arrow')
+  assertCallbacksFit(first)
+  const menus = world.bot.menus.byId.size
+  const sent = world.api.filter((call) => call.method === 'sendMessage').length
+
+  await world.bot.handle(readUpdate(press('42', '42', first.at(-1).at(-1).callback_data)))
+  const edit = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  assert.equal(edit.params.message_id, 55, 'the next page replaces the same message')
+  assert.equal(world.api.filter((call) => call.method === 'sendMessage').length, sent, 'and is not a second message')
+  assert.equal(world.bot.menus.byId.size, menus, 'turning a page does not mint a menu')
+  const second = lastKeyboard(world.api)
+  assert.match(sentTexts(world.api).at(-1), /Page 2 of 2 · 11 in all/)
+  assert.match(sentTexts(world.api).at(-1), /11\. Chat 9/)
+  assert.equal(second.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 1)
+  assert.equal(second[0][0].callback_data.endsWith(':10'), true, 'the button index is its place in the whole list')
+  assert.deepEqual(second.at(-1).map((key) => key.text), ['◀', 'p. 2/2'], 'the last page has no forward arrow')
+  assert.equal(second[0][0].callback_data.split(':')[1], first[0][0].callback_data.split(':')[1])
+})
+
+scenario('a long chat list turns pages in the same message', async () => {
+  const world = makeWorld()
+  addChats(world, 22)
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Page 1 of 3 · 23 in all/)
+  const first = lastKeyboard(world.api)
+  assert.equal(first.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 10)
+  assert.deepEqual(first.at(-1).map((key) => key.text), ['p. 1/3', '▶'])
+  assertCallbacksFit(first)
+  const menuId = first[0][0].callback_data.split(':')[1]
+  const menus = world.bot.menus.byId.size
+
+  // The chip acknowledges the press and changes nothing: no edit, no new menu,
+  // no chat chosen.
+  const mark = world.api.length
+  await world.bot.handle(readUpdate(press('42', '42', first.at(-1)[0].callback_data)))
+  const added = world.api.slice(mark)
+  assert.deepEqual(added.map((call) => call.method), ['answerCallbackQuery'])
+  assert.equal(added[0].params.text, undefined)
+  assert.equal(world.bot.menus.byId.size, menus)
+  assert.equal(world.bot.bindings.get('42'), undefined)
+
+  await world.bot.handle(readUpdate(press('42', '42', first.at(-1)[1].callback_data)))
+  const page2 = sentTexts(world.api).at(-1)
+  assert.match(page2, /Page 2 of 3 · 23 in all/)
+  assert.match(page2, /11\. Chat 9/)
+  assert.match(page2, /20\. Chat 18/)
+  assert.equal(/Alpha chat/.test(page2), false, 'the first page is not still on screen')
+  const second = lastKeyboard(world.api)
+  assert.equal(second.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 10)
+  assert.deepEqual(second.at(-1).map((key) => key.text), ['◀', 'p. 2/3', '▶'])
+  assert.equal(second[0][0].callback_data, `c:${menuId}:10`, 'page two starts at the eleventh chat')
+  assert.equal(second.at(-1)[0].callback_data, `g:${menuId}:1`)
+  assert.equal(second.at(-1)[2].callback_data, `g:${menuId}:3`)
+  assert.equal(world.bot.menus.byId.size, menus)
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').at(-1).params.message_id, 55)
+  assertCallbacksFit(second)
+
+  // Back to the first page, still the same menu and the same message.
+  await world.bot.handle(readUpdate(press('42', '42', second.at(-1)[0].callback_data)))
+  assert.match(sentTexts(world.api).at(-1), /Page 1 of 3 · 23 in all/)
+  assert.match(sentTexts(world.api).at(-1), /Alpha chat/)
+  assert.equal(world.bot.menus.byId.size, menus)
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').at(-1).params.message_id, 55)
+
+  // Choosing from the second page binds that chat, not the first of the list.
+  await world.bot.handle(readUpdate(press('42', '42', `g:${menuId}:2`)))
+  const picked = lastKeyboard(world.api)[0][0]
+  assert.equal(picked.callback_data, `c:${menuId}:10`)
+  await world.bot.handle(readUpdate(press('42', '42', picked.callback_data)))
+  assert.equal(world.bot.bindings.get('42'), 'extra-9')
+  assert.match(sentTexts(world.api).at(-1), /Now working in: Chat 9/)
+
+  // A page named in the command opens there, and a number past either end
+  // lands on the nearest real page. Anything that is not a number is page 1.
+  await world.bot.handle(readUpdate(message('42', '42', '/chats 3')))
+  assert.match(sentTexts(world.api).at(-1), /Page 3 of 3 · 23 in all/)
+  const third = lastKeyboard(world.api)
+  assert.deepEqual(
+    third.filter((row) => row[0]?.callback_data.startsWith('c:')).map((row) => row[0].callback_data),
+    [`c:${third[0][0].callback_data.split(':')[1]}:20`, `c:${third[0][0].callback_data.split(':')[1]}:21`, `c:${third[0][0].callback_data.split(':')[1]}:22`],
+  )
+  assert.deepEqual(third.at(-1).map((key) => key.text), ['◀', 'p. 3/3'])
+  assert.match(sentTexts(world.api).at(-1), /21\. Chat 19/)
+  assert.match(sentTexts(world.api).at(-1), /23\. Chat 21/)
+  assertCallbacksFit(third)
+
+  await world.bot.handle(readUpdate(message('42', '42', '/chats 99')))
+  assert.match(sentTexts(world.api).at(-1), /Page 3 of 3 · 23 in all/)
+  await world.bot.handle(readUpdate(message('42', '42', '/chats 0')))
+  assert.match(sentTexts(world.api).at(-1), /Page 1 of 3 · 23 in all/)
+  await world.bot.handle(readUpdate(message('42', '42', '/chats nope')))
+  assert.match(sentTexts(world.api).at(-1), /Page 1 of 3 · 23 in all/)
+
+  await world.bot.handle(readUpdate(message('42', '42', '/chats', {
+    from: { id: 42, language_code: 'ru' },
+  })))
+  assert.match(sentTexts(world.api).at(-1), /Страница 1 из 3 · всего 23/)
+  assert.deepEqual(lastKeyboard(world.api).at(-1).map((key) => key.text), ['стр. 1/3', '▶'])
+})
+
+scenario('/archive pages the same way as /chats', async () => {
+  const ids = Array.from({ length: 11 }, (_, index) => `old-${String(index)}`)
+  const world = makeWorld({ archived: ids })
+  for (const id of ids) {
+    const index = Number(id.slice(4))
+    world.controller.sessions.push({
+      sessionId: id,
+      origin: 'main',
+      projections: { values: { title: `Old ${String(index)}` } },
+    })
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/archive')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Archived chats/)
+  assert.match(text, /Page 1 of 2 · 11 in all/)
+  assert.equal(/Alpha chat/.test(text), false, 'a live chat is not in the archive list')
+  const first = lastKeyboard(world.api)
+  assert.equal(first.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 10)
+  assert.deepEqual(first.at(-1).map((key) => key.text), ['p. 1/2', '▶'])
+
+  // The command opens the page on its own, before anyone presses an arrow.
+  await world.bot.handle(readUpdate(message('42', '42', '/archive 2')))
+  assert.match(sentTexts(world.api).at(-1), /Page 2 of 2 · 11 in all/)
+  assert.match(sentTexts(world.api).at(-1), /11\. Old 10/)
+  assert.equal(lastKeyboard(world.api)[0][0].callback_data.endsWith(':10'), true)
+  await world.bot.handle(readUpdate(message('42', '42', '/archive 99')))
+  assert.match(sentTexts(world.api).at(-1), /Page 2 of 2 · 11 in all/)
+  await world.bot.handle(readUpdate(message('42', '42', '/archive nope')))
+  assert.match(sentTexts(world.api).at(-1), /Page 1 of 2 · 11 in all/)
+
+  // The arrow on the first message still turns that message, and the chat it
+  // then offers is the eleventh one, not the first.
+  const menus = world.bot.menus.byId.size
+  await world.bot.handle(readUpdate(press('42', '42', first.at(-1).at(-1).callback_data)))
+  assert.match(sentTexts(world.api).at(-1), /Page 2 of 2 · 11 in all/)
+  assert.equal(world.bot.menus.byId.size, menus, 'an archive page turn keeps the menu')
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').at(-1).params.message_id, 55)
+  const row = lastKeyboard(world.api)[0][0]
+  assert.equal(row.callback_data.endsWith(':10'), true)
+  await world.bot.handle(readUpdate(press('42', '42', row.callback_data)))
+  assert.deepEqual(world.archive.restores, ['old-10'], 'the chat on that page is the one restored')
+  assert.equal(world.bot.bindings.get('42'), 'old-10')
+  assert.match(sentTexts(world.api).at(-1), /Restored and chosen: Old 10/)
+})
+
+scenario('a page button on a stale, foreign or disallowed menu does not change the list', async () => {
+  const world = makeWorld({ users: ['42', '77'] })
+  addChats(world, 12)
+  world.bot.start()
+  await flush()
+
+  const edits = () => world.api.filter((call) => call.method === 'editMessageText').length
+  const sends = () => world.api.filter((call) => call.method === 'sendMessage').length
+  // Thirty minutes is the rule the buttons are bound by. Moving the stamp is
+  // that moment passing, without waiting it out.
+  const expire = async (kind) => {
+    await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+    const rows = lastKeyboard(world.api)
+    const menuId = rows[0][0].callback_data.split(':')[1]
+    world.bot.menus.byId.get(menuId).at = Date.now() - MENU_TTL_MS - 1
+    const nav = rows.at(-1)
+    const data = kind === 'g'
+      ? nav.find((key) => key.callback_data.startsWith('g:')).callback_data
+      : kind === 'n'
+        ? nav.find((key) => key.callback_data.startsWith('n:')).callback_data
+        : rows[0][0].callback_data
+    const before = { edits: edits(), sends: sends() }
+    await world.bot.handle(readUpdate(press('42', '42', data)))
+    assert.equal(edits(), before.edits, `${kind} on an expired menu does not edit the message`)
+    assert.equal(sends(), before.sends, `${kind} on an expired menu does not send a new one`)
+    assert.match(
+      String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text),
+      /out of date/,
+    )
+  }
+  await expire('g')
+  await expire('n')
+  await expire('c')
+  assert.equal(world.bot.bindings.get('42'), undefined, 'an expired chat button binds nothing')
+
+  // A second allowlisted account pressing the first account's button is not
+  // that chat's menu, even when the payload is copied verbatim.
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const foreign = lastKeyboard(world.api).at(-1).find((key) => key.callback_data.startsWith('g:')).callback_data
+  const mid = { edits: edits(), sends: sends() }
+  await world.bot.handle(readUpdate(press('77', '77', foreign)))
+  assert.equal(edits(), mid.edits, 'a foreign menu is not edited')
+  assert.equal(sends(), mid.sends)
+  assert.match(
+    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text),
+    /out of date/,
+  )
+  assert.equal(world.bot.bindings.get('77'), undefined)
+
+  const denied = lastKeyboard(world.api).at(-1).find((key) => key.callback_data.startsWith('g:')).callback_data
+  const late = { edits: edits(), sends: sends() }
+  await world.bot.handle(readUpdate(press('42', '99', denied)))
+  assert.equal(edits(), late.edits, 'an account outside the allowlist does not turn the page')
+  assert.equal(sends(), late.sends)
+  assert.match(
+    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text),
+    /only answers its owner/,
+  )
+  await world.bot.handle(readUpdate(message('99', '99', '/chats 2')))
+  assert.match(sentTexts(world.api).at(-1), /only answers its owner/)
+  assert.equal(world.bot.bindings.get('42'), undefined)
 })
 
 scenario('/model selects at once, or asks for a thinking level first', async () => {

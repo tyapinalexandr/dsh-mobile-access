@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 
 import {
+  CHAT_PAGE_SIZE,
   MenuStore,
   asRichMarkdown,
   assistantText,
@@ -90,9 +91,6 @@ const DRAFT_TEXT_LIMIT = 3_600
 
 /** How often the "typing…" status is refreshed; it lapses after about five seconds. */
 const TYPING_INTERVAL_MS = 4_500
-
-/** How many chats one `/chats` menu lists, so the keyboard stays readable. */
-const LIST_LIMIT = 10
 
 /**
  * How many Session events may wait for the stored bindings to be read.
@@ -489,8 +487,8 @@ export class TelegramBot {
   async onCommand (command, update, messages) {
     const chatId = update.chatId
     switch (command.command) {
-      case 'chats': return this.showChats(chatId, messages)
-      case 'archive': return this.showArchive(chatId, messages)
+      case 'chats': return this.showChats(chatId, messages, command.rest)
+      case 'archive': return this.showArchive(chatId, messages, command.rest)
       case 'new': return this.newChat(chatId, messages)
       case 'model': return this.showModels(chatId, messages)
       case 'status': return this.showStatus(chatId, messages)
@@ -511,9 +509,10 @@ export class TelegramBot {
    *
    * @param chatId - Telegram chat.
    * @param messages - the sender's table.
+   * @param pageArg - the command argument, a page number; empty opens the first page.
    */
-  async showChats (chatId, messages) {
-    await this.showChatList(chatId, messages, false)
+  async showChats (chatId, messages, pageArg) {
+    await this.showChatList(chatId, messages, false, pageArg)
   }
 
   /**
@@ -525,19 +524,26 @@ export class TelegramBot {
    *
    * @param chatId - Telegram chat.
    * @param messages - the sender's table.
+   * @param pageArg - the command argument, a page number; empty opens the first page.
    */
-  async showArchive (chatId, messages) {
-    await this.showChatList(chatId, messages, true)
+  async showArchive (chatId, messages, pageArg) {
+    await this.showChatList(chatId, messages, true, pageArg)
   }
 
   /**
    * Render one of the two chat lists.
    *
+   * The menu keeps every chat that passed the filter, not one page of them.
+   * The buttons address that array by index, and a later page redraws this
+   * same menu, so `pickChat` does not learn about pages. A page argument
+   * (`/chats 3`) only chooses which window to draw first.
+   *
    * @param chatId - Telegram chat.
    * @param messages - the sender's table.
    * @param archived - list the archived chats instead of the live ones.
+   * @param pageArg - the command argument, when the command named a page.
    */
-  async showChatList (chatId, messages, archived) {
+  async showChatList (chatId, messages, archived, pageArg) {
     // Both lists are built from the archive, so neither can be trusted without
     // it. The archive used to be optional, and a Host that could not answer it
     // fell back to listing every Session — which put the archived ones (the very
@@ -555,18 +561,14 @@ export class TelegramBot {
     // `/new` followed by `/chats` must still show where the conversation is.
     const bound = this.bindings.get(chatId)
     let items
-    let total
     try {
       const answer = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
-      const listed = (answer.items ?? [])
+      // Not sliced. Cutting at ten used to make every chat past it unreachable,
+      // and the number on a button is the index `pickChat` already reads.
+      items = (answer.items ?? [])
         .filter((item) => item.origin !== 'subagent')
         .filter((item) => item.blank !== true || String(item.sessionId) === bound)
         .filter((item) => archivedIds.has(String(item.sessionId)) === archived)
-      // The cut is silent otherwise: a list of ten chat titles that says "10"
-      // reads as the whole history, and a chat beyond it is simply unreachable.
-      total = listed.length
-      items = listed
-        .slice(0, LIST_LIMIT)
         .map((item) => ({ sessionId: item.sessionId, title: titleOf(item) }))
     } catch (cause) {
       await this.say(chatId, `${messages.sendFailed}: ${firstLine(cause)}`)
@@ -579,9 +581,44 @@ export class TelegramBot {
       menuId,
       messages,
       archived,
-      total,
+      total: items.length,
+      page: typeof pageArg === 'string' ? pageArg : 1,
+      pageSize: CHAT_PAGE_SIZE,
     })
     await this.say(chatId, view.text, view.markup)
+  }
+
+  /**
+   * Draw another page of a chat list into the message that held the button.
+   *
+   * No new menu: the list is already stored, and a fresh id on every page would
+   * push the one the buttons still point at out of the cap. A menu that has
+   * expired, or that was sent to a different chat, is refused and the message
+   * stays as it is.
+   *
+   * @param update - the callback update.
+   * @param menuId - menu the button belongs to.
+   * @param pageArg - the page the button names.
+   * @param messages - the sender's table.
+   */
+  async showChatPage (update, menuId, pageArg, messages) {
+    const menu = this.menus.get(menuId, update.chatId)
+    if (menu?.kind !== 'chats' || !Array.isArray(menu.items)) {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    const view = renderChatList({
+      sessions: menu.items,
+      currentSessionId: this.bindings.get(update.chatId),
+      menuId,
+      messages,
+      archived: menu.archived === true,
+      total: menu.items.length,
+      page: typeof pageArg === 'string' ? pageArg : 1,
+      pageSize: CHAT_PAGE_SIZE,
+    })
+    await this.answerCall(update.callbackId, undefined)
+    await this.deliver(update.chatId, view.text, view.markup, update.messageId)
   }
 
   /**
@@ -1109,6 +1146,19 @@ export class TelegramBot {
     }
     if (kind === 'c') {
       await this.pickChat(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'g') {
+      await this.showChatPage(update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'n') {
+      // The page chip is not a choice. The platform still demands a payload, so
+      // the press is acknowledged and nothing else happens — unless the menu
+      // has expired or belongs to another chat, which is the same refusal as
+      // any other button on it.
+      const menu = this.menus.get(id, update.chatId)
+      await this.answerCall(update.callbackId, menu?.kind === 'chats' ? undefined : messages.menuStale)
       return
     }
     if (kind === 'm') {

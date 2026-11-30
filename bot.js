@@ -79,6 +79,14 @@ export const MENU_TTL_MS = 30 * 60 * 1000
 export const MENU_CAP = 8
 
 /**
+ * How many chats one page of `/chats` or `/archive` shows.
+ *
+ * A phone keyboard longer than this stops being a list you can scan, so the
+ * chats past it stay in the same menu and turn up as the next page.
+ */
+export const CHAT_PAGE_SIZE = 10
+
+/**
  * Wording in the two languages this plugin already speaks.
  *
  * Telegram reports the sender's own `language_code`, so the bot answers in the
@@ -115,7 +123,8 @@ const EN = {
   ].join('\n'),
   startNoChats: 'No chat is chosen yet. Send /new to start one, or /chats to pick an existing one.',
   chatsTitle: 'Chats',
-  chatsMore: 'Showing {shown} of {total}.',
+  chatsPage: 'Page {page} of {pages} · {total} in all',
+  chatsPageLabel: 'p. {page}/{pages}',
   chatsEmpty: 'There are no chats yet. /new starts one.',
   chatsHint: 'Tap a chat to work in it. /archive opens the archived ones.',
   archiveTitle: 'Archived chats',
@@ -216,7 +225,8 @@ const RU = {
   ].join('\n'),
   startNoChats: 'Чат пока не выбран. Отправьте /new, чтобы начать новый, или /chats, чтобы выбрать существующий.',
   chatsTitle: 'Чаты',
-  chatsMore: 'Показано {shown} из {total}.',
+  chatsPage: 'Страница {page} из {pages} · всего {total}',
+  chatsPageLabel: 'стр. {page}/{pages}',
   chatsEmpty: 'Чатов ещё нет. /new начинает новый.',
   chatsHint: 'Нажмите на чат, чтобы работать в нём. /archive открывает архивные.',
   archiveTitle: 'Архивные чаты',
@@ -418,6 +428,26 @@ export function flattenReason (value, locale) {
 }
 
 /**
+ * The page a list argument asks for, clamped to the pages that exist.
+ *
+ * `/chats 2` is how someone opens a page directly. A number past the end is the
+ * last page, and anything that is not a whole number — including no argument —
+ * is the first page, so a typo never has to be explained.
+ *
+ * @param rest - the command argument, or the page field of a callback.
+ * @param pageCount - how many pages the list has.
+ * @returns a page in `1..pageCount`, or 1 when there is nothing to page.
+ */
+export function chatListPage (rest, pageCount) {
+  const pages = Number.isInteger(pageCount) && pageCount > 0 ? pageCount : 1
+  const text = typeof rest === 'string' ? rest.trim() : ''
+  if (!/^\d+$/.test(text)) return 1
+  const asked = Number(text)
+  if (!Number.isFinite(asked) || asked < 1) return 1
+  return Math.min(asked, pages)
+}
+
+/**
  * The chat list and the buttons that switch to one of them.
  *
  * The same renderer draws both lists, because they differ only in their wording:
@@ -426,33 +456,72 @@ export function flattenReason (value, locale) {
  * archived Session, so a chat it would silently refuse must not sit in the list
  * someone picks from day to day.
  *
- * @param options.sessions - Session summaries, already filtered to real chats and
- *   already reduced to `{ sessionId, title }`, because a summary carries no title
- *   of its own: the runtime reads the `title` projection and passes the text in.
+ * One page is drawn. The buttons still carry the index into the whole list the
+ * menu stored, not into the page: `pickChat` reads that index and does not know
+ * which page the press came from.
+ *
+ * @param options.sessions - the whole filtered list, already reduced to
+ *   `{ sessionId, title }`, because a summary carries no title of its own.
  * @param options.currentSessionId - the chat this conversation is bound to.
  * @param options.menuId - id of the menu being rendered, the first half of every payload.
  * @param options.messages - the sender's table.
  * @param options.archived - render the archived list instead of the active one.
- * @param options.total - how many chats the list holds in all, when it was cut.
+ * @param options.total - how many chats the list holds; defaults to `sessions.length`.
+ * @param options.page - the page to draw, a number or the raw command argument.
+ * @param options.pageSize - chats on one page. Defaults to {@link CHAT_PAGE_SIZE}.
  * @returns `{ text, markup }`.
  */
-export function renderChatList ({ sessions, currentSessionId, menuId, messages, archived = false, total }) {
+export function renderChatList ({
+  sessions,
+  currentSessionId,
+  menuId,
+  messages,
+  archived = false,
+  total,
+  page = 1,
+  pageSize = CHAT_PAGE_SIZE,
+}) {
   const title = archived ? messages.archiveTitle : messages.chatsTitle
   const hint = archived ? messages.archiveHint : messages.chatsHint
-  if (sessions.length === 0) {
+  const all = Array.isArray(sessions) ? sessions : []
+  if (all.length === 0) {
     return { text: archived ? messages.archiveEmpty : messages.chatsEmpty, markup: undefined }
   }
-  const lines = [`${title}: ${String(sessions.length)}`, '']
+  const count = typeof total === 'number' && Number.isFinite(total) && total >= 0 ? total : all.length
+  const size = Number.isInteger(pageSize) && pageSize > 0 ? pageSize : CHAT_PAGE_SIZE
+  const pages = Math.max(1, Math.ceil(count / size))
+  const asked = typeof page === 'number' ? String(page) : page
+  const current = chatListPage(asked, pages)
+  const start = (current - 1) * size
+  const visible = all.slice(start, start + size)
+  // `{page}` includes its closing brace, so it is not a prefix of `{pages}`
+  // (`'{pages}'.includes('{page}')` is false). Filling `{pages}` first is the
+  // order here; the reverse leaves both tokens intact too.
+  const fill = (template) => template
+    .replace('{pages}', String(pages))
+    .replace('{page}', String(current))
+    .replace('{total}', String(count))
+  // One page is the whole list, so it does not announce "page 1 of 1".
+  const lines = pages > 1 ? [title, fill(messages.chatsPage), ''] : [title, '']
   const rows = []
-  sessions.forEach((session, index) => {
-    const current = session.sessionId === currentSessionId
-    const mark = current ? ` · ${messages.current}` : ''
-    lines.push(`${String(index + 1)}. ${shortTitle(session.title, messages)}${mark}`)
-    rows.push(button(`${String(index + 1)}. ${shortTitle(session.title, messages)}${current ? ' ✓' : ''}`, `c:${menuId}:${String(index)}`))
+  visible.forEach((session, offset) => {
+    const index = start + offset
+    const isCurrent = session.sessionId === currentSessionId
+    const mark = isCurrent ? ` · ${messages.current}` : ''
+    const label = `${String(index + 1)}. ${shortTitle(session.title, messages)}`
+    lines.push(`${label}${mark}`)
+    rows.push(button(`${label}${isCurrent ? ' ✓' : ''}`, `c:${menuId}:${String(index)}`))
   })
   lines.push('', hint)
-  if (typeof total === 'number' && total > sessions.length) {
-    lines.push(messages.chatsMore.replace('{shown}', String(sessions.length)).replace('{total}', String(total)))
+  // The row exists only past one page. The arrows are the neighbouring pages
+  // of this same menu; the chip between them has to carry a payload because
+  // the platform requires one, and pressing it does nothing.
+  if (pages > 1) {
+    const nav = []
+    if (current > 1) nav.push(button('◀', `g:${menuId}:${String(current - 1)}`))
+    nav.push(button(fill(messages.chatsPageLabel), `n:${menuId}`))
+    if (current < pages) nav.push(button('▶', `g:${menuId}:${String(current + 1)}`))
+    rows.push(nav)
   }
   return { text: lines.join('\n'), markup: keyboard(rows) }
 }
