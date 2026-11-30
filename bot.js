@@ -22,8 +22,20 @@ import { MAX_CALLBACK_BYTES } from './telegram.js'
  * and the help. `/start` is deliberately absent — Telegram sends it when a chat
  * is opened, but it prints the same greeting `/help` does, and an entry that adds
  * nothing to `/help` is one tap of noise.
+ *
+ * `/restart` is not one of those everyday commands. It is inserted in front of
+ * `/help` only while the caller says a restart can run, so help stays last and a
+ * Host without the restart plugin keeps the menu it has always had.
+ *
+ * @param options.restart - include `/restart`.
+ * @returns a fresh list; callers may reorder it without touching the next call.
  */
-export const BOT_COMMANDS = ['new', 'stop', 'model', 'status', 'chats', 'archive', 'help']
+export function botCommands ({ restart = false } = {}) {
+  const commands = ['new', 'stop', 'model', 'status', 'chats', 'archive']
+  if (restart === true) commands.push('restart')
+  commands.push('help')
+  return commands
+}
 
 /** How long a rendered menu stays addressable by its callback buttons. */
 export const MENU_TTL_MS = 30 * 60 * 1000
@@ -39,11 +51,19 @@ export const MENU_CAP = 8
  * is not Russian falls back to English.
  *
  * @param locale - a Telegram `language_code`, such as `ru`.
+ * @param options.restart - mention `/restart` in the help text. The command is
+ *   absent from the menu unless a restart can run, and a help line for a command
+ *   the menu does not list would advertise something the chat cannot do.
  * @returns the table of strings for that sender.
  */
-export function botMessages (locale) {
+export function botMessages (locale, { restart = false } = {}) {
   const russian = typeof locale === 'string' && locale.toLowerCase().startsWith('ru')
-  return russian ? RU : EN
+  const table = russian ? RU : EN
+  if (restart !== true) return table
+  const lines = table.help.split('\n')
+  const at = lines.findIndex((line) => line.startsWith('/help '))
+  if (at !== -1) lines.splice(at, 0, table.restartCommand)
+  return { ...table, help: lines.join('\n') }
 }
 
 const EN = {
@@ -137,6 +157,14 @@ const EN = {
   menuModelButton: 'Model',
   menuStatusButton: 'Status',
   menuStopButton: 'Stop',
+  restartCommand: '/restart — restart DSH; running turns will be interrupted',
+  restartAsk: 'Restart DSH? Running turns will be interrupted.',
+  restartYes: 'Yes, restart',
+  restarting: 'Restarting…',
+  restartOnline: 'DSH is back online',
+  restartUnavailable: 'Restart is unavailable: {reason}',
+  restartNoService: 'the restart service is not installed',
+  restartFailed: 'Could not restart DSH',
 }
 
 const RU = {
@@ -230,6 +258,14 @@ const RU = {
   menuModelButton: 'Модель',
   menuStatusButton: 'Состояние',
   menuStopButton: 'Стоп',
+  restartCommand: '/restart — перезапустить DSH; идущие ходы прервутся',
+  restartAsk: 'Перезапустить DSH? Идущие ходы прервутся',
+  restartYes: 'Да, перезапустить',
+  restarting: 'Перезапускаю…',
+  restartOnline: 'DSH снова в сети',
+  restartUnavailable: 'Перезапуск недоступен: {reason}',
+  restartNoService: 'служба перезапуска не установлена',
+  restartFailed: 'Не удалось перезапустить DSH',
 }
 
 /**
@@ -239,10 +275,12 @@ const RU = {
  * description follows the locale, which is why this is derived from the same
  * table the bot answers with.
  *
- * @param messages - a table from {@link botMessages}.
+ * @param messages - a table from {@link botMessages}, built with the same
+ *   `restart` flag so `/restart` has a description instead of its bare name.
+ * @param options.restart - include `/restart`. Must match the help text.
  * @returns `{ command, description }` pairs within the platform limits.
  */
-export function commandPayload (messages) {
+export function commandPayload (messages, { restart = false } = {}) {
   const describe = (command) => {
     const line = messages.help.split('\n').find((line) => line.startsWith(`/${command} `))
     // A command with no help line still needs a description: the Bot API refuses
@@ -253,7 +291,7 @@ export function commandPayload (messages) {
     // every menu entry read "— pick the chat".
     return line.slice(command.length + 1).replace(/^\s*[\u2014\u2013-]+\s*/, '').trim() || command
   }
-  return BOT_COMMANDS.map((command) => ({ command, description: describe(command).slice(0, 256) }))
+  return botCommands({ restart }).map((command) => ({ command, description: describe(command).slice(0, 256) }))
 }
 
 /**
@@ -625,6 +663,26 @@ export function renderGreeting ({ hasChat, messages }) {
   return {
     text: hasChat ? messages.help : `${messages.startNoChats}\n\n${messages.help}`,
     markup: keyboard(rows),
+  }
+}
+
+/**
+ * The confirmation a `/restart` shows before anything is restarted.
+ *
+ * One button, and its payload is `x:<menuId>:0`. The letter is unused by the
+ * other menus (`a`, `c`, `m`, `r`, `y`, `q`); `d`, `p`, `f`, `g` and `n` are
+ * reserved for other commands and must not be taken here. The runtime stores
+ * the menu as `kind: 'restart-confirm'`, and a press whose record is anything
+ * else is stale rather than a restart.
+ *
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup }`.
+ */
+export function renderRestartConfirm ({ menuId, messages }) {
+  return {
+    text: messages.restartAsk,
+    markup: keyboard([button(messages.restartYes, `x:${menuId}:0`)]),
   }
 }
 
