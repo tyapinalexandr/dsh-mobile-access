@@ -1,7 +1,8 @@
-// Runs test/gate.mjs once per configuration.
+// Runs the test files this plugin has.
 //
-// The plugin reads its settings from `process.env` when it is imported, so a
+// `gate.mjs` reads its settings from `process.env` when it is imported, so a
 // configuration cannot be changed inside one process: each mode is its own run.
+// `bot.mjs` and `client.mjs` do not depend on the environment, so they run once.
 //
 //   node test/run.mjs
 
@@ -9,6 +10,9 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const gate = fileURLToPath(new URL('./gate.mjs', import.meta.url))
+const bot = fileURLToPath(new URL('./bot.mjs', import.meta.url))
+const client = fileURLToPath(new URL('./client.mjs', import.meta.url))
+const push = fileURLToPath(new URL('./push.mjs', import.meta.url))
 
 /** One sign-in configuration per run; `null` leaves the variable unset, which is
  * the factory state a fresh install has. */
@@ -22,20 +26,27 @@ const modes = [
 ]
 
 let failed = 0
-for (const mode of modes) {
-  const result = spawnSync(process.execPath, [gate], {
+
+/** Run one test file in its own process and report its last line. */
+function run (label, file, env) {
+  const result = spawnSync(process.execPath, [file], {
     // Under the desktop app the tests run on the bundled runtime, which only
     // behaves as Node when this is set; a plain `node` ignores it.
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ...mode.env },
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', ...env },
     encoding: 'utf8',
   })
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim()
   if (result.status === 0) {
-    console.log(`ok   ${mode.label}: ${output.split('\n').at(-1)}`)
-  } else {
-    failed += 1
-    console.error(`FAIL ${mode.label}\n${output}\n`)
+    console.log(`ok   ${label}: ${output.split('\n').at(-1)}`)
+    return
   }
+  failed += 1
+  console.error(`FAIL ${label}\n${output}\n`)
 }
+
+for (const mode of modes) run(mode.label, gate, mode.env)
+run('bot runtime', bot, {})
+run('settings card', client, {})
+run('push', push, {})
 
 process.exit(failed === 0 ? 0 : 1)

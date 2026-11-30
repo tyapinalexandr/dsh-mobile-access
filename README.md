@@ -310,11 +310,64 @@ redirect URI to copy into Google Cloud Console. This card is how the sign-in is
 configured; the environment variables remain the fallback for a headless
 install.
 
+## The panel on a phone
+
+On a phone the shell hands the sidebar over as a modal drawer over the screen
+rather than as a column. It holds what the wide layout holds: the chat list, new
+sessions, workspaces, plugins and the rest of the commands. A swipe from the left
+edge opens it, a swipe back closes it, and picking a chat closes it too. The
+angle threshold keeps an ordinary vertical scroll from opening it, and the
+fingertip-wide edge zone keeps it from taking horizontal scrolling away from the
+content.
+
+The plugin keeps no drawer state of its own: it reads the attributes the shell
+publishes (`data-sidebar-drawer`, `data-sidebar-collapsed`) and calls the shell's
+`layout.toggleSidebar()`. That is why the same gesture works in a browser tab, in
+the Desktop window and in any future wrapper around this HTTPS page, with no
+second copy of the panel.
+
+### Chat files on a phone
+
+A file named in the chat opens on a phone in the same preview the desktop
+window uses: the link on the file chip and in the answer text opens the right
+sidebar fullscreen, where the file can be read. The header of that panel now
+carries a **Download** button — the only place a file can be taken off the
+phone.
+
+The preview had no download before: saving a file was reachable only through a
+context menu, and a phone has no gesture that opens one — the menu answers the
+right button, the context-menu key or `Shift+F10`, and none of those exists on a
+touchscreen. The shipped cell in that header is the desktop "open in" control,
+which draws nothing on a remote page, so the space was simply empty.
+
+The button is an ordinary link to `api/file?path=…`, the same route the browser
+already uses to show images from answers: the page's session cookie authenticates
+it, and the Host serves the body itself instead of passing the file through the
+page. The 32 MiB ceiling that bounds a scripted file read therefore does not
+apply — the browser downloads it, and large files arrive whole. The link names
+the file, which the route URL would otherwise call `file`.
+
+The button is absent where nothing could serve it: a relative path, a network
+prefix, or a page that is neither HTTP(S) nor the Desktop `dsh-app://app/`
+scheme. On a narrow screen only the glyph remains, and the target stays 32×32 px
+so a thumb finds it.
+
+
 ## Answer notifications
 
 Every finished chat turn raises one notification titled after the chat. The
 same page code runs in the Desktop window, in a browser tab on this machine and
 in the tailnet tab on a phone, so one switch covers all three.
+
+The title names the chat and the body carries the opening words of the answer
+itself, taken from the `turnOutline` projection the session list already holds:
+the newest entry's response preview, which the Host collapses and clips to a
+rail card. A turn that ends without assistant text falls back to the plain
+sentence from the card. Because the finished flag and the preview travel on two
+streams, a chat with no preview yet is held for at most 1.5 s and then announced
+with the plain sentence rather than not at all. A chat that starts another turn
+within that moment keeps its held notification to itself, so the announcement
+never describes a turn the user has already moved past.
 
 **Settings → Mobile access → Answer notifications** holds the switch (on by
 default), asks the browser for permission when it has not decided yet, and has a
@@ -332,9 +385,90 @@ Three cases stay silent:
 Clicking a notification focuses the window and opens that chat.
 
 On iOS and iPadOS the browser only delivers notifications for a page added to
-the Home screen (16.4 and later). Everywhere the page itself must stay open:
-this is not a service-worker push subscription, and a closed tab cannot
-announce a turn.
+the Home screen (16.4 and later). For a page that is closed, minimised or
+asleep, turn on **Background delivery** in the same card (see below).
+
+Android Chrome refuses the page the `Notification` constructor — `Illegal
+constructor. Use ServiceWorkerRegistration.showNotification() instead.` — so the
+plugin serves a small service worker at `/sw.js` and shows the notifications
+through it. The worker intercepts no fetches and caches nothing; it only draws
+the notification and reports the click back to the open page. A worker needs a
+secure context, so the HTTPS link (tailnet or Funnel) or `localhost` is required:
+on the plain Wi-Fi address (`http://192.168.…`) the browser refuses to register
+one and the page keeps the direct path. **Send a test** states which of those
+happened instead of showing nothing.
+
+### Background delivery (Web Push)
+
+**Background delivery** in the notifications card makes the Host send the
+notification itself, through the browser's push service. It arrives with the page
+closed, the window minimised, the tab discarded or the phone asleep, which is the
+half the page cannot cover. There is nothing to press: the page subscribes itself
+while loading as soon as the browser allows notifications and the switch is on,
+and repeats that every time it comes back if the system revoked the subscription
+in between. **Send a background test** proves the path end to end without waiting
+for a turn.
+
+The Host hands out the public VAPID key on request, before the first subscription
+(the `key` action of the `mobile-access/push` route). The key used to appear only
+after a subscription existed, so subscribing was impossible from the start; the
+loop is closed now, and the record holding the keypair is minted on that first
+request.
+
+It needs the HTTPS address — the tailnet or Funnel link — because both the
+service worker and the Push API are secure-context features, and it needs the
+browser's notification permission. The plain Wi-Fi address offers neither.
+
+The listener behind this sits on `session/event`, and it has to ask for it
+`global`: a session publishes its events through a carrier tagged with its own
+scope, and Cordis drops a tagged listener whose context belongs to no such scope.
+This bundle owns no session, so without the flag the listener mounts, receives
+nothing, and every push disappears while the page-open path keeps working — the
+failure looks exactly like a broken push service. `test/gate.mjs` asserts the
+subscription and that a finished turn really reaches the endpoint.
+
+A turn whose page is open still belongs to the page: it knows whether the chat is
+being read and its click opens the chat directly. So the Host holds its push for
+2.5 s and sends it only if the page did not report that it already showed the
+answer. Both notifications carry the same tag, so even a duplicate collapses into
+one banner.
+
+A prompt is announced separately, and on purpose. A finished turn is not the only
+thing worth waking a phone for: an approval request or a question from
+`ask_user_question` blocks the turn, sometimes for hours, and nothing ends — so
+the finished-answer push never fires for it. That is how a question with two
+options once sat unanswered in a window whose screen had gone to sleep. The Host
+now listens on `approval/request` and `user-questions/request` and pushes a banner
+naming the tool and its reason, or the question with up to three of its options.
+
+The two prompt listeners are prepended, because the Telegram bot further down the
+same waterfall settles a prompt itself when a chat is bound; appended, the
+notification would arrive after the decision and wake a phone for a question that
+no longer needs an answer. Prepending does not take the decision: every path,
+including each skip, still settles the request by handing `next()` on. The same
+2.5 s grace as a finished turn applies, but it measures something else: not a page
+reporting it drew the banner, since the page draws none for a prompt, but whether
+the prompt is still waiting at all. One answered within the grace was answered by
+someone already looking at it, and a banner about a modal that is already gone is
+noise; one still waiting after that belongs to nobody at a screen, which is the
+case this exists for. A decision that takes longer and lands while the operator is
+watching costs one redundant banner, and that is the cheaper mistake of the two.
+A subagent's prompt is skipped: it is a step inside a parent turn, not the
+operator's to answer. The tag is per chat (`dsh-prompt:<chat>`), so a second
+prompt replaces the first banner for that chat while a press still opens the right
+one.
+
+The banner wording is English, like the rest of this file's pushed sentences: the
+Host has no locale to consult — a locale service exists only in the client — so a
+guessed language would be worse than a consistent one. What the prompt itself says
+is quoted verbatim, and that is the part the operator reads.
+
+The VAPID keypair and the subscriptions live in the credential store
+(`mobile-access/push`); the private key never leaves this machine and is never
+reported to a browser. A push service that answers `404` or `410` has forgotten
+the subscription — the browser was wiped or revoked it — and that row is dropped
+from the record on the spot. There are no extra npm dependencies: the RFC 8291
+encryption and the ES256 VAPID token use `node:crypto` only.
 
 On the Desktop the window already holds notification permission (the app grants
 non-media permissions to its own document), so the card opens with the switch on
@@ -346,6 +480,252 @@ Desktop window and points at the system settings. Allow **DeepSeek Harness**
 there and reload. The switch is stored per browser origin in `localStorage`, not
 in the profile, so each device keeps its own choice.
 
+## Telegram bot
+
+**Settings → Mobile access → Telegram bot** turns this workspace into a Telegram
+bot: every message you send the bot becomes a turn in the chosen chat, and the
+answer arrives there, with the thinking process and the approval prompts shown
+in the same conversation.
+
+Create the bot with [@BotFather](https://t.me/BotFather) (`/newbot`), copy the
+token it prints, and paste it into the card. **Save and connect** asks Telegram
+who the bot is before storing the token, so a wrong paste is refused there
+instead of failing silently later. The token is stored through the credentials
+store on this machine and is shown again only as a masked preview — the bot id
+and the last four characters.
+
+Then name the accounts allowed to talk to it: **Allowed Telegram accounts** takes
+one numeric id per line, `#` starts a comment. Send `/start` to
+[@userinfobot](https://t.me/userinfobot) to learn your own id. The list is
+**closed by default**: with no ids the bot answers nobody, and an id that is not
+in the list is answered with a single refusal. Private chats only — in a group
+the whole workspace would be visible to every member, so the bot declines there.
+
+An id removed from the list stops receiving anything on the next message, not on
+the next restart: the answer of a turn that is already running is dropped, the
+thinking bubble stops, and a confirmation or a question for that chat is left to
+the other front ends. The same rule applies to a group or a stranger: they get
+one sentence back rather than silence, so an owner testing the bot can tell
+"wrong account" from "wrong token".
+
+Once a token is saved the card also shows **Delivery**: the address Telegram
+dials. A bot with a valid token and no delivery answers nothing, which looks
+exactly like a broken token, so this line states which of the two is missing:
+
+- **Telegram delivers to this Host**, with the receiver URL — the webhook is
+  registered and points here.
+- **No webhook yet** — nothing is registered for this bot.
+- **Delivery is not arranged:** and the reason — no public address, a refused
+  `setWebhook`, a secret that cannot be stored. The line names which, because
+  only some of them are worth retrying.
+
+**Check** asks Telegram where it delivers, which is the one question this Host
+cannot answer about an arrangement it did not make: a webhook left by another
+machine or an earlier run answers *Telegram delivers to another address* with
+that URL. Saving the token again takes the webhook back.
+
+Pasting a token for a **different** bot withdraws the previous bot's webhook and
+registers it for the new one, along with its chat menu button; a regenerated
+token for the same bot keeps both in place, because Telegram identifies the bot
+by the number before the colon in the token. A network failure while talking to
+the Bot API is reported with the token replaced by `<token>` in the stored
+message, so a log line or a card never repeats the secret.
+
+Delivery needs an HTTPS address with a certificate Telegram accepts on port
+`443`, `80`, `88` or `8443`. The plugin prefers
+`MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE` when it is set, and otherwise uses the
+Funnel authority it has already proved reachable; that authority is added to
+`trustedHosts` before the webhook is registered, because the Connection fence
+would refuse the delivery otherwise. The address may carry a path prefix, which
+is useful when a reverse proxy mounts this Host under one. With a domain and a
+public address of your own — a router port forward or a VPS with a proxy —
+set the variable and the Host is reachable without Tailscale.
+
+The receiver answers `200` before it dispatches, so a slow turn never makes
+Telegram redeliver the same update; the secret Telegram must present in
+`X-Telegram-Bot-Api-Secret-Token` is generated once and kept in the
+`mobile-access/telegram-webhook` credential.
+
+### What the chat can do
+
+| Command | Meaning |
+| --- | --- |
+| `/new` | start a new chat |
+| `/stop` | cancel the running turn |
+| `/model` | pick a model, then its thinking level |
+| `/status` | the chat in effect, its model and what it is doing |
+| `/chats` | list this machine's chats and switch to one |
+| `/archive` | list the archived chats; picking one restores it and switches to it |
+| `/help` | the command list |
+
+The order is the order of the command menu and of the buttons under the help
+text: what a turn needs first, then what describes it, then the lists and the
+help.
+
+A plain message becomes a prompt, and the answer arrives as a rich message —
+Markdown, tables and formulas — which holds 32 768 characters against the 4 096
+of ordinary text, so an answer usually arrives whole. A body the platform
+refuses, or one that is too long even for that, is split into ordinary messages
+instead of being cut.
+
+While the model thinks, the chat shows the reasoning in an ephemeral bubble that
+is replaced as new text arrives; the bubble disappears on its own, and the answer
+that follows is a real message. Buttons under a message switch chats, pick a
+model, answer an approval or choose a question option; a menu remembers what its
+buttons index for thirty minutes, after which it says it is out of date instead
+of acting on a stale choice.
+
+Photos and documents are sent to the model as attachments (a caption becomes the
+prompt text), staged through the same upload service the Desktop window uses. The
+Bot API caps what a bot may download at 20 MB, so a larger file is refused in the
+chat before any transfer.
+
+Approval prompts and user questions appear in the chat for the Agents bound to
+it, with the tool name and the reason, and the press answers the waiting tool
+call. A prompt for an Agent no chat is bound to goes to the other front ends, so
+the Desktop window keeps working. The bot never answers a question by guessing:
+an approval nobody pressed keeps waiting until the turn's request ends the wait by
+aborting its signal, and a multi-select question accepts a typed reply naming the
+options.
+
+### Mirroring to Telegram
+
+The **Mirror to Telegram** row in the bot's card sends to the chat what used to
+be visible only in a window: every message you send to DSH from any client, and
+the final answer of every turn. It is for the case where the work happens in the
+desktop window but you want to follow it from a phone: the prompt and the outcome
+land in one conversation, and the answer survives closing the window.
+
+The row is drawn the way the answer notifications are: a dot and the sentence
+**Mirroring is on** or **Mirroring is off**, and below them one button that names
+the next action — **Turn on** or **Turn off**. A green dot means the mirror is
+working.
+
+The mirror is off by default and lives in a record of its own
+(`mobile-access/telegram-echo`), so saving the token or the account list leaves
+it alone, and one left on survives a restart. It is read on every message rather
+than when the bot connects, so turning it on takes effect on the next one.
+
+A chat bound to a Session (`/new`, `/chats`, `/archive`) is mirrored only for
+that Session, and only while its account stays on the allowlist. A Session with
+no binding — usually one started in the desktop window — sends its prompt and its
+final answer to every account on that list, in the order the list stores them.
+Removing an account stops delivery to it. A bound chat that lost its access is
+not replaced by another account.
+
+An approval and an `ask_user_question` go to the same place: the bound chat, or,
+when nothing is bound, every account on the list. An answer from any of those
+chats settles the request once, and the buttons in the others go away. A
+subagent's request is not announced and its turn is not mirrored: it is a step
+inside the parent turn, not a decision of its own.
+
+A message the **bot itself** sent from Telegram is not
+mirrored back, or every prompt would arrive in the chat twice. Injected
+context, a goal continuation round, a plan-mode note and a skill invocation are
+user-role messages too, but nobody typed them, so they are left out.
+
+One answer arrives, the last one: a turn that ran tools logs several assistant
+messages, and the chat gets only what speaks to the operator. This is the same
+rule the push notification uses. A turn that ended without an answer says so in
+a line of its own, and a cancel or a failure names its reason.
+
+An attached file has no prose, so the mirror names it — "File: report.pdf" or
+"Image: screen.png" — by the name the sender gave it.
+
+#### The header above a message
+
+A phone shows one chat and nothing else, so every mirrored message carries the
+same status line the desktop window has:
+
+```text
+==🔵 PROMPT==
+> 🗂 Workspace: `~/projects/demo`
+> 🧠 Model: **DeepSeek V4.1 Flash** · `deepseek-v41-flash-1017` · cursor
+> 🪟 Context window: `200k`
+> 💭 Thinking: on · High · ⚡ Fast mode: off
+```
+
+The five facts always come in the same order: workspace, model with its
+provider, context window, thinking, fast mode. Each value is read from the place
+that owns it rather than guessed: the workspace from the `workingDirectory`
+projection, the model from `modelSelection`, the window from the measured
+`contextPressure`, the thinking level from the model catalog, and fast mode from
+the provider's own settings. A value that is genuinely unknown is printed as
+`unknown` instead of being filled in with something plausible.
+
+A prompt and an answer differ in both colour and shape: the platform cannot
+colour text, so the colour is carried by an emoji — a blue disc on a prompt, a
+green one on an answer — and the shape by the first line, a highlighted band
+(`==…==`) for a prompt and a heading for an answer. The remaining lines of both
+sit in a blockquote so the header reads as one block. The wording comes from the
+same table as the rest of the bot's messages, so the header speaks the reader's
+language.
+
+```text
+## 🟢 ANSWER
+> 🗂 Workspace: `~/projects/demo`
+> 🧠 Model: **DeepSeek V4.1 Flash** · `deepseek-v41-flash-1017` · cursor
+> 🪟 Context window: `200k`
+> 💭 Thinking: on · High · ⚡ Fast mode: off
+```
+
+A new chat has no context window until its first request: the Host has not
+measured one yet, and the header says so rather than inventing a number.
+
+A turn started in the desktop window reaches the chat without any message from
+you, so the header's language comes from the record the bot wrote the last time
+you spoke to it rather than from that turn: the language sits beside the chat
+binding (`mobile-access/telegram-chats`) and survives a restart, because
+otherwise the first mirror after a restart would speak English. A record written
+before languages were stored reads as it is — no binding is lost.
+
+### The Mini App
+
+The page is served at `/mobile/app` by this Host. The **Open** button in the bot's
+row in the chat list reaches it only when the bot's Main Web App points at that
+path: the button takes its address from the Main Web App, which is a @BotFather
+setting the Bot API cannot write. The button beside the input field is a
+different one — it belongs to this plugin and opens the command list, because the
+bot has seven commands and without it they are reachable only through `/help`.
+
+The page is not a second client: it checks that the launch was signed by this bot
+and that the sender is on the allowed list, and then points you back to the chat,
+where the work happens.
+
+Telegram carries the signed launch parameters in the fragment of the URL, which a
+server never sees, so the page is served to anyone who knows the address and its
+verdict comes from a second request the page makes: the Host verifies the HMAC
+signature over the sorted fields with the bot token as the key, refuses a launch
+older than a day, and then applies the allowlist. The page displays the answer in
+words; no part of the verdict is decided in the browser, and a refused launch is
+logged by reason, never with the payload. A verdict the page displays is always a
+settled one: a launch that fails verification says so and sends you back to the
+chat, instead of leaving the window in a check that will not finish.
+
+The page speaks the language of the person who opened it, by the same rule the
+chat follows: the `language_code` Telegram reports for them. A launch that does
+not verify is answered in English, because nothing about an unsigned payload is
+trusted — not even a field that would only change the wording.
+
+The input-row button is written together with the webhook: the token is already
+checked by then, and nothing else is a reason to spend a Bot API call on it. The
+list it opens is `setMyCommands`: seven commands in English and the same seven in
+Russian, in the order they are used — `/new`, `/stop`, `/model`, `/status`,
+`/chats`, `/archive`, `/help`. `/start` is not in the list: Telegram sends it when
+someone opens the chat, but it prints the same help text `/help` does, so the only
+thing it would add is an extra entry. If Telegram refuses the button, the delivery
+still counts as working and the registration is retried on the next health beat.
+
+The **Open** button in the chat list is not this one: it leads to the bot's Main
+Web App, which is set only in @BotFather, under *Bot Settings → Configure Mini
+App*. The plugin neither writes it nor can: the Bot API has no method for it. For
+the button to open the Mini App, the Main Web App has to name the page itself —
+`https://<node>.<tailnet>.ts.net:8443/mobile/app`. A bare `/mobile` is the phone's
+sign-in page: it redirects to `/` straight away, and that requires a browser
+session, which Telegram's webview does not have, so it answers `401`. Without a
+Main Web App the page at `/mobile/app` is reachable only by link, and a link
+opened outside Telegram carries no signed launch.
+
 ## Configuration
 
 | Setting | Default | Meaning |
@@ -356,6 +736,8 @@ in the profile, so each device keeps its own choice.
 | `MOBILE_ACCESS_GOOGLE_CLIENT_SECRET` | none | That client's secret. Used only in the server-side code exchange, never in the browser. Same precedence as the id. |
 | `MOBILE_ACCESS_GOOGLE_EMAILS` | none | Comma- or space-separated Google addresses that may sign in. Anybody else is refused after Google has identified them. |
 | `MOBILE_ACCESS_ALLOW_IPS` | empty | Client addresses that may start a sign-in. A request already carrying a session, and the return hop from Google, are outside the list. Empty admits every address. |
+| `MOBILE_ACCESS_TELEGRAM_BOT_TOKEN` | none | Bot token from BotFather. Normally saved through the **Telegram bot** card, which outranks this; an empty or malformed stored value is reported as unconfigured, so the bot stays stopped instead of half-working. |
+| `MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE` | none | HTTPS address Telegram should dial for the bot — `https://<host>` with an optional path prefix. Takes precedence over the Funnel authority. Read on every health beat, so editing it in `~/.dsh/.env` needs a restart of the app but no re-save of the token. |
 
 `MOBILE_ACCESS_*` are not bootstrap-only names, so they belong in
 `~/.dsh/.env` (mode `600`) — the Harness-home layer, which the Desktop app and
@@ -448,8 +830,14 @@ network gets its Wi-Fi link back without pressing **Try again**.
 
 ## Limitations
 
-- Notifications come from the open page, so a closed tab or a sleeping phone is
-  silent; there is no background push.
+- Without **Background delivery** a page has to be open to notice a finished
+  turn, so a closed tab or a sleeping phone is silent. With it, the Host sends the
+  notification through the browser's push service and the page may be closed; it
+  still needs the HTTPS link (tailnet or Funnel), because a service worker and
+  the Push API are secure-context features, and it needs the browser's
+  notification permission. On Android the banner itself always comes from the
+  service worker at `/sw.js`, which needs HTTPS too — on the plain Wi-Fi address
+  the browser will not register one.
 - In the Desktop app the operating system applies its own rule for
   **DeepSeek Harness**, separate from the page permission; if that was once
   refused, the banners stay hidden until it is allowed in the system
@@ -474,3 +862,20 @@ network gets its Wi-Fi link back without pressing **Try again**.
   installed app outside it. Use the browser tab for the internet link.
 - `tailscale serve` must remain the TLS terminator; if you front the GUI with
   another proxy, add that authority to `trustedHosts` yourself.
+- The Telegram bot needs an address Telegram can dial over HTTPS on `443`, `80`,
+  `88` or `8443`. Funnel supplies one, and so does
+  `MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE`; neither a bare LAN address nor a
+  plain-HTTP proxy will do, and the card says so rather than leaving a bot that
+  silently receives nothing.
+- The bot downloads attachments up to 20 MB — the Bot API limit for bots, not a
+  value this plugin chose. A larger photo or file is refused in the chat.
+- One chat works in one Session at a time, and a prompt from the chat is queued
+  with the Desktop window's turns in the same Session: a phone and a desktop
+  typing into the same chat take turns rather than racing.
+- The thinking bubble is ephemeral by design (a draft that the platform expires
+  after about half a minute). It shows the process while it happens; the
+  committed answer arrives as its own message, and an old draft is not part of
+  the chat history.
+- The Mini App checks the signed launch and the allowlist, then hands you back
+  to the chat: it is a launcher, not a second client, so there is no chat UI to
+  keep in sync in two places.

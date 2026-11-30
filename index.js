@@ -140,6 +140,47 @@ import {
 } from './google.js'
 import { createLanBridge, detectLanAddress } from './lan.js'
 import { encode } from './qr.js'
+import { createTelegramBot } from './bot-runtime.js'
+import { assistantText, botMessages, flattenReason, isAllowedUser, parseAllowlist } from './bot.js'
+import {
+  PUSH_BODY_LIMIT,
+  PUSH_TTL_SECONDS,
+  buildPushRequest,
+  generateVapidKeys,
+  pushSubject,
+  readSubscription,
+} from './push.js'
+import {
+  COMMAND_MENU_BUTTON,
+  deleteWebhook,
+  getChatMenuButton,
+  getWebhookInfo,
+  setChatMenuButton,
+  maskBotToken,
+  normaliseBotToken,
+  readBotIdentity,
+  setWebhook,
+} from './telegram.js'
+import {
+  MINI_APP_BODY_LIMIT,
+  MINI_APP_CHECK_PATH,
+  MINI_APP_PATH,
+  MINI_APP_TEXTS,
+  describeInitDataFailure,
+  miniAppMessages,
+  renderMiniAppHtml,
+  verifyInitData,
+} from './miniapp.js'
+import {
+  DEFAULT_ALLOWED_UPDATES,
+  describeWebhook,
+  newWebhookSecret,
+  normaliseWebhookBase,
+  readUpdate,
+  verifyWebhookSecret,
+  webhookUrl,
+  WEBHOOK_PATH,
+} from './webhook.js'
 
 /** Stable Cordis plugin name. */
 export const name = 'mobile-access'
@@ -177,6 +218,24 @@ const ROUTE_PATH = '/api/mobile-access'
 
 /** Exact Fetch route that saves and checks the Google OAuth client. */
 const OAUTH_ROUTE_PATH = '/api/mobile-access/google'
+
+/**
+ * Exact Fetch route that saves, checks and forgets the Telegram bot token.
+ *
+ * A route of its own for the same reason the OAuth one has one: saving the
+ * token starts or replaces a bot, which is not something a status read does.
+ */
+const TELEGRAM_ROUTE_PATH = '/api/mobile-access/telegram'
+
+/**
+ * Exact Fetch route that stores and drops one browser's push subscription.
+ *
+ * A route of its own for the same reason the OAuth and Telegram ones are apart:
+ * subscribing is a write, and a `POST` on the status route is the republish
+ * button. Exact routes answer only the owner Peer, so a subscription arrives
+ * from a browser that is already signed in and from nowhere else.
+ */
+const PUSH_ROUTE_PATH = '/api/mobile-access/push'
 
 /**
  * First page the phone loads: the same-origin document that forwards the launch
@@ -399,6 +458,81 @@ const MANIFEST = {
 
 const MANIFEST_BODY = JSON.stringify(MANIFEST)
 
+const SERVICE_WORKER_PATH = '/sw.js'
+
+/**
+ * The worker itself: it shows notifications and fetches nothing.
+ *
+ * It exists for two reasons. Android Chrome refuses `new Notification()` with
+ * `Illegal constructor. Use ServiceWorkerRegistration.showNotification()
+ * instead.`, so an open page on a phone cannot raise one at all — only a
+ * registration can. The page still detects the finished turn, because that
+ * needs the live session list the page holds, and hands the words to this
+ * worker to show. And a page that is closed, discarded or asleep detects
+ * nothing at all, which is what the `push` handler covers: those deliveries
+ * arrive here with no page involved.
+ *
+ * It registers no `fetch` handler on purpose: with one it would sit between the
+ * app and every one of its own files, which is not its job and would risk a
+ * stale copy being served.
+ *
+ * A click cannot carry a URL the app understands, because a chat has no address
+ * of its own, so the chat is named to the open window through `postMessage`.
+ * Windows are matched with `includeUncontrolled` because a worker that activated
+ * moments ago controls no page yet and would otherwise find nothing to focus.
+ */
+const SERVICE_WORKER_BODY = `self.addEventListener('install', () => { void self.skipWaiting() })
+self.addEventListener('activate', (event) => { event.waitUntil(self.clients.claim()) })
+// Background delivery, with no page involved: the Host encrypted the JSON and
+// the push service kept it until this worker could run.
+self.addEventListener('push', (event) => {
+  let message = {}
+  if (event.data !== null && event.data !== undefined) {
+    try {
+      const parsed = event.data.json()
+      if (parsed !== null && typeof parsed === 'object') message = parsed
+    } catch {
+      // Not JSON: the generic wording goes out rather than nothing at all.
+    }
+  }
+  const title = typeof message.title === 'string' && message.title !== '' ? message.title : 'DeepSeek Harness'
+  const body = typeof message.body === 'string' ? message.body : ''
+  const tag = typeof message.tag === 'string' ? message.tag : ''
+  const sessionId = typeof message.sessionId === 'string' ? message.sessionId : ''
+  const options = { body, data: { sessionId, tag } }
+  if (tag !== '') options.tag = tag
+  event.waitUntil(self.registration.showNotification(title, options))
+})
+
+// The browser can rotate or revoke a subscription on its own. Re-subscribing
+// needs the Host's public key, which only a page holds, so the open pages are
+// asked to do it rather than a key being guessed at here.
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+    for (const client of windows) client.postMessage({ type: 'push-resubscribe' })
+  })())
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  const data = event.notification.data
+  const sessionId = data && typeof data.sessionId === 'string' ? data.sessionId : ''
+  event.waitUntil((async () => {
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+    const target = windows.find((client) => client.focused) ?? windows[0]
+    if (target === undefined) {
+      // No window is open to be told, so the app itself is the most that can be
+      // done; it reopens with the chat list the user can pick from.
+      await self.clients.openWindow(self.registration.scope)
+      return
+    }
+    await target.focus()
+    if (sessionId !== '') target.postMessage({ type: 'open-session', sessionId })
+  })())
+})
+`
+
 /**
  * The window colour, per scheme, for a document that is already open.
  *
@@ -484,6 +618,123 @@ const STATE_MAX_AGE_MS = 10 * 60 * 1000
  */
 const GOOGLE_CLIENT_ID_REF = 'MOBILE_ACCESS_GOOGLE_CLIENT_ID'
 const GOOGLE_CLIENT_SECRET_REF = 'MOBILE_ACCESS_GOOGLE_CLIENT_SECRET'
+
+/**
+ * Credential reference holding the Telegram bot token.
+ *
+ * Stored rather than read from the environment only, so the Settings form can
+ * save a token without a Host restart and the store outranks `.env` while an
+ * untouched reference still falls through to `MOBILE_ACCESS_TELEGRAM_BOT_TOKEN`.
+ * The whole token is the authentication secret, so it is never echoed back to a
+ * browser — only the bot id and a short tail, which cannot be used as a token.
+ */
+const TELEGRAM_TOKEN_REF = 'MOBILE_ACCESS_TELEGRAM_BOT_TOKEN'
+
+/**
+ * How long one `getMe` check may wait before Settings reports it unreachable.
+ * Deliberately shorter than an ordinary call: the check answers to a click, and
+ * a request that is still silent after this long is not worth the wait.
+ */
+const TELEGRAM_CHECK_TIMEOUT_MS = 10_000
+
+/**
+ * Credential record holding the webhook secret, and nothing else.
+ *
+ * A record rather than a reference because the secret is generated here, never
+ * typed by the operator, and must survive a restart: Telegram keeps the copy it
+ * was given, and a Host that minted a new one on boot would refuse every
+ * delivery while looking correctly configured. The value is never shown to a
+ * browser — the Settings card says only whether the receiver is armed.
+ */
+const TELEGRAM_WEBHOOK_RECORD = 'mobile-access/telegram-webhook'
+
+/**
+ * Credential record holding the Telegram accounts allowed to use the bot.
+ *
+ * A record rather than a credential reference because the value is a list, not
+ * a secret: the Settings form writes it and the card reads it back, which a
+ * reference cannot do (a stored reference is only ever reported masked). The
+ * ids themselves are not secret — they are the operator's own account, and
+ * knowing one grants nothing without the bot token.
+ *
+ * An empty list admits nobody. That is the safe direction: a bot whose owner has
+ * not named an account must not answer the first stranger who finds it.
+ */
+const TELEGRAM_USERS_RECORD = 'mobile-access/telegram-users'
+
+/**
+ * Credential record holding the bot's echo setting.
+ *
+ * One flag, kept as a record of its own rather than a field of the allowlist so
+ * that turning it on cannot rewrite who the bot answers: the two are edited in
+ * different gestures, and a save of one must never silently change the other.
+ *
+ * Absent means off. A bot that mirrors a conversation into a chat the operator
+ * did not ask for would be surprising in the one direction that matters: chat
+ * content leaving the machine, so the switch is opt-in.
+ */
+const TELEGRAM_ECHO_RECORD = 'mobile-access/telegram-echo'
+
+/**
+ * Credential record holding the Web Push keypair and the subscribed browsers.
+ *
+ * One record for both halves because they belong together: the private key signs
+ * every delivery to every subscription, and a keypair regenerated without the
+ * subscriptions would leave every phone subscribed to a sender that no longer
+ * exists. The private key never leaves this machine; only the public half is
+ * reported to a browser, as the `applicationServerKey` a subscription is made
+ * with.
+ *
+ * A subscription is a push service endpoint plus the two keys that encrypt for
+ * that browser. None of it is a secret of this Host — it can only be used to
+ * deliver to the one browser that minted it — but it is kept in the credential
+ * store anyway, because losing it silently stops that phone's notifications.
+ */
+const PUSH_RECORD = 'mobile-access/push'
+
+/**
+ * How long one push delivery may wait for the push service.
+ *
+ * Short on purpose: a notification that arrives after the operator has already
+ * picked up the phone is worth nothing, and a slow service must not hold a turn's
+ * cleanup while it thinks. The push service keeps the message itself for
+ * {@link PUSH_TTL_SECONDS}, so a phone that is briefly offline still gets it.
+ */
+const PUSH_TIMEOUT_MS = 10_000
+
+/**
+ * How long a finished turn waits before a push is sent for it.
+ *
+ * A page that is open handles the finished turn itself — and does it better: it
+ * suppresses the banner for the chat the user is reading, and its click opens the
+ * chat directly. So the delivery waits a moment for that page to say it has dealt
+ * with the turn, and only then falls back to the push service. The wait is
+ * bounded by the page's own preview grace, which is 1500 ms.
+ */
+const PUSH_PAGE_GRACE_MS = 2_500
+
+/**
+ * How long a push notification may wait for the chat's name.
+ *
+ * The name is read from the Session controller, which is a separate service and
+ * may be busy; a notification is not worth holding for it, so a slow read falls
+ * back to the unnamed form rather than delaying the delivery.
+ */
+const PUSH_TITLE_TIMEOUT_MS = 2_000
+
+/**
+ * Public address Telegram should dial, when the operator routes it themselves.
+ *
+ * `MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE=https://vatanuki.dedyn.io` sends
+ * deliveries through the operator's own VPN node or router rule instead of the
+ * Funnel authority this Host publishes on its own. Read from the environment
+ * rather than the credential store because it is not a secret and is a property
+ * of the deployment, like the port numbers above.
+ */
+const WEBHOOK_BASE_ENV = 'MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE'
+
+/** Largest delivery body accepted; one `Update` is a few kilobytes. */
+const WEBHOOK_BODY_LIMIT = 64 * 1024
 
 /**
  * Google accounts allowed to become the owner, `MOBILE_ACCESS_GOOGLE_EMAILS`.
@@ -832,6 +1083,24 @@ function signedInClient (authority, headers, secret) {
 }
 
 /**
+ * Whether Connection would prove this request to be an operator.
+ *
+ * A browser may hold a credential this plugin did not mint: the Token provider
+ * writes its own cookie for a launch link, and asking only for this plugin's
+ * cookie would send such a browser to a sign-in it does not need. The registry
+ * is the same one Connection consults, so its answer is the answer that matters.
+ *
+ * @param ctx - host context owning the authentication registry.
+ * @param request - the request being dispatched.
+ * @returns true when some registered provider admits the request.
+ */
+function admittedByConnection (ctx, request) {
+  const registry = ctx.connection?.authentication
+  if (typeof registry?.authenticate !== 'function') return false
+  return registry.authenticate(request)?.peer !== undefined
+}
+
+/**
  * Read the session-signing secret, creating it on first use.
  *
  * The record belongs to this plugin's own credential key, so it outlives a Host
@@ -856,6 +1125,279 @@ async function loadSigningSecret (credentials) {
   const secret = decodeSecret(record?.payload?.secret)
   if (secret === undefined) throw new Error(`${SECRET_RECORD} does not hold a usable signing secret`)
   return secret
+}
+
+/**
+ * Read the webhook secret, creating it on first use.
+ *
+ * The value is minted here rather than configured: Telegram is given a copy when
+ * the webhook is registered and echoes it back in a header on every delivery, so
+ * both ends have to agree and the operator never needs to see it. It lives in a
+ * record of its own because it must survive a restart — a Host that minted a
+ * fresh secret on boot would refuse every delivery while looking correctly
+ * configured.
+ *
+ * @param credentials - the persistent credential provider.
+ * @returns the secret, `A-Za-z0-9_-` only.
+ */
+async function loadWebhookSecret (credentials) {
+  const generated = newWebhookSecret()
+  const record = await credentials.modifyRecord(TELEGRAM_WEBHOOK_RECORD, (current) => {
+    if (current !== undefined) {
+      if (current.kind !== 'grant' || typeof current.payload?.secret !== 'string' || current.payload.secret === '') {
+        throw new Error(`${TELEGRAM_WEBHOOK_RECORD} holds a record in an unexpected format; delete it to re-create the secret`)
+      }
+      return Promise.resolve(undefined)
+    }
+    return Promise.resolve({ kind: 'grant', payload: { version: 1, secret: generated } })
+  })
+  const secret = record?.payload?.secret
+  if (typeof secret !== 'string' || secret === '') {
+    throw new Error(`${TELEGRAM_WEBHOOK_RECORD} does not hold a usable webhook secret`)
+  }
+  return secret
+}
+
+/**
+ * Read the Telegram accounts allowed to use the bot.
+ *
+ * A record that cannot be read as a list is an error rather than an empty list:
+ * "nobody allowed" and "the list is broken" both close the bot, but only one of
+ * them is something the owner should fix.
+ *
+ * @param credentials - the persistent credential provider.
+ * @returns the allowed ids, in stored order.
+ */
+async function readTelegramUsers (credentials) {
+  const record = await credentials.readRecord(TELEGRAM_USERS_RECORD)
+  if (record === undefined) return []
+  const users = record?.payload?.users
+  if (record.kind !== 'grant' || !Array.isArray(users)) {
+    throw new Error(`${TELEGRAM_USERS_RECORD} holds a record in an unexpected format; save the list again to replace it`)
+  }
+  return users.map((entry) => String(entry)).filter((entry) => entry !== '')
+}
+
+/**
+ * Replace the allowed Telegram accounts.
+ *
+ * Written through `modifyRecord` for the same reason every other record is: it
+ * is the one serialised write path, so a save from two windows cannot leave a
+ * half-merged list behind.
+ *
+ * @param credentials - the persistent credential provider.
+ * @param users - the ids to store; an empty list is stored as such.
+ */
+async function writeTelegramUsers (credentials, users) {
+  await credentials.modifyRecord(TELEGRAM_USERS_RECORD, () => Promise.resolve({
+    kind: 'grant',
+    payload: { version: 1, users },
+  }))
+}
+
+/**
+ * Read the bot's echo setting.
+ *
+ * Absent is off, and a record this plugin did not write is also off rather than
+ * an error: the setting only decides whether the chat mirrors a conversation,
+ * so an unreadable one must leave the bot quiet, not broken. Reading it must not
+ * throw for the same reason `readUsers` is allowed to: this is asked on every
+ * prompt and every finished turn, and a failure there would cost the answer.
+ *
+ * @param credentials - the persistent credential provider.
+ * @returns whether the chat mirrors the Session.
+ */
+async function readTelegramEcho (credentials) {
+  try {
+    const record = await credentials.readRecord(TELEGRAM_ECHO_RECORD)
+    return record?.kind === 'grant' && record?.payload?.echo === true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Store the bot's echo setting.
+ *
+ * @param credentials - the persistent credential provider.
+ * @param echo - whether the chat mirrors the Session.
+ */
+async function writeTelegramEcho (credentials, echo) {
+  await credentials.modifyRecord(TELEGRAM_ECHO_RECORD, () => Promise.resolve({
+    kind: 'grant',
+    payload: { version: 1, echo: echo === true },
+  }))
+}
+
+/**
+ * Most browsers one Host delivers to.
+ *
+ * A ceiling rather than a policy: the endpoint is unique per browser profile, so
+ * the ordinary count is one or two. A page that subscribed in a loop would
+ * otherwise grow every push payload until the push service refuses it.
+ */
+const PUSH_SUBSCRIPTION_LIMIT = 32
+
+/**
+ * Decode one stored push record.
+ *
+ * A payload this plugin did not write — or one from a future version — is not
+ * repaired here: a keypair silently replaced would invalidate every subscription
+ * already made with the old public key, which looks exactly like a broken phone.
+ * The caller decides whether that is an error or an empty state.
+ *
+ * @param record - whatever the credential store returned.
+ * @returns the keypair and the usable subscriptions, or undefined when the shape is foreign.
+ */
+function readPushRecord (record) {
+  if (record === undefined) return undefined
+  if (record.kind !== 'grant') return undefined
+  const payload = record.payload
+  if (payload === null || typeof payload !== 'object') return undefined
+  if (typeof payload.publicKey !== 'string' || payload.publicKey === '') return undefined
+  if (typeof payload.privateKey !== 'string' || payload.privateKey === '') return undefined
+  const stored = Array.isArray(payload.subscriptions) ? payload.subscriptions : []
+  return {
+    keys: { publicKey: payload.publicKey, privateKey: payload.privateKey },
+    // A subscription the browser has since revoked still looks well-formed, so
+    // nothing is dropped here on a guess: a refused endpoint is removed on the
+    // first delivery the push service refuses.
+    subscriptions: stored.map((entry) => readSubscription(entry)).filter((entry) => entry !== undefined),
+  }
+}
+
+/**
+ * The stored VAPID keypair and subscriptions, without creating either.
+ *
+ * Read on every delivery rather than cached: a phone that subscribed a minute
+ * ago must get the next notification, and a page that unsubscribed must stop
+ * getting them, both without a Host restart.
+ *
+ * @param credentials - the persistent credential provider.
+ * @returns the keys and subscriptions; both empty when nothing was stored yet.
+ * @throws when the record exists but cannot be read as a push record.
+ */
+async function readPushState (credentials) {
+  const record = await credentials.readRecord(PUSH_RECORD)
+  if (record === undefined) return { keys: undefined, subscriptions: [] }
+  const decoded = readPushRecord(record)
+  if (decoded === undefined) {
+    throw new Error(`${PUSH_RECORD} holds a record in an unexpected format; delete it to re-create the keypair`)
+  }
+  return decoded
+}
+
+/**
+ * The keypair, minted on first use.
+ *
+ * A browser cannot subscribe without the public key, so the first subscription
+ * is what creates the pair. It lives in the credential store because the phone's
+ * subscription is bound to it: a pair regenerated on boot would make every
+ * stored subscription undeliverable.
+ *
+ * @param credentials - the persistent credential provider.
+ * @returns the keypair and subscriptions in effect.
+ */
+async function ensurePushState (credentials) {
+  const generated = generateVapidKeys()
+  const record = await credentials.modifyRecord(PUSH_RECORD, (current) => {
+    if (current === undefined) {
+      return Promise.resolve({
+        kind: 'grant',
+        payload: { version: 1, ...generated, subscriptions: [] },
+      })
+    }
+    if (readPushRecord(current) === undefined) {
+      throw new Error(`${PUSH_RECORD} holds a record in an unexpected format; delete it to re-create the keypair`)
+    }
+    return Promise.resolve(undefined)
+  })
+  const decoded = readPushRecord(record)
+  if (decoded === undefined) throw new Error(`${PUSH_RECORD} does not hold a usable keypair`)
+  return decoded
+}
+
+/**
+ * Store one browser's subscription, replacing any earlier one for the endpoint.
+ *
+ * Keyed by endpoint rather than appended: Chrome re-issues the same endpoint on
+ * every `subscribe()`, and an appended copy would deliver the same notification
+ * twice. A page that re-subscribes after the keys rotated also replaces the entry
+ * instead of keeping a copy that no longer decrypts.
+ *
+ * @param credentials - the persistent credential provider.
+ * @param subscription - a validated `{ endpoint, keys }`.
+ * @returns the state after the write.
+ */
+async function savePushSubscription (credentials, subscription) {
+  const record = await credentials.modifyRecord(PUSH_RECORD, (current) => {
+    const decoded = readPushRecord(current)
+    if (decoded === undefined) {
+      throw new Error(`${PUSH_RECORD} holds a record in an unexpected format; delete it to re-create the keypair`)
+    }
+    const others = decoded.subscriptions.filter((entry) => entry.endpoint !== subscription.endpoint)
+    return Promise.resolve({
+      kind: 'grant',
+      payload: {
+        version: 1,
+        ...decoded.keys,
+        // Newest first, so a browser dropped by the ceiling is the one that
+        // subscribed longest ago rather than the one in the operator's hand.
+        subscriptions: [subscription, ...others].slice(0, PUSH_SUBSCRIPTION_LIMIT),
+      },
+    })
+  })
+  const decoded = readPushRecord(record)
+  if (decoded === undefined) throw new Error(`${PUSH_RECORD} does not hold a usable keypair`)
+  return decoded
+}
+
+/**
+ * Forget one browser's subscription.
+ *
+ * @param credentials - the persistent credential provider.
+ * @param endpoint - the push service URL to drop.
+ * @returns the state after the write; unchanged when nothing matched.
+ */
+async function deletePushSubscription (credentials, endpoint) {
+  const record = await credentials.modifyRecord(PUSH_RECORD, (current) => {
+    const decoded = readPushRecord(current)
+    if (decoded === undefined) return Promise.resolve(undefined)
+    const kept = decoded.subscriptions.filter((entry) => entry.endpoint !== endpoint)
+    if (kept.length === decoded.subscriptions.length) return Promise.resolve(undefined)
+    return Promise.resolve({
+      kind: 'grant',
+      payload: { version: 1, ...decoded.keys, subscriptions: kept },
+    })
+  })
+  return readPushRecord(record) ?? { keys: undefined, subscriptions: [] }
+}
+
+/**
+ * Read a delivery body, refusing one larger than any `Update`.
+ *
+ * The web server hands a route handler a live `IncomingMessage` and reads
+ * nothing on its own, so the body is consumed here. The limit is applied while
+ * reading rather than afterwards: an unbounded body would otherwise be buffered
+ * in full before the check that rejects it.
+ *
+ * @param request - the incoming request.
+ * @param limit - largest body accepted, in bytes.
+ * @returns the body as text.
+ */
+async function readWebhookBody (request, limit) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > limit) {
+      const error = new Error(`the delivery body is larger than ${String(limit)} bytes`)
+      error.code = 'too-large'
+      throw error
+    }
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 /**
@@ -1588,6 +2130,44 @@ export async function apply (ctx) {
   }
 
   /**
+   * The Telegram bot token currently in effect, and where it came from.
+   *
+   * Read on every call for the same reason the OAuth client is: the Settings
+   * form writes the credential store, and a saved token has to take effect
+   * without restarting the Host. The value itself never leaves this function —
+   * only the masked preview, which names the bot id and four tail characters.
+   *
+   * @returns `{ token, configured, source, masked, writable, problem }`.
+   */
+  const telegramState = async () => {
+    const described = await describeCredential(ctx.credentials, TELEGRAM_TOKEN_REF)
+    let token = ''
+    if (described.configured) {
+      try {
+        token = await readCredential(ctx.credentials, TELEGRAM_TOKEN_REF)
+      } catch (cause) {
+        return { token: '', ...described, problem: firstLine(cause) }
+      }
+    }
+    // A stored value that is not a token is reported as unconfigured: the bot
+    // cannot start from it, and saying "configured" would explain nothing.
+    const parsed = token === '' ? undefined : normaliseBotToken(token)
+    if (parsed !== undefined && !parsed.ok) {
+      return { token: '', configured: false, source: described.source, writable: described.writable, problem: parsed.problem }
+    }
+    return {
+      token: parsed === undefined ? '' : parsed.token,
+      configured: parsed !== undefined,
+      source: described.source,
+      writable: described.writable,
+      // The provider masks only a value this machine stores; an environment
+      // layer reports presence alone, so a `.env` token gets no preview either.
+      // The mask names the bot id and four tail characters, never the secret.
+      masked: parsed === undefined || described.source !== 'file' ? undefined : maskBotToken(parsed.token),
+    }
+  }
+
+  /**
    * The flat block the Settings form reads, built in one place so the status
    * route and the save answer cannot drift apart.
    *
@@ -1611,11 +2191,675 @@ export async function apply (ctx) {
     callback,
   })
 
+  /**
+   * What `getMe` said about the saved token, once it has been asked.
+   *
+   * Only a display fact — the bot's `@username` — so Settings can show which bot
+   * is connected. It is dropped whenever the token is replaced or forgotten, and
+   * never holds the token itself.
+   */
+  let botIdentity
+
+  /**
+   * The allowlist as the card shows it.
+   *
+   * A record the store cannot read is reported as broken rather than as an empty
+   * list: both close the bot, but only one of them is fixed by saving the list
+   * again, and the card has to say which it is.
+   *
+   * @returns `{ users, problem? }`.
+   */
+  const telegramUsersFacts = async () => {
+    try {
+      return { users: await readTelegramUsers(ctx.credentials) }
+    } catch (cause) {
+      return { users: [], problem: firstLine(cause) }
+    }
+  }
+
+  /**
+   * The `public.telegram` block: presence, masked preview, and which bot answered.
+   *
+   * Built here so the status route and the save answer report the same shape.
+   * The token itself has no field in this object and must not gain one: the form
+   * writes it, nothing reads it back.
+   *
+   * @param state - `{ configured, source, masked, writable, problem }` from {@link telegramState}.
+   * @returns the block the card renders.
+   */
+  const telegramFacts = async (state) => ({
+    configured: state.configured === true,
+    source: state.source,
+    masked: state.masked,
+    writable: state.writable,
+    problem: state.problem,
+    username: botIdentity?.username,
+    name: botIdentity?.name,
+    // The Telegram accounts the bot answers. Echoed because the card has to show
+    // what is stored in the very field the operator edits; an id is not a secret,
+    // and without it the form could not tell an empty list from a broken one.
+    users: await telegramUsersFacts(),
+    // Whether the bound chat mirrors the Session: the operator's own messages and
+    // the turn's final answer. Reported so the card has one source of truth for
+    // the switch it shows, and off when the store cannot say otherwise.
+    echo: await readTelegramEcho(ctx.credentials),
+    // Where Telegram is told to deliver, and whether that arrangement is in
+    // place: a saved token with no webhook is a bot that never answers, and the
+    // card has to say so rather than showing the token as working.
+    webhook: {
+      state: webhookView.state,
+      url: webhookView.url,
+      source: webhookView.source,
+      message: webhookView.message,
+      // Named so the card can explain where to point the setting, without
+      // shipping the value itself.
+      baseVariable: WEBHOOK_BASE_ENV,
+    },
+  })
+
+  /**
+   * Learn which bot the stored token belongs to, once.
+   *
+   * Called at activation and after a successful check, so the card can name the
+   * bot without every status read spending a request. A token saved while this
+   * Host runs is named by the save answer itself; one saved earlier is named
+   * here, and a token that is absent or refused simply leaves no name.
+   *
+   * @returns the identity, or undefined when there is none to learn.
+   */
+  const loadBotIdentity = async () => {
+    try {
+      const { token, configured } = await telegramState()
+      if (configured !== true) {
+        botIdentity = undefined
+        return undefined
+      }
+      const answer = await readBotIdentity(token, { timeoutMs: TELEGRAM_CHECK_TIMEOUT_MS })
+      botIdentity = answer.ok ? answer.bot : undefined
+    } catch {
+      // A store or network failure here costs only the name on the card.
+      botIdentity = undefined
+    }
+    return botIdentity
+  }
+
+  /**
+   * The webhook secret, minted on first use and then kept for the process.
+   *
+   * Both ends must hold the same value: it is written to Telegram when the
+   * webhook is registered and echoed back in a header on every delivery. It is
+   * cached because the receiver checks it on each delivery, and a store read per
+   * update would be the slowest part of answering a message.
+   *
+   * @returns the secret, or undefined when the store refused one.
+   */
+  let webhookSecret
+  let webhookSecretProblem
+  const ensureWebhookSecret = async () => {
+    if (webhookSecret !== undefined) return webhookSecret
+    try {
+      webhookSecret = await loadWebhookSecret(ctx.credentials)
+      webhookSecretProblem = undefined
+      return webhookSecret
+    } catch (cause) {
+      webhookSecretProblem = firstLine(cause)
+      return undefined
+    }
+  }
+
+  /**
+   * What this Host last arranged with Telegram, as the Settings card reports it.
+   *
+   * `state` is `idle` when there is no token to arrange anything for, `serving`
+   * when Telegram was told where to deliver, and `error` with a `message` when it
+   * could not be told — which is the difference between "the bot is silent" and
+   * "the bot was never reachable", and the only place that difference is visible.
+   *
+   * `bot` records which bot the arrangement belongs to. A webhook and a chat menu
+   * button live on the bot, not on this Host, so a token swapped for another
+   * bot's has to register them again; a regenerated token for the same bot leaves
+   * them in place, which is why the key is the id alone.
+   */
+  const webhookView = {
+    state: 'idle',
+    url: undefined,
+    source: undefined,
+    message: undefined,
+    bot: undefined,
+  }
+
+  /**
+   * Which bot a token belongs to, as a cache key.
+   *
+   * The identity the Bot API uses is the number before the colon; it appears in
+   * every bot link and is not a secret. The suffix is never part of a key, so no
+   * cache can leak it and a regenerated token still matches its own bot.
+   */
+  const botKeyOf = (token) => {
+    const colon = token.indexOf(':')
+    return colon === -1 ? token : token.slice(0, colon)
+  }
+
+  /**
+   * The address Telegram is told to dial, or the reason there is none.
+   *
+   * Two sources, in this order: `MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE`, for an
+   * owner who publishes through a router or a VPN node, and the Funnel authority,
+   * which is the one address this Host has already proved reachable from the
+   * internet. Neither is guessed at: an address Telegram cannot dial leaves a
+   * saved token that looks configured and answers nothing.
+   */
+  const webhookAddress = () => {
+    const configured = process.env[WEBHOOK_BASE_ENV]
+    if (typeof configured === 'string' && configured.trim() !== '') {
+      const parsed = normaliseWebhookBase(configured)
+      if (!parsed.ok) return { problem: `${WEBHOOK_BASE_ENV}: ${parsed.problem}` }
+      return {
+        base: parsed.base,
+        host: parsed.host,
+        port: parsed.port,
+        url: webhookUrl(parsed.base),
+        source: 'env',
+      }
+    }
+    const authority = view.authority
+    if (typeof authority !== 'string' || authority === '') {
+      return {
+        problem: 'No public address is published yet, so Telegram has nowhere to deliver. '
+          + `Set ${WEBHOOK_BASE_ENV} to an HTTPS address that reaches this Host.`,
+      }
+    }
+    if (view.public.state !== 'serving') {
+      return {
+        problem: `Tailscale Funnel is not serving https://${authority}/, so Telegram cannot reach it. `
+          + `Set ${WEBHOOK_BASE_ENV}, or fix the Funnel publication.`,
+      }
+    }
+    const parsed = normaliseWebhookBase(`https://${authority}`)
+    if (!parsed.ok) return { problem: `The published address cannot carry a webhook: ${parsed.problem}` }
+    return {
+      base: parsed.base,
+      host: parsed.host,
+      port: parsed.port,
+      url: webhookUrl(parsed.base),
+      source: 'funnel',
+    }
+  }
+
+  /**
+   * Register the receiver URL with Telegram, or withdraw it, once.
+   *
+   * Serialised because the lifecycle tick and a Settings save can arrive
+   * together, and two `setWebhook` calls racing would leave the losing answer
+   * reported. Every outcome is recorded instead of thrown: a bot that cannot be
+   * reached is a fact the card must show, not a reason to fail activation.
+   *
+   * @returns the reported view.
+   */
+  let webhookPending
+  // The input-row button is repaired on a slow beat, not on every tick: each pass
+  // costs a `getChatMenuButton` per allowlisted chat, and the tick repeats on the
+  // health interval. Kept outside the serialised body so the answer outlives one
+  // pass.
+  const MENU_RECHECK_MS = 60 * 1000
+  let menuCheckedFor
+  let menuCheckedAt = 0
+  const settleWebhook = () => {
+    const run = async () => {
+      const state = await telegramState()
+      if (state.configured !== true) {
+        // No token, nothing to register for; a webhook left from an earlier token
+        // is deleted where that token is still known (see the settings route).
+        Object.assign(webhookView, {
+          state: 'idle',
+          url: undefined,
+          source: undefined,
+          message: undefined,
+          bot: undefined,
+          menuBot: undefined,
+        })
+        return webhookView
+      }
+      // Which bot this arrangement belongs to: a webhook and a menu button live
+      // on the bot, not on this Host, so a swap to another bot's token has to
+      // register them again even when the public address is unchanged.
+      const bot = botKeyOf(state.token)
+      const address = webhookAddress()
+      if (address.problem !== undefined) {
+        Object.assign(webhookView, { state: 'error', url: undefined, source: undefined, message: address.problem })
+        return webhookView
+      }
+      // Telegram dials the operator's own name, so the Connection fence has to
+      // admit that authority — otherwise the route answers 403 and the bot looks
+      // mute while Telegram reports the deliveries as successful.
+      const authority = address.port === 443 ? address.host : `${address.host}:${String(address.port)}`
+      try {
+        if (!trustAuthority(ctx, authority)) {
+          Object.assign(webhookView, {
+            state: 'error',
+            url: address.url,
+            source: address.source,
+            message: `This Connection build does not expose the trustedHosts list, so ${authority} cannot be `
+              + 'admitted; add it to the connection row of the profile patch instead.',
+          })
+          return webhookView
+        }
+      } catch (cause) {
+        Object.assign(webhookView, { state: 'error', url: address.url, source: address.source, message: firstLine(cause) })
+        return webhookView
+      }
+      // Two different buttons are in play, and only one of them is this Host's to
+      // write. The one beside the input field takes exactly one value from the
+      // Bot API, so it is spent on the command list: the commands this bot
+      // publishes are only discoverable there, while the Mini App also hangs off
+      // the bot's profile as its Main Web App — a @BotFather setting, not an API
+      // call, which is why the chat-list button is not written here.
+      //
+      // A chat uses its own button when it has one, and only falls back to the
+      // value set without a `chat_id`. So setting the inherited button once is not
+      // enough: a chat that received an override — or lost its button to a client
+      // reset — keeps answering `default`, and the set call that created the
+      // inherited value reports success either way. The allowlisted chats are
+      // read back and repaired, on a slow beat rather than every tick.
+      //
+      // Arranged after the webhook and retried on its own, so a refused button is
+      // fixed on the next beat without spending a `setWebhook` on every tick and
+      // resetting the delivery queue.
+      const settleMenu = async (token) => {
+        const chats = await readTelegramUsers(ctx.credentials).catch((cause) => {
+          ctx.logger.warn(`mobile access: could not read the allowed Telegram accounts: ${firstLine(cause)}`)
+          return []
+        })
+        // The identity of one check: another bot or another allowlist makes the
+        // previous answer meaningless.
+        const identity = `${bot}\n${chats.join(',')}`
+        if (menuCheckedFor === identity && Date.now() - menuCheckedAt < MENU_RECHECK_MS) return
+        menuCheckedFor = identity
+        menuCheckedAt = Date.now()
+        if (webhookView.menuBot !== bot) {
+          const menu = await setChatMenuButton({ token, button: COMMAND_MENU_BUTTON })
+          if (menu.ok) Object.assign(webhookView, { menuBot: bot })
+          else ctx.logger.warn(`mobile access: Telegram refused the command menu button: ${menu.description}`)
+        }
+        for (const chatId of chats) {
+          const current = await getChatMenuButton({ token, chatId })
+          if (!current.ok) {
+            ctx.logger.warn(`mobile access: could not read the menu button of one chat: ${current.description}`)
+            continue
+          }
+          if (current.button.type === 'commands') continue
+          const fixed = await setChatMenuButton({ token, chatId, button: COMMAND_MENU_BUTTON })
+          if (!fixed.ok) {
+            ctx.logger.warn(`mobile access: Telegram refused the command menu button in one chat: ${fixed.description}`)
+          }
+        }
+      }
+      // Already arranged for this exact URL and this bot: the tick calls this every
+      // beat, and re-registering would spend a Bot API call and reset the delivery
+      // queue.
+      if (webhookView.state === 'serving' && webhookView.url === address.url && webhookView.bot === bot) {
+        await settleMenu(state.token)
+        return webhookView
+      }
+      const secret = await ensureWebhookSecret()
+      if (secret === undefined) {
+        Object.assign(webhookView, {
+          state: 'error', url: address.url, source: address.source, message: webhookSecretProblem,
+        })
+        return webhookView
+      }
+      const answer = await setWebhook({
+        token: state.token,
+        url: address.url,
+        secretToken: secret,
+        allowedUpdates: DEFAULT_ALLOWED_UPDATES,
+      })
+      if (!answer.ok) {
+        Object.assign(webhookView, {
+          state: 'error',
+          url: address.url,
+          source: address.source,
+          message: `Telegram refused the webhook: ${answer.description}`,
+        })
+        return webhookView
+      }
+      Object.assign(webhookView, {
+        state: 'serving', url: address.url, source: address.source, message: undefined, bot,
+      })
+      await settleMenu(state.token)
+      return webhookView
+    }
+    webhookPending = (webhookPending ?? Promise.resolve()).then(run, run)
+    return webhookPending
+  }
+
+  /**
+   * Withdraw the webhook this Host registered, if one is still known.
+   *
+   * Used when the token is forgotten and when the plugin is disposed: Telegram
+   * would otherwise keep redelivering to a path that no longer answers, which
+   * looks exactly like a broken bot. Best effort — the token may be gone.
+   *
+   * A webhook lives on the bot, not on this Host, so holding the token is not
+   * proof of authorship: another installation with the same token (a disposable
+   * test profile, a second machine) registers the same bot and expects to keep
+   * receiving updates. Withdrawing blindly silences that installation, which is
+   * exactly the broken bot this call exists to prevent. The withdrawal is
+   * therefore limited to the arrangement this process made itself: nothing is
+   * deleted unless the recorded view names this bot and Telegram still reports
+   * the URL that was written. A stale arrangement from an earlier process is
+   * repaired by the lifecycle tick, which re-registers the same URL instead of
+   * destroying another Host's delivery.
+   */
+  const clearWebhook = async () => {
+    const forget = () => Object.assign(webhookView, {
+      state: 'idle', url: undefined, source: undefined, message: undefined, bot: undefined, menuBot: undefined,
+    })
+    const state = await telegramState().catch(() => undefined)
+    if (state === undefined || state.configured !== true) {
+      forget()
+      return
+    }
+    const owned = webhookView.bot !== undefined
+      && webhookView.bot === botKeyOf(state.token)
+      && typeof webhookView.url === 'string'
+    if (!owned) {
+      forget()
+      return
+    }
+    const registered = await getWebhookInfo({ token: state.token }).catch(() => undefined)
+    if (registered === undefined || registered.ok !== true || registered.info.url !== webhookView.url) {
+      // Telegram points elsewhere now, so what would be deleted is no longer the
+      // arrangement this process made.
+      forget()
+      return
+    }
+    try {
+      await deleteWebhook({ token: state.token })
+    } catch {
+      // A withdrawal that failed costs a redelivery, not a working bot.
+    }
+    forget()
+  }
+
+  /**
+   * The bot runtime, once the services it needs are mounted.
+   *
+   * Undefined until then: the receiver still acknowledges deliveries, but an
+   * update that arrives without a runtime is refused loudly rather than acted on
+   * halfway.
+   */
+  let botRuntime
+
+  /**
+   * The bot runtime, mounted once the services it talks to exist.
+   *
+   * It needs the Session controller (prompt, cancel, model selection), the file
+   * uploads (photos and documents become turn attachments) and the question
+   * service (approvals and `ask-user` prompts are asked in the chat). Those are
+   * separate plugins and may be mounted after this one, so the runtime is built
+   * from an injected context rather than from `apply`'s own: a bot that started
+   * before them would refuse every message for the first turns of a boot.
+   *
+   * A Session reports to the chat bound to it. A Session with no binding reports
+   * to every allowlisted account, so a desktop turn is not silent. `readToken`
+   * re-reads the credential store on every call, so a token saved in Settings
+   * starts working without a restart.
+   */
+  ctx.inject(['sessionController', 'fileUploads', 'userQuestions'], (botCtx) => {
+    const runtime = createTelegramBot({
+      ctx: botCtx,
+      readToken: async () => (await telegramState()).token,
+      readUsers: () => readTelegramUsers(ctx.credentials),
+      // Read on every prompt and every finished turn, so a switch flipped in
+      // Settings takes effect without a restart. Never rejects: an unreadable
+      // setting leaves the bot quiet rather than costing an answer.
+      readEcho: () => readTelegramEcho(ctx.credentials),
+      // The archive is the Workspace registry's own set, the same one the Host's
+      // step gate reads. It is read through the outer context because the
+      // injected context names only the three services the bot cannot work
+      // without, and the registry may still be starting: `ctx.get` answers
+      // undefined until its fiber is active, which is why the runtime asks again
+      // on every list instead of storing the answer.
+      readArchive: () => ctx.get('workspaceRegistry'),
+      logger: ctx.logger,
+    })
+    botCtx.effect(() => {
+      const stop = runtime.start()
+      botRuntime = runtime
+      return () => {
+        // Cleared before stopping: a delivery that arrives while the listeners
+        // are being removed must see "no runtime" and say so, not reach a bot
+        // whose services are already gone.
+        if (botRuntime === runtime) botRuntime = undefined
+        stop()
+      }
+    })
+  })
+
+  /**
+   * Answer one Telegram delivery.
+   *
+   * The rules are the platform's: a `POST` only, a constant-time comparison of
+   * the secret header (a delivery that does not carry the secret never reaches a
+   * parser), a body limit applied while reading, and an acknowledgement written
+   * before the update is handled — Telegram redelivers an update whose delivery
+   * did not answer in time, and a slow turn would then run twice.
+   */
+  const handleWebhookDelivery = async (request, response) => {
+    if (request.method !== 'POST') {
+      response.writeHead(405, { allow: 'POST', 'content-type': 'text/plain; charset=utf-8' })
+      response.end('method not allowed\n')
+      return
+    }
+    const secret = await ensureWebhookSecret()
+    if (secret === undefined || !verifyWebhookSecret(request.headers, secret)) {
+      // No body and no detail: whoever guessed the path learns only that they
+      // guessed wrong, not which part of it was wrong.
+      response.writeHead(401, { 'cache-control': 'no-store' })
+      response.end()
+      return
+    }
+    let text
+    try {
+      text = await readWebhookBody(request, WEBHOOK_BODY_LIMIT)
+    } catch (cause) {
+      const tooLarge = cause?.code === 'too-large'
+      response.writeHead(tooLarge ? 413 : 400, { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
+      response.end(tooLarge ? 'too large\n' : 'unreadable body\n')
+      return
+    }
+    let update
+    try {
+      update = JSON.parse(text)
+    } catch {
+      response.writeHead(400, { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
+      response.end('not json\n')
+      return
+    }
+    response.writeHead(200, { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' })
+    response.end('ok\n')
+    const update_ = readUpdate(update)
+    if (update_.kind === 'ignored') return
+    const runtime = botRuntime
+    if (runtime === undefined) {
+      try {
+        ctx.logger.warn('mobile access: a Telegram update arrived before the bot runtime was mounted; it was acknowledged and dropped')
+      } catch {
+        // Logging is best effort and must not break the receiver.
+      }
+      return
+    }
+    try {
+      await runtime.handle(update_)
+    } catch (cause) {
+      try {
+        ctx.logger.warn(`mobile access: a Telegram update failed: ${firstLine(cause)}`)
+      } catch {
+        // Logging is best effort.
+      }
+    }
+  }
+
+  /**
+   * The `push` block: whether this Host can deliver, and to how many browsers.
+   *
+   * `supported` is about the Host, not the phone: it is true once a keypair
+   * exists or can be minted, which is what a browser needs before it can
+   * subscribe. The browser's own share — an HTTPS origin with a service worker —
+   * is answered by the page, because only it can see `navigator.serviceWorker`.
+   *
+   * The public key is reported because `pushManager.subscribe()` takes it as
+   * `applicationServerKey`; the private half has no field here and must not gain
+   * one.
+   *
+   * @returns the block the notification card renders.
+   */
+  const pushFacts = async () => {
+    try {
+      const state = await readPushState(ctx.credentials)
+      return {
+        supported: true,
+        publicKey: state.keys?.publicKey,
+        subscriptions: state.subscriptions.length,
+      }
+    } catch (cause) {
+      // A broken record closes pushing rather than the whole card: the page still
+      // notifies while it is open, and the message says what to delete.
+      return { supported: false, publicKey: undefined, subscriptions: 0, problem: firstLine(cause) }
+    }
+  }
+
+  /**
+   * The last non-empty assistant message of each running turn.
+   *
+   * `turn/end` carries the reason and nothing else, so the words have to be kept
+   * from the `assistant/message` events that precede it. Entries are dropped when
+   * the turn ends, and a new turn in the same chat starts empty, so the map holds
+   * one string per chat that is answering at this moment.
+   */
+  const pushAnswers = new Map()
+
+  /**
+   * When an open page last said it had dealt with a finished turn, per chat.
+   *
+   * An open page already notices the finished turn — and does it better, since it
+   * knows whether the operator is reading that chat — so its report is what keeps
+   * the phone from being woken for an answer already on screen. The report is a
+   * courtesy: a page that cannot send it costs a duplicate, and both notifications
+   * carry the same tag, so the browser replaces one with the other.
+   */
+  const pushHandled = new Map()
+
+  /**
+   * Deliver one notification to every subscribed browser.
+   *
+   * Refused endpoints are dropped from the record as they are met: a browser that
+   * cleared its data keeps an endpoint that no longer exists, and a push service
+   * answers 404 or 410 for exactly that case. Any other failure is counted and
+   * left alone — a service having a bad minute must not unsubscribe a phone.
+   *
+   * @param message - JSON body for the worker: `{ title, body, sessionId }`.
+   * @returns how many subscriptions were delivered to, refused as gone, or failed.
+   */
+  const deliverPush = async (message) => {
+    const counts = { sent: 0, gone: 0, failed: 0 }
+    let state
+    try {
+      state = await readPushState(ctx.credentials)
+    } catch (cause) {
+      ctx.logger.warn(`mobile access: push notifications are unavailable: ${firstLine(cause)}`)
+      counts.failed = 1
+      return counts
+    }
+    if (state.keys === undefined || state.subscriptions.length === 0) return counts
+    const subject = pushSubject(view.public.url === undefined ? undefined : view.authority)
+    for (const subscription of state.subscriptions) {
+      let request
+      try {
+        request = buildPushRequest({ subscription, keys: state.keys, subject, message })
+      } catch (cause) {
+        ctx.logger.warn(`mobile access: a push message could not be encrypted: ${firstLine(cause)}`)
+        counts.failed += 1
+        continue
+      }
+      let response
+      try {
+        response = await fetch(request.url, {
+          method: 'POST',
+          headers: request.headers,
+          body: request.body,
+          signal: AbortSignal.timeout(PUSH_TIMEOUT_MS),
+        })
+      } catch (cause) {
+        ctx.logger.warn(`mobile access: a push delivery failed: ${firstLine(cause)}`)
+        counts.failed += 1
+        continue
+      }
+      if (response.ok) {
+        counts.sent += 1
+        continue
+      }
+      if (response.status === 404 || response.status === 410) {
+        counts.gone += 1
+        try {
+          await deletePushSubscription(ctx.credentials, subscription.endpoint)
+        } catch (cause) {
+          ctx.logger.warn(`mobile access: a dead push subscription could not be dropped: ${firstLine(cause)}`)
+        }
+        continue
+      }
+      ctx.logger.warn(`mobile access: a push service refused a message with HTTP ${String(response.status)}`)
+      counts.failed += 1
+    }
+    return counts
+  }
+
+  /**
+   * The chat name a notification carries.
+   *
+   * The projection the chat list renders, read on demand rather than from a
+   * cached copy: a chat renamed a moment ago must be announced under its new
+   * name. A Host without the Session controller simply has no name to offer, and
+   * the phone shows its own fallback.
+   *
+   * @param session - the Session whose turn ended.
+   * @returns the title, or an empty string when there is none.
+   */
+  const titleOf = async (session) => {
+    try {
+      const controller = ctx.get('sessionController')
+      if (controller !== undefined && typeof controller.projections === 'function') {
+        const value = await controller.projections(
+          { sessionId: session.id },
+          AbortSignal.timeout(PUSH_TITLE_TIMEOUT_MS),
+        )
+        if (value?.kind === 'sequenced') {
+          const title = value.values?.title
+          if (typeof title === 'string' && title.trim() !== '') return title.trim()
+        }
+      }
+    } catch {
+      // A title is a courtesy; the answer's own words are the real news.
+    }
+    try {
+      const titles = ctx.get('sessionTitle')
+      if (titles !== undefined && typeof titles.get === 'function') {
+        const snapshot = titles.get(session)
+        if (typeof snapshot?.title === 'string' && snapshot.title.trim() !== '') return snapshot.title.trim()
+      }
+    } catch {
+      // Same: an optional service that refused costs only the heading.
+    }
+    return ''
+  }
+
   /** Status payload for the Settings section; never cached by the browser. */
   const payload = async () => {
     const signIn = await signInState()
     const signInProblemText = signIn.problem
     const google = await googleState()
+    const telegram = await telegramState()
     // The one URI the OAuth client must have registered: the Funnel sign-in
     // page's own origin, read over TLS. Reported so the form can show it and the
     // console can be filled in from here without guessing the hostname.
@@ -1652,6 +2896,12 @@ export async function apply (ctx) {
         qr: lanView.qr,
         message: lanView.message,
       },
+      // The bot's own block, apart from the publications: it needs no listener
+      // and no certificate, only outbound access to the Bot API.
+      telegram: await telegramFacts(telegram),
+      // Background delivery: whether this Host has a keypair to make
+      // subscriptions with, and how many browsers are subscribed.
+      push: await pushFacts(),
     }, { headers: { 'cache-control': 'no-store' } })
   }
 
@@ -1773,6 +3023,717 @@ export async function apply (ctx) {
     },
   }), 'mobile-access: oauth client route')
 
+  /**
+   * Save, check and forget the Telegram bot token.
+   *
+   * A route of its own for the reason the OAuth one is apart: a `POST` on the
+   * status route is the retry button, and saving a token is not a publication
+   * action. Exact routes are reachable only by the owner Peer, so the token
+   * travels from this form and nowhere else — and no answer carries it back,
+   * only the bot id and four tail characters, which cannot be used as a token.
+   *
+   * The body is JSON: `{ action: 'save' | 'check' | 'forget' | 'users' | 'echo' }`,
+   * with `token` for the first three and the value to store for the last two. A
+   * save with an empty `token` clears the stored one, which is how the form
+   * offers "stop using this bot" without a separate switch.
+   */
+  // The saved token is named on the card without spending a request per read:
+  // one lookup at activation is enough, and a later save replaces the answer.
+  // It is fire-and-forget because a slow Bot API must not delay the plugin's
+  // own activation, and it never rejects (see {@link loadBotIdentity}).
+  ctx.effect(() => { void loadBotIdentity() })
+
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: TELEGRAM_ROUTE_PATH,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const reply = (body, status = 200) => Response.json(body, {
+        status,
+        headers: { 'cache-control': 'no-store' },
+      })
+      let body
+      try {
+        body = await request.json()
+      } catch {
+        return reply({ ok: false, message: 'The request body is not JSON.' }, 400)
+      }
+      if (body === null || typeof body !== 'object') return reply({ ok: false, message: 'Empty request.' }, 400)
+      const action = typeof body.action === 'string' ? body.action : ''
+      if (action !== 'save' && action !== 'check' && action !== 'forget' && action !== 'users' && action !== 'echo') {
+        return reply({ ok: false, message: 'Unknown action.' }, 400)
+      }
+      const typed = typeof body.token === 'string' ? body.token : undefined
+      const credentials = ctx.credentials
+
+      if (action === 'users') {
+        // The allowlist is what decides who the bot answers, so it is kept on a
+        // route of its own terms: saved as text, reported back as the list that
+        // was actually stored, and refused whole when any line is not an id.
+        if (typeof credentials.modifyRecord !== 'function') {
+          return reply({ ok: false, message: 'The mounted credential provider cannot store values, so the list cannot be saved here.' }, 503)
+        }
+        const text = typeof body.users === 'string' ? body.users : ''
+        const parsed = parseAllowlist(text)
+        if (parsed.invalid.length > 0) {
+          return reply({
+            ok: false,
+            status: 'invalid',
+            invalid: parsed.invalid,
+            message: `These lines are not Telegram user ids: ${parsed.invalid.join(', ')}`,
+          }, 400)
+        }
+        try {
+          await writeTelegramUsers(credentials, parsed.ids)
+        } catch (cause) {
+          return reply({ ok: false, message: firstLine(cause) }, 500)
+        }
+        return reply({ ok: true, telegram: await telegramFacts(await telegramState()) })
+      }
+
+      if (action === 'echo') {
+        // A single flag, so there is no text to parse and nothing to refuse: the
+        // body either asks for it or does not, and anything else is off. It is
+        // stored on its own record so a save here never touches the allowlist.
+        if (typeof credentials.modifyRecord !== 'function') {
+          return reply({ ok: false, message: 'The mounted credential provider cannot store values, so the setting cannot be saved here.' }, 503)
+        }
+        try {
+          await writeTelegramEcho(credentials, body.echo === true)
+        } catch (cause) {
+          return reply({ ok: false, message: firstLine(cause) }, 500)
+        }
+        return reply({ ok: true, telegram: await telegramFacts(await telegramState()) })
+      }
+
+      if (action === 'forget') {
+        if (typeof credentials.unset !== 'function') {
+          return reply({ ok: false, message: 'The mounted credential provider cannot store values, so nothing can be forgotten here.' }, 503)
+        }
+        // Withdraw first, while the old token can still be used: a webhook left
+        // pointing at this Host keeps Telegram redelivering to a bot that no
+        // longer exists here.
+        await clearWebhook()
+        try {
+          await credentials.unset(TELEGRAM_TOKEN_REF)
+        } catch (cause) {
+          return reply({ ok: false, message: firstLine(cause) }, 500)
+        }
+        botIdentity = undefined
+        const state = await telegramState()
+        return reply({ ok: true, telegram: await telegramFacts(state) })
+      }
+
+      if (action === 'save') {
+        if (typeof credentials.set !== 'function' || typeof credentials.unset !== 'function') {
+          return reply({ ok: false, message: 'The mounted credential provider cannot store values, so the token cannot be saved here.' }, 503)
+        }
+        if (typed === undefined) return reply({ ok: false, message: 'The token is missing.' }, 400)
+        if (typed.trim() === '') {
+          // An empty field is the way to stop using the bot: the store holds no
+          // empty value, so this is an `unset` and not a write.
+          await clearWebhook()
+          try {
+            await credentials.unset(TELEGRAM_TOKEN_REF)
+          } catch (cause) {
+            return reply({ ok: false, message: firstLine(cause) }, 500)
+          }
+          botIdentity = undefined
+          return reply({ ok: true, telegram: await telegramFacts(await telegramState()) })
+        }
+        // A syntactically wrong paste is refused before anything is stored: a
+        // token that cannot start a bot would sit in Settings looking saved.
+        const parsed = normaliseBotToken(typed)
+        if (!parsed.ok) return reply({ ok: false, message: parsed.problem }, 400)
+        // The Bot API itself is the judge of whether the token works. Saving a
+        // token it refuses would turn a typo into a silent bot that never
+        // answers, so the check comes first and its answer decides the save.
+        const identity = await readBotIdentity(parsed.token, { timeoutMs: TELEGRAM_CHECK_TIMEOUT_MS })
+        if (!identity.ok) {
+          return reply({
+            ok: false,
+            status: identity.code,
+            detail: identity.description,
+            message: identity.code === 'network'
+              ? `The Bot API is unreachable from this machine: ${identity.description}`
+              : `Telegram refused the token: ${identity.description}`,
+          }, identity.code === 'network' ? 502 : 400)
+        }
+        // A webhook lives on the bot, so a token for a different bot would leave
+        // the previous bot still delivering into this Host: its updates would be
+        // answered with the new token. It is withdrawn while its own token is
+        // still readable, and the cached arrangement is forgotten because it
+        // belonged to that bot.
+        const previous = await telegramState()
+        if (previous.configured === true && botKeyOf(previous.token) !== botKeyOf(parsed.token)) {
+          try {
+            await deleteWebhook({ token: previous.token })
+          } catch {
+            // A failed withdrawal costs a stray delivery, not the new bot.
+          }
+          Object.assign(webhookView, {
+            state: 'idle', url: undefined, source: undefined, message: undefined, bot: undefined, menuBot: undefined,
+          })
+        }
+        try {
+          await credentials.set(TELEGRAM_TOKEN_REF, parsed.token)
+        } catch (cause) {
+          return reply({ ok: false, message: firstLine(cause) }, 500)
+        }
+        botIdentity = identity.bot
+        // Immediately, so the card can say whether Telegram now knows where to
+        // deliver: the answer is part of what a save reports, not a later guess.
+        await settleWebhook()
+        return reply({ ok: true, bot: identity.bot, telegram: await telegramFacts(await telegramState()) })
+      }
+
+      // Check: an explicit value in the body wins, so a token can be tried
+      // before it is saved; otherwise the stored one is checked.
+      const stored = await telegramState()
+      const candidate = typed !== undefined && typed.trim() !== '' ? typed.trim() : stored.token
+      if (candidate === '') {
+        return reply({
+          ok: false,
+          status: 'missing',
+          detail: 'Enter a bot token, or save one first.',
+        }, 400)
+      }
+      const parsed = normaliseBotToken(candidate)
+      if (!parsed.ok) return reply({ ok: false, status: 'format', detail: parsed.problem }, 400)
+      const identity = await readBotIdentity(parsed.token, { timeoutMs: TELEGRAM_CHECK_TIMEOUT_MS })
+      if (!identity.ok) {
+        return reply({ ok: false, status: identity.code, detail: identity.description })
+      }
+      // A check of the stored token is also the moment its identity is learned,
+      // so the card can name the bot without another round trip.
+      if (typed === undefined || typed.trim() === '') botIdentity = identity.bot
+      // And it is the one place a Bot API read of the delivery address belongs:
+      // an explicit gesture, not every status read. It names a webhook left by
+      // another machine, which is the usual reason a token looks right and the
+      // bot still answers nothing.
+      const address = webhookAddress()
+      const info = await getWebhookInfo({ token: parsed.token })
+      const delivery = describeWebhook({
+        info: info.ok ? info.info : undefined,
+        wanted: address.url,
+        problem: address.problem,
+      })
+      return reply({
+        ok: true,
+        status: 'ok',
+        detail: `@${identity.bot.username ?? identity.bot.id ?? '?'}`,
+        bot: identity.bot,
+        delivery,
+        telegram: await telegramFacts(await telegramState()),
+      })
+    },
+  }), 'mobile-access: telegram bot route')
+
+  /**
+   * Subscribe, unsubscribe and test one browser's push delivery.
+   *
+   * A route of its own, like the OAuth and Telegram ones, because a `POST` on the
+   * status route is the republish button. Exact routes answer only the owner
+   * Peer, so a subscription arrives from a browser that is already signed in —
+   * and a subscription is exactly the credential that lets this Host deliver to
+   * that browser, so it must not cross a wider audience.
+   *
+   * The body is JSON: `{ action: 'subscribe', subscription }`,
+   * `{ action: 'unsubscribe', endpoint }` or `{ action: 'test' }`.
+   */
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: PUSH_ROUTE_PATH,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const reply = (body, status = 200) => Response.json(body, {
+        status,
+        headers: { 'cache-control': 'no-store' },
+      })
+      let body
+      try {
+        body = await request.json()
+      } catch {
+        return reply({ ok: false, message: 'The request body is not JSON.' }, 400)
+      }
+      if (body === null || typeof body !== 'object') return reply({ ok: false, message: 'Empty request.' }, 400)
+      const action = typeof body.action === 'string' ? body.action : ''
+      if (action !== 'subscribe' && action !== 'unsubscribe' && action !== 'test'
+        && action !== 'handled' && action !== 'key') {
+        return reply({ ok: false, message: 'Unknown action.' }, 400)
+      }
+      // The page's own report, answered before the credential checks: it says what
+      // it has already shown, which needs no keypair and must not be refused just
+      // because the record is broken.
+      if (action === 'handled') {
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+        if (sessionId === '') return reply({ ok: false, message: 'The session id is missing.' }, 400)
+        pushHandled.set(sessionId, Date.now())
+        return reply({ ok: true })
+      }
+      const credentials = ctx.credentials
+      if (typeof credentials.modifyRecord !== 'function' || typeof credentials.readRecord !== 'function') {
+        return reply({ ok: false, message: 'The mounted credential provider cannot store values, so push cannot be arranged here.' }, 503)
+      }
+
+      if (action === 'key') {
+        // The public key a browser needs before it can subscribe at all. It used
+        // to be reported only once a subscription existed, which made subscribing
+        // impossible: the button waited for a key that the first subscription was
+        // supposed to create. Minting it here breaks that circle, and the pair is
+        // still created once — a browser that asks twice gets the same key.
+        try {
+          await ensurePushState(credentials)
+        } catch (cause) {
+          return reply({ ok: false, message: firstLine(cause) }, 500)
+        }
+        const facts = await pushFacts()
+        if (facts.supported !== true || typeof facts.publicKey !== 'string') {
+          return reply({ ok: false, message: facts.problem ?? 'This Host cannot arrange push.' }, 500)
+        }
+        return reply({ ok: true, push: facts })
+      }
+
+      if (action === 'subscribe') {
+        // Validated before anything is stored: an endpoint that is not HTTPS or
+        // keys of the wrong size would fail at send time with an error that says
+        // nothing about which browser sent it.
+        const subscription = readSubscription(body.subscription)
+        if (subscription === undefined) {
+          return reply({ ok: false, status: 'invalid', message: 'That push subscription is not usable.' }, 400)
+        }
+        try {
+          // Minting the keypair here, not at boot: the first subscription is what
+          // makes it necessary, and a browser that subscribes before the pair
+          // exists would otherwise be handed a key that cannot sign.
+          await ensurePushState(credentials)
+          await savePushSubscription(credentials, subscription)
+        } catch (cause) {
+          return reply({ ok: false, message: firstLine(cause) }, 500)
+        }
+        return reply({ ok: true, push: await pushFacts() })
+      }
+
+      if (action === 'unsubscribe') {
+        const endpoint = typeof body.endpoint === 'string' ? body.endpoint : ''
+        if (endpoint === '') return reply({ ok: false, message: 'The endpoint is missing.' }, 400)
+        try {
+          await deletePushSubscription(credentials, endpoint)
+        } catch (cause) {
+          return reply({ ok: false, message: firstLine(cause) }, 500)
+        }
+        return reply({ ok: true, push: await pushFacts() })
+      }
+
+      // Test: one notification to every subscribed browser, so the operator can
+      // see whether the arrangement works without waiting for a turn to finish.
+      const state = await pushFacts()
+      if (state.subscriptions === 0) {
+        return reply({ ok: false, status: 'empty', message: 'No browser is subscribed yet.' }, 400)
+      }
+      try {
+        const delivered = await deliverPush({
+          title: 'DeepSeek Harness',
+          body: 'Push notifications are working.',
+          sessionId: '',
+        })
+        // A push service that refused or could not be reached is not a success: the
+        // button exists to prove the path, so the answer has to be the truth about it.
+        if (delivered.sent === 0) {
+          return reply({
+            ok: false,
+            status: delivered.failed > 0 ? 'failed' : 'gone',
+            message: delivered.failed > 0
+              ? 'The push service could not be reached.'
+              : 'The push service no longer knows this subscription; subscribe again.',
+            push: await pushFacts(),
+          }, 502)
+        }
+        return reply({ ok: true, delivered: delivered.sent, push: await pushFacts() })
+      } catch (cause) {
+        return reply({ ok: false, message: firstLine(cause) }, 500)
+      }
+    },
+  }), 'mobile-access: push route')
+
+  /**
+   * Announce a finished turn to the subscribed browsers.
+   *
+   * The page does this while it is open and awake, from the session list it
+   * already holds; this listener is what covers the other half — a minimised
+   * window, a discarded tab, a sleeping phone — which is the whole point of Web
+   * Push and needs no page at all.
+   *
+   * The words are collected from `assistant/message` as they are logged, because
+   * `turn/end` carries only the reason: the answer is finished before the turn is
+   * closed. Only the last message is kept — a turn that ran tools has several, and
+   * the one that speaks to the operator is the final one.
+   *
+   * `global: true` is load-bearing, not decoration. A session publishes its events
+   * through a carrier that carries the session's scope key, and Cordis drops a
+   * tagged listener unless the listener's own context belongs to that scope or an
+   * ancestor of it. This bundle owns no session — the agents are composed under
+   * the core's own scopes — so without the flag the listener mounts, receives
+   * nothing, and every push silently disappears while the page-open path keeps
+   * working. That is exactly how it failed before: a turn ended, the page drew its
+   * own banner, the phone asleep drew none.
+   */
+  ctx.on('session/event', (session, event) => {
+    const type = event?.type
+    if (type === 'turn/start') {
+      pushAnswers.delete(session.id)
+      return
+    }
+    if (type === 'assistant/message') {
+      const text = assistantText(event.data?.message).trim()
+      // An empty message (reasoning only, or a tool call with no prose) must not
+      // erase the answer an earlier message of the same turn already produced.
+      if (text !== '') pushAnswers.set(session.id, text)
+      return
+    }
+    if (type !== 'turn/end') return
+    const answer = pushAnswers.get(session.id) ?? ''
+    pushAnswers.delete(session.id)
+    // A subagent's turn is not the answer the operator is waiting for: it ends
+    // several times per parent turn and each one would arrive as news. The header
+    // records it at creation and never changes, which is why it is read here
+    // rather than guessed from the parent.
+    if (session?.header?.origin === 'subagent') return
+    const reason = event.data?.reason
+    const endedAt = Date.now()
+    const sessionId = session.id
+    void (async () => {
+      const title = await titleOf(session)
+      const body = answer === ''
+        ? (typeof reason?.kind === 'string' && reason.kind !== 'completed' ? `The turn ended: ${reason.kind}.` : 'The answer is ready.')
+        : answer.slice(0, PUSH_BODY_LIMIT)
+      // An open page hears the same event and usually draws the notification
+      // itself, with the suppression and click handling only a page has. It gets
+      // a moment to say so; a page that is closed, discarded or asleep says
+      // nothing, and that is exactly the case this delivery exists for.
+      await new Promise((resolve) => setTimeout(resolve, PUSH_PAGE_GRACE_MS))
+      const handledAt = pushHandled.get(sessionId)
+      pushHandled.delete(sessionId)
+      if (handledAt !== undefined && handledAt >= endedAt) return
+      try {
+        await deliverPush({ title, body, sessionId, tag: `dsh-answer:${sessionId}` })
+      } catch (cause) {
+        ctx.logger.warn(`mobile access: a push notification failed: ${firstLine(cause)}`)
+      }
+    })()
+  }, { global: true })
+
+  /**
+   * The chat a prompt belongs to, or undefined when it belongs to none.
+   *
+   * A prompt reaches the waterfall from the Agent that asks it, so the Session is
+   * one hop away and the header is what says who is asking. A subagent's prompt is
+   * not the operator's to answer: it is a step inside a parent turn, and waking a
+   * phone for it would interrupt the very turn it belongs to.
+   *
+   * @param request - an approval or user-questions request.
+   * @returns `{ session, sessionId }`, or undefined.
+   */
+  const promptSessionOf = (request) => {
+    const session = request?.agent?.session
+    const sessionId = session?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    if (session?.header?.origin === 'subagent') return undefined
+    return { session, sessionId }
+  }
+
+  /**
+   * Announce a prompt that is now waiting for the operator.
+   *
+   * A prompt is the one event a finished-answer notification cannot cover. The
+   * turn is still running — often it is blocked on this very answer — so nothing
+   * ends, nothing is logged as an answer, and a phone whose page is closed hears
+   * nothing at all. That is exactly how a question went unanswered for an hour:
+   * the workspace asked, the screen was asleep, and the only copy of the question
+   * was in a window nobody had open.
+   *
+   * The wording is English on purpose, matching the sentences the finished-answer
+   * delivery already composes in this file: the Host has no locale to consult —
+   * a locale service exists only in the client — so a guessed language would be
+   * worse than a consistent one. What the prompt itself says is passed through
+   * verbatim, and that is the part the operator reads.
+   *
+   * No `pushHandled` suppression here, unlike a finished turn: a prompt has no
+   * page report to wait for, because the page draws no banner of its own for it.
+   * What the grace does catch is the one case where a banner would be noise — a
+   * prompt answered within two and a half seconds was answered by someone already
+   * looking at it. A prompt still waiting after that belongs to nobody who is at a
+   * screen, which is the case this exists for; a decision that takes longer and
+   * arrives while the operator is watching costs one redundant banner, and that is
+   * the cheaper of the two mistakes.
+   *
+   * @param request - the prompt.
+   * @param body - the sentence the notification carries.
+   * @param pending - the waterfall below this listener; it settles when the prompt
+   * does, which is how an immediate answer is recognised.
+   */
+  const announcePrompt = (request, body, pending) => {
+    const target = promptSessionOf(request)
+    if (target === undefined) return
+    if (request?.signal?.aborted === true) return
+    const text = typeof body === 'string' ? body.trim() : ''
+    if (text === '') return
+    let settled = false
+    const markSettled = () => { settled = true }
+    if (pending !== undefined && typeof pending.then === 'function') {
+      // Both outcomes mean the same thing here: answered, refused or cancelled,
+      // the prompt stopped waiting, so there is nothing left to announce.
+      pending.then(markSettled, markSettled)
+    }
+    if (typeof request?.signal?.addEventListener === 'function') {
+      request.signal.addEventListener('abort', markSettled, { once: true })
+    }
+    const timer = setTimeout(() => {
+      if (settled) return
+      void (async () => {
+        try {
+          const name = (await titleOf(target.session)) || 'DeepSeek Harness'
+          // One tag per chat: a prompt replaces the previous one for that chat, so
+          // asking twice does not leave two banners to dismiss. The chat still
+          // travels in `sessionId`, which is what a press needs to open it.
+          await deliverPush({
+            title: name,
+            body: text.slice(0, PUSH_BODY_LIMIT),
+            sessionId: target.sessionId,
+            tag: `dsh-prompt:${target.sessionId}`,
+          })
+        } catch (cause) {
+          ctx.logger.warn(`mobile access: a prompt notification failed: ${firstLine(cause)}`)
+        }
+      })()
+    }, PUSH_PAGE_GRACE_MS)
+    // A waiting prompt holds a timer for a couple of seconds and nothing else:
+    // the Host owns the process either way, so there is nothing to keep alive.
+    timer.unref?.()
+  }
+
+  /**
+   * The words of an approval request, as a notification body.
+   *
+   * The tool name is the fact the desktop window shows first, and the reason is
+   * the sentence that makes the decision possible; both fit the body limit. The
+   * locale map is flattened with no preferred language, which lands on `en` — the
+   * only entry every producer is required to provide.
+   *
+   * @param request - the approval request.
+   * @returns one paragraph, or an empty string when the request says nothing.
+   */
+  const approvalPushBody = (request) => {
+    const messages = botMessages('en')
+    const lines = [messages.approvalTitle]
+    if (typeof request?.toolName === 'string' && request.toolName !== '') {
+      lines.push(`${messages.approvalTool}: ${request.toolName}`)
+    }
+    const detail = flattenReason(request?.displayReason, '')
+      || (typeof request?.reason === 'string' ? request.reason : '')
+    if (detail !== '') lines.push(detail)
+    return lines.join('\n')
+  }
+
+  /**
+   * The words of a user-questions request, as a notification body.
+   *
+   * The options are named on the lock screen because that is what makes the
+   * question answerable from a glance — "which of these three" needs the three.
+   * A request of several questions shows the position, so the operator knows that
+   * answering this one is the first of more rather than the whole of it.
+   *
+   * Only the first question is quoted: the body is 200 bytes, and a banner that
+   * cut a question in the middle of its own words would be worse than one that
+   * names the first and lets the press open the chat.
+   *
+   * @param request - the questions request.
+   * @returns one paragraph, or an empty string when there is nothing to ask.
+   */
+  const questionPushBody = (request) => {
+    const questions = Array.isArray(request?.questions) ? request.questions : []
+    const first = questions[0]
+    const asked = typeof first?.question === 'string' ? first.question.trim() : ''
+    if (asked === '') return ''
+    const position = questions.length > 1 ? ` (1/${String(questions.length)})` : ''
+    const options = (Array.isArray(first?.options) ? first.options : [])
+      .map((option) => (typeof option?.label === 'string' ? option.label.trim() : ''))
+      .filter((label) => label !== '')
+      .slice(0, 3)
+    const lines = [`${botMessages('en').questionsTitle}${position}`, asked]
+    if (options.length > 0) lines.push(options.join(' / '))
+    return lines.join('\n')
+  }
+
+  // Prepended so the prompt is announced before any answerer further down the
+  // chain can settle it — the Telegram bot does exactly that when a chat is bound.
+  // Every path still settles the request itself by handing `next()` on: a prompt
+  // listener that answers or swallows the request would take the decision away
+  // from the window that is asking for it. The promise `next()` returns is also
+  // what says the prompt is over, so it is what cancels a pending announcement.
+  ctx.on('approval/request', (request, next) => {
+    const pending = next()
+    try {
+      announcePrompt(request, approvalPushBody(request), pending)
+    } catch (cause) {
+      ctx.logger.warn(`mobile access: an approval could not be announced: ${firstLine(cause)}`)
+    }
+    return pending
+  }, { prepend: true })
+
+  ctx.on('user-questions/request', (request, next) => {
+    const pending = next()
+    try {
+      announcePrompt(request, questionPushBody(request), pending)
+    } catch (cause) {
+      ctx.logger.warn(`mobile access: a question could not be announced: ${firstLine(cause)}`)
+    }
+    return pending
+  }, { prepend: true })
+
+  /**
+   * The receiver Telegram dials.
+   *
+   * A web server route rather than a Connection fetch route, and not by
+   * preference: Connection answers its own fetch routes only to the owner Peer,
+   * and Telegram is a stranger — its delivery would be refused with 403 before
+   * any code of this plugin ran. So the route is declared anonymous (the secret
+   * header is the admission) and it is exempted from the internet gate below,
+   * which would otherwise redirect the delivery into the sign-in page.
+   *
+   * The handler answers `200` before acting on the update, deliberately: a
+   * delivery Telegram considers unanswered is redelivered, and a slow turn would
+   * then start twice.
+   */
+  ctx.effect(() => {
+    // A host build without `register` has no way to answer a public path; the
+    // bot then reports itself unreachable instead of pretending.
+    if (typeof ctx.webServer.register !== 'function') {
+      Object.assign(webhookView, {
+        state: 'error',
+        message: 'This web server build offers no route registration, so Telegram deliveries cannot be received.',
+      })
+      return () => {}
+    }
+    return ctx.webServer.register({
+      kind: 'exact',
+      path: WEBHOOK_PATH,
+      auth: 'anonymous',
+      handler: (request, response) => handleWebhookDelivery(request, response),
+    })
+  }, 'mobile-access: telegram webhook route')
+
+  /**
+   * Answer one Mini App launch.
+   *
+   * The webview carries no cookie, so the signed `initData` string is the whole
+   * admission: it is verified against the bot token in effect, and the account
+   * in it is then checked against the same allowlist the bot itself uses. A
+   * launch that fails either is answered with a sentence, never with the page —
+   * the workspace behind this webview is the owner's.
+   *
+   * The answer is words rather than a status code because the page displays it
+   * verbatim; the status still distinguishes a refusal (`403`) from a broken
+   * payload (`400`) for anyone reading the network log.
+   */
+  const handleMiniAppCheck = async (request, response) => {
+    const reply = (status, state, text) => {
+      response.writeHead(status, { 'cache-control': 'no-store', 'content-type': 'application/json; charset=utf-8' })
+      response.end(JSON.stringify({ ok: status === 200, state, text }))
+    }
+    if (request.method !== 'POST') {
+      response.writeHead(405, { allow: 'POST', 'content-type': 'text/plain; charset=utf-8' })
+      response.end('method not allowed\n')
+      return
+    }
+    let initData
+    try {
+      initData = await readWebhookBody(request, MINI_APP_BODY_LIMIT)
+    } catch {
+      reply(400, 'refused', MINI_APP_TEXTS.refused)
+      return
+    }
+    const state = await telegramState()
+    const verified = verifyInitData({ initData, token: state.token })
+    if (!verified.ok) {
+      // The reason names the check, not the payload: the log is not the place for
+      // a signed user object.
+      ctx.logger.warn(`mobile access: a Mini App launch was refused: ${describeInitDataFailure(verified.reason)}`)
+      reply(400, 'refused', MINI_APP_TEXTS.refused)
+      return
+    }
+    // Only a verified launch may choose the language, and it chooses it by the
+    // same `language_code` the bot already answers in. An unsigned payload gets
+    // English because nothing about it is trusted, not even its locale.
+    const texts = miniAppMessages(verified.user?.language_code)
+    let allowed
+    try {
+      allowed = await readTelegramUsers(ctx.credentials)
+    } catch (cause) {
+      ctx.logger.warn(`mobile access: the Telegram allowlist cannot be read: ${firstLine(cause)}`)
+      reply(403, 'denied', texts.denied)
+      return
+    }
+    if (!isAllowedUser(verified.user?.id, allowed)) {
+      reply(403, 'denied', texts.denied)
+      return
+    }
+    reply(200, 'ready', texts.ready)
+  }
+
+  /**
+   * Serve the Mini App page and its launch check.
+   *
+   * Registered as server routes rather than as Connection fetch routes for the
+   * same reason the webhook is: Telegram's webview is not the owner Peer, so
+   * Connection would refuse it with `403` before the page could run its check.
+   * Both paths are exempted from the internet gate below, which would otherwise
+   * send the webview to a Google sign-in it cannot complete.
+   */
+  ctx.effect(() => {
+    if (typeof ctx.webServer.register !== 'function') return () => {}
+    const offs = [
+      ctx.webServer.register({
+        kind: 'exact',
+        path: MINI_APP_PATH,
+        auth: 'anonymous',
+        handler: (request, response) => {
+          if (request.method !== 'GET' && request.method !== 'HEAD') {
+            response.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' })
+            response.end('method not allowed\n')
+            return
+          }
+          // Always the `launch` page: the fragment holding the signed fields never
+          // reaches the server, so only the check below can settle the launch.
+          const html = renderMiniAppHtml({
+            state: 'launch',
+            chatUrl: typeof botIdentity?.username === 'string' && botIdentity.username !== ''
+              ? `https://t.me/${botIdentity.username}`
+              : undefined,
+          })
+          response.writeHead(200, {
+            'cache-control': 'no-store',
+            'content-type': 'text/html; charset=utf-8',
+            // The address is public; nothing in the page is worth a referrer.
+            'referrer-policy': 'no-referrer',
+          })
+          response.end(request.method === 'HEAD' ? undefined : html)
+        },
+      }),
+      ctx.webServer.register({
+        kind: 'exact',
+        path: MINI_APP_CHECK_PATH,
+        auth: 'anonymous',
+        handler: (request, response) => handleMiniAppCheck(request, response),
+      }),
+    ]
+    return () => {
+      for (const off of offs) {
+        if (typeof off === 'function') off()
+      }
+    }
+  }, 'mobile-access: telegram mini app')
+
   // A `webserver/request` listener answers before route selection and admission,
   // which is what the entry document needs: it holds no secret, it must load
   // before any cookie exists, and a route would be refused with 403 on an
@@ -1822,6 +3783,20 @@ export async function apply (ctx) {
   // every profile that has it, so it answers a tokenized `/` itself and the token
   // is still exchanged. A subresource request for `/` is not a launch and is left
   // alone: a redirect would only move the failure somewhere else.
+  //
+  // The second reason to divert is the absence of the foreign report. A browser
+  // on the tailnet publication — the address the phone dials, served on the same
+  // HTTPS port — is no proxy stranger: Tailscale forwards the device's own
+  // `100.64.0.0/10` address, so the internet gate above treats it as a device of
+  // this tailnet and lets the navigation through, and the app route then needs a
+  // session that the device may not have. Connection's fence answers its own
+  // `unauthorized` for that, one word on a blank page with nothing to click,
+  // which is what a freshly installed app showed on its first launch. Such a
+  // navigation is sent to the sign-in page instead, the one page that can create
+  // the session it lacks. Only the tailnet authority is treated this way: the
+  // local-network publication and loopback are documented as needing no sign-in,
+  // and only `/` is diverted — the sign-in routes, the install files and the
+  // service worker live on other paths.
   ctx.on('webserver/request', (request, response, next) => {
     if (request.method !== 'GET' && request.method !== 'HEAD') return next()
     const headers = request.headers ?? {}
@@ -1830,16 +3805,33 @@ export async function apply (ctx) {
     if (url.pathname !== '/') return next()
     const destination = headerValue(headers, 'sec-fetch-dest')
     if (destination !== undefined && destination !== 'document') return next()
-    if (!foreignBrowserSource(headers)) return next()
     const authorities = [view.authority, lanView.authority].filter((value) => typeof value === 'string')
     if (!entryHostAllowed(headers.host, authorities)) return next()
-    response.writeHead(302, {
-      'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer',
-      location: `${ENTRY_PATH}${url.search}`,
-    })
-    response.end()
-    return undefined
+    const divert = (location) => {
+      response.writeHead(302, {
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+        location,
+      })
+      response.end()
+      return undefined
+    }
+    if (foreignBrowserSource(headers)) return divert(`${ENTRY_PATH}${url.search}`)
+    // A navigation the browser did not mark, which only a document can be: an
+    // API call to `/` carries neither marker and must keep its own refusal.
+    if (destination === undefined && !(headerValue(headers, 'accept') ?? '').includes('text/html')) return next()
+    const host = headerValue(headers, 'host')
+    const tailnet = typeof view.authority === 'string' && typeof host === 'string'
+      && host.toLowerCase() === view.authority.toLowerCase()
+    if (!tailnet) return next()
+    // A tailnet device without a session is not refused with one word: it is
+    // shown the page that can sign it in. Without a signing secret nothing could
+    // verify a session at all, and the refusal downstream explains itself.
+    if (sessionSecret === undefined) return next()
+    if (signedInClient(view.authority, headers, sessionSecret) !== undefined) return next()
+    // A launch-link cookie is a session too, just one this plugin did not mint.
+    if (admittedByConnection(ctx, request)) return next()
+    return divert(LOGIN_PATH)
   })
 
   // The install manifest is answered here, not by the frontend's copy:
@@ -1875,6 +3867,38 @@ export async function apply (ctx) {
       'content-type': 'application/manifest+json; charset=utf-8',
     })
     response.end(request.method === 'HEAD' ? undefined : MANIFEST_BODY)
+    return undefined
+  })
+
+  // The service worker, for the notifications an open page cannot raise on a
+  // phone.
+  //
+  // Served from a listener like the manifest, and for the same reason: the file
+  // is this plugin's, not the frontend's, and a request-time listener runs before
+  // route selection. It sits behind the address list but ahead of the sign-in,
+  // because a browser fetches a worker script as a subresource of the page and
+  // treats any redirect, let alone a redirect to an HTML sign-in page, as a
+  // failed registration: the page would then quietly fall back to `new
+  // Notification()`, which Android refuses. The exemption is exactly one path
+  // and it carries no data.
+  //
+  // `no-cache` rather than an immutable answer: the browser revalidates the
+  // worker on every page load, so a fixed worker reaches an open tab instead of
+  // waiting out a cache entry.
+  ctx.on('webserver/request', (request, response, next) => {
+    /* v8 ignore next -- node:http always supplies url on server requests. */
+    const url = new URL(request.url ?? '/', 'http://dsh.invalid')
+    if (url.pathname !== SERVICE_WORKER_PATH) return next()
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      response.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' })
+      response.end('method not allowed\n')
+      return undefined
+    }
+    response.writeHead(200, {
+      'cache-control': 'no-cache',
+      'content-type': 'text/javascript; charset=utf-8',
+    })
+    response.end(request.method === 'HEAD' ? undefined : SERVICE_WORKER_BODY)
     return undefined
   })
 
@@ -2187,6 +4211,15 @@ export async function apply (ctx) {
     if (!arrivesFromInternet(headers)) return next()
     const url = new URL(request.url ?? '/', 'http://dsh.invalid')
     const authority = publishedAuthority(headers)
+    // A Telegram delivery carries no cookie and no browser, so nothing below can
+    // admit it: it is let through to its own route, where the secret header is
+    // the admission. The path alone is not enough — the route refuses a delivery
+    // whose secret does not match.
+    if (url.pathname === WEBHOOK_PATH) return next()
+    // The Mini App runs inside Telegram's webview, which has no Google session and
+    // cannot complete a sign-in: the signed launch and the allowlist are its
+    // admission. The check verifies the signature before it answers anything.
+    if (url.pathname === MINI_APP_PATH || url.pathname === MINI_APP_CHECK_PATH) return next()
     const signedIn = authority !== undefined && sessionSecret !== undefined
       && signedInClient(authority, headers, sessionSecret) !== undefined
     // A sign-in that already succeeded is not re-judged by the address list: the
@@ -2209,7 +4242,13 @@ export async function apply (ctx) {
     // session cookie, and the browser cannot install a page whose manifest it
     // was refused. They stay behind the address list, which decides reachability
     // of this publication as a whole.
-    if ((request.method === 'GET' || request.method === 'HEAD') && INSTALL_ASSETS.has(url.pathname)) {
+    //
+    // The service worker is here for a different reason and with the same
+    // ordering: a browser registers it as a subresource, and a redirect for that
+    // fetch is a failed registration rather than a way to sign in. Behind the
+    // address list it still cannot be pulled from an excluded network.
+    if ((request.method === 'GET' || request.method === 'HEAD')
+      && (INSTALL_ASSETS.has(url.pathname) || url.pathname === SERVICE_WORKER_PATH)) {
       return next()
     }
     if (url.pathname === LOGIN_PATH) return next()
@@ -2265,6 +4304,10 @@ export async function apply (ctx) {
       }
       void enqueue().then(() => {
         if (stopped) return
+        // The address Telegram dials depends on the publications just settled:
+        // a boot without a published authority has none to offer, and one that
+        // has just come up must be told about it without a manual retry.
+        void settleWebhook()
         // Re-ask the fence itself rather than trusting our own bookkeeping: an
         // entry this plugin added is not guaranteed to outlive a reload.
         const tailnetHolds = view.state !== 'serving'
@@ -2323,13 +4366,16 @@ export async function apply (ctx) {
       // nothing is gained by leaving it bound while the tailnet handler is
       // withdrawn.
       const dropped = closeBridge().catch(() => undefined)
-      if (publishedTarget === undefined) return dropped
+      // The webhook goes too: this Host is what answered it, and Telegram would
+      // otherwise keep delivering into a path nothing serves.
+      const cleared = clearWebhook().catch(() => undefined)
+      if (publishedTarget === undefined) return Promise.all([dropped, cleared])
       publishedTarget = undefined
       const cli = resolveCli()
       // The public half is withdrawn explicitly: this plugin turned Funnel on, so
       // it turns it off rather than leaving a machine reachable from the internet
       // after the plugin is gone.
-      return Promise.all([dropped, withdrawFunnel(cli), withdrawServe(cli)])
+      return Promise.all([dropped, cleared, withdrawFunnel(cli), withdrawServe(cli)])
     }
   }, 'mobile-access: publication lifecycle')
 

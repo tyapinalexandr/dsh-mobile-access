@@ -1,0 +1,1019 @@
+/**
+ * What the Telegram bot says and how it decides, without a network.
+ *
+ * Every function here is pure: it turns an `Update` or a piece of Session data
+ * into text and buttons, and returns data. The polling loop, the throttled
+ * edits and the calls to `sessionController` live in `bot-runtime.js`, so the
+ * wording and the menu layout can be tested by calling functions.
+ *
+ * Button payloads are the one place where a wire limit reaches the design: the
+ * Bot API allows 64 *bytes* of `callback_data`, and a Session id is longer than
+ * that on its own. A menu therefore carries an index into a list the runtime
+ * keeps, addressed by a short menu id, never the id of the thing itself.
+ */
+
+import { MAX_CALLBACK_BYTES } from './telegram.js'
+
+/**
+ * Commands published with `setMyCommands`; the Bot API allows at most 100.
+ *
+ * The order here is the order the menu shows, so it is the order of use: the two
+ * commands a turn needs first, then the two that describe it, then the two lists
+ * and the help. `/start` is deliberately absent — Telegram sends it when a chat
+ * is opened, but it prints the same greeting `/help` does, and an entry that adds
+ * nothing to `/help` is one tap of noise.
+ */
+export const BOT_COMMANDS = ['new', 'stop', 'model', 'status', 'chats', 'archive', 'help']
+
+/** How long a rendered menu stays addressable by its callback buttons. */
+export const MENU_TTL_MS = 30 * 60 * 1000
+
+/** How many menus one chat may hold before the oldest is dropped. */
+export const MENU_CAP = 8
+
+/**
+ * Wording in the two languages this plugin already speaks.
+ *
+ * Telegram reports the sender's own `language_code`, so the bot answers in the
+ * language of the person typing rather than in the Host's locale. Anything that
+ * is not Russian falls back to English.
+ *
+ * @param locale - a Telegram `language_code`, such as `ru`.
+ * @returns the table of strings for that sender.
+ */
+export function botMessages (locale) {
+  const russian = typeof locale === 'string' && locale.toLowerCase().startsWith('ru')
+  return russian ? RU : EN
+}
+
+const EN = {
+  help: [
+    'I am the bot for this workspace: every message you send is a turn in the chosen chat, and the answer comes back here.',
+    '',
+    '/new — start a new chat',
+    '/stop — stop the running turn',
+    '/model — choose the model and the thinking level',
+    '/status — what this chat is doing',
+    '/chats — pick the chat to work in',
+    '/archive — open an archived chat',
+    '/help — this text',
+  ].join('\n'),
+  startNoChats: 'No chat is chosen yet. Send /new to start one, or /chats to pick an existing one.',
+  chatsTitle: 'Chats',
+  chatsMore: 'Showing {shown} of {total}.',
+  chatsEmpty: 'There are no chats yet. /new starts one.',
+  chatsHint: 'Tap a chat to work in it. /archive opens the archived ones.',
+  archiveTitle: 'Archived chats',
+  archiveEmpty: 'There are no archived chats.',
+  archiveHint: 'Tap a chat to restore it and work in it.',
+  archiveRestored: 'Restored and chosen',
+  archiveUnavailable: 'This Host does not expose the archive, so archived chats cannot be listed.',
+  chatsUnavailable: 'The chat list is unavailable: this Host does not expose the archive, so an archived chat could not be told apart from a live one. Try again later.',
+  chatArchived: 'This chat is archived, so the Host will not run a turn in it. Send /archive to restore it or /chats to pick another one.',
+  current: 'current',
+  chosen: 'Now working in',
+  menuStale: 'This menu is out of date. Send the command again.',
+  newCreating: 'Starting a new chat…',
+  newReady: 'New chat ready. Send a message.',
+  newFailed: 'Could not start a chat',
+  modelTitle: 'Models',
+  modelEmpty: 'No model is available right now.',
+  modelHint: 'Tap a model. Its thinking level is chosen in the next step.',
+  modelNoReasoning: 'This model has no thinking level.',
+  modelChooseEffort: 'Thinking level for',
+  modelEffortHint: 'Tap a level. It applies to the next turn, not the running one.',
+  modelSet: 'Model set',
+  modelSetEffort: 'Thinking level set',
+  modelFailed: 'Could not change the model',
+  statusIdle: 'Idle.',
+  statusRunning: 'A turn is running.',
+  statusQueued: 'Queued messages',
+  statusChat: 'Chat',
+  statusModel: 'Model',
+  statusDefaultModel: 'from the chat default',
+  stopNothing: 'Nothing is running in this chat.',
+  stopAsked: 'Stopping…',
+  stopNoSession: 'No chat is chosen yet.',
+  thinking: 'Thinking…',
+  noAnswer: 'The turn ended without an answer.',
+  echoUser: 'Your message:',
+  echoImage: 'Image:',
+  echoFile: 'File:',
+  headerPrompt: 'PROMPT',
+  headerAnswer: 'ANSWER',
+  headerWorkspace: 'Workspace',
+  headerModel: 'Model',
+  headerContext: 'Context window',
+  headerReasoning: 'Thinking',
+  headerFast: 'Fast mode',
+  headerOn: 'on',
+  headerOff: 'off',
+  headerDefault: 'provider default',
+  headerNever: 'not offered',
+  headerUnknown: 'unknown',
+  failedTurn: 'The turn failed',
+  cancelled: 'The turn was cancelled.',
+  interrupted: 'The turn was interrupted.',
+  busyHint: 'A turn is already running in this chat. Tap /stop to cancel it.',
+  unsupported: 'That kind of message is not handled here; send text, a photo or a file.',
+  thinkingTitle: 'Thinking',
+  approvalTitle: 'Approval needed',
+  approvalTool: 'Tool',
+  approvalAllow: 'Allow once',
+  approvalReject: 'Reject',
+  approvalGone: 'This approval has expired. Wait for the next prompt.',
+  approvalAnswered: 'Answered',
+  questionsTitle: 'Question',
+  questionsAnswered: 'Answered',
+  questionCustom: 'Type your answer as a message.',
+  attachmentFailed: 'Could not download the attachment',
+  attachmentTooLarge: 'The file is too large for the bot to download.',
+  denied: 'This bot only answers its owner. Ask the owner to allow this account.',
+  privateOnly: 'Write to me in a private chat: a group would show this workspace to everyone in it.',
+  sendFailed: 'Could not reach the chat',
+  menuChatsButton: 'Chats',
+  menuArchiveButton: 'Archive',
+  menuNewButton: 'New chat',
+  menuModelButton: 'Model',
+  menuStatusButton: 'Status',
+  menuStopButton: 'Stop',
+}
+
+const RU = {
+  help: [
+    'Я бот этого рабочего пространства: каждое ваше сообщение — ход в выбранном чате, ответ приходит сюда.',
+    '',
+    '/new — новый чат',
+    '/stop — остановить текущий ход',
+    '/model — модель и уровень размышления',
+    '/status — что происходит в чате',
+    '/chats — выбрать чат',
+    '/archive — открыть архивный чат',
+    '/help — эта справка',
+  ].join('\n'),
+  startNoChats: 'Чат пока не выбран. Отправьте /new, чтобы начать новый, или /chats, чтобы выбрать существующий.',
+  chatsTitle: 'Чаты',
+  chatsMore: 'Показано {shown} из {total}.',
+  chatsEmpty: 'Чатов ещё нет. /new начинает новый.',
+  chatsHint: 'Нажмите на чат, чтобы работать в нём. /archive открывает архивные.',
+  archiveTitle: 'Архивные чаты',
+  archiveEmpty: 'Архивных чатов нет.',
+  archiveHint: 'Нажмите на чат, чтобы вернуть его из архива и работать в нём.',
+  archiveRestored: 'Возвращён из архива и выбран',
+  archiveUnavailable: 'Этот Host не отдаёт архив, поэтому архивные чаты не показать.',
+  chatsUnavailable: 'Список чатов недоступен: Host не отдаёт архив, поэтому архивный чат не отличить от обычного. Попробуйте позже.',
+  chatArchived: 'Этот чат в архиве, и Host не станет выполнять в нём ход. Отправьте /archive, чтобы вернуть его, или /chats, чтобы выбрать другой.',
+  current: 'текущий',
+  chosen: 'Теперь работаем в чате',
+  menuStale: 'Меню устарело. Отправьте команду заново.',
+  newCreating: 'Начинаю новый чат…',
+  newReady: 'Новый чат готов. Отправляйте сообщение.',
+  newFailed: 'Не удалось начать чат',
+  modelTitle: 'Модели',
+  modelEmpty: 'Сейчас нет доступной модели.',
+  modelHint: 'Нажмите модель. Уровень размышления выбирается следующим шагом.',
+  modelNoReasoning: 'У этой модели нет уровня размышления.',
+  modelChooseEffort: 'Уровень размышления для',
+  modelEffortHint: 'Нажмите уровень. Он применится к следующему ходу, а не к текущему.',
+  modelSet: 'Модель выбрана',
+  modelSetEffort: 'Уровень размышления выбран',
+  modelFailed: 'Не удалось сменить модель',
+  statusIdle: 'Свободен.',
+  statusRunning: 'Идёт ход.',
+  statusQueued: 'Сообщений в очереди',
+  statusChat: 'Чат',
+  statusModel: 'Модель',
+  statusDefaultModel: 'по умолчанию в чате',
+  stopNothing: 'В этом чате ничего не выполняется.',
+  stopAsked: 'Останавливаю…',
+  stopNoSession: 'Чат пока не выбран.',
+  thinking: 'Думаю…',
+  noAnswer: 'Ход закончился без ответа.',
+  echoUser: 'Ваше сообщение:',
+  echoImage: 'Изображение:',
+  echoFile: 'Файл:',
+  headerPrompt: 'ЗАПРОС',
+  headerAnswer: 'ОТВЕТ',
+  headerWorkspace: 'Рабочая область',
+  headerModel: 'Модель',
+  headerContext: 'Контекстное окно',
+  headerReasoning: 'Размышление',
+  headerFast: 'Быстрый режим',
+  headerOn: 'включено',
+  headerOff: 'выключено',
+  headerDefault: 'по умолчанию',
+  headerNever: 'не предлагается',
+  headerUnknown: 'неизвестно',
+  failedTurn: 'Ход завершился ошибкой',
+  cancelled: 'Ход отменён.',
+  interrupted: 'Ход прерван.',
+  busyHint: 'В этом чате уже идёт ход. Нажмите /stop, чтобы отменить его.',
+  unsupported: 'Такие сообщения я пока не обрабатываю; пришлите текст, фото или файл.',
+  thinkingTitle: 'Размышления',
+  approvalTitle: 'Нужно подтверждение',
+  approvalTool: 'Инструмент',
+  approvalAllow: 'Разрешить один раз',
+  approvalReject: 'Отклонить',
+  approvalGone: 'Подтверждение устарело. Дождитесь следующего запроса.',
+  approvalAnswered: 'Ответ отправлен',
+  questionsTitle: 'Вопрос',
+  questionsAnswered: 'Ответ отправлен',
+  questionCustom: 'Напишите ответ обычным сообщением.',
+  attachmentFailed: 'Не удалось скачать вложение',
+  attachmentTooLarge: 'Файл слишком велик, бот не может его скачать.',
+  denied: 'Этот бот отвечает только владельцу. Попросите владельца разрешить этот аккаунт.',
+  privateOnly: 'Пишите мне в личном чате: в группе это рабочее пространство увидят все её участники.',
+  sendFailed: 'Не удалось связаться с чатом',
+  menuChatsButton: 'Чаты',
+  menuArchiveButton: 'Архив',
+  menuNewButton: 'Новый чат',
+  menuModelButton: 'Модель',
+  menuStatusButton: 'Состояние',
+  menuStopButton: 'Стоп',
+}
+
+/**
+ * The `setMyCommands` payload for one locale.
+ *
+ * Command names are ASCII and identical in both languages; only the
+ * description follows the locale, which is why this is derived from the same
+ * table the bot answers with.
+ *
+ * @param messages - a table from {@link botMessages}.
+ * @returns `{ command, description }` pairs within the platform limits.
+ */
+export function commandPayload (messages) {
+  const describe = (command) => {
+    const line = messages.help.split('\n').find((line) => line.startsWith(`/${command} `))
+    // A command with no help line still needs a description: the Bot API refuses
+    // an empty one, and the bare name is better than dropping the entry.
+    if (line === undefined) return command
+    // The help line is "`/chats` — pick the chat", so what follows the name is a
+    // separator and then the description. Copying the separator in is what made
+    // every menu entry read "— pick the chat".
+    return line.slice(command.length + 1).replace(/^\s*[\u2014\u2013-]+\s*/, '').trim() || command
+  }
+  return BOT_COMMANDS.map((command) => ({ command, description: describe(command).slice(0, 256) }))
+}
+
+/**
+ * Split a message into a command and its argument.
+ *
+ * Telegram writes commands as `/name` or `/name@this_bot`, and the mention form
+ * is what a group chat sends when several bots are present, so the suffix is
+ * dropped rather than compared. A message that is not a command is returned
+ * with `command: ''` and the whole text as `rest`.
+ *
+ * @param text - message text, possibly empty.
+ * @returns `{ command, rest }`, both trimmed.
+ */
+export function parseCommand (text) {
+  const value = typeof text === 'string' ? text.trim() : ''
+  if (!value.startsWith('/')) return { command: '', rest: value }
+  const space = value.search(/\s/)
+  const head = space === -1 ? value : value.slice(0, space)
+  const rest = space === -1 ? '' : value.slice(space).trim()
+  const at = head.indexOf('@')
+  const name = (at === -1 ? head : head.slice(0, at)).slice(1).toLowerCase()
+  return { command: name, rest }
+}
+
+/**
+ * One inline button whose payload is known to fit.
+ *
+ * The limit is bytes, not characters, and a cut in the middle of a UTF-8
+ * sequence would be invalid JSON for the Bot API, so the payload is built from
+ * ASCII ids only and the length is asserted here rather than at send time.
+ *
+ * @param text - button label.
+ * @param data - callback payload.
+ * @returns the Bot API `InlineKeyboardButton`.
+ */
+export function button (text, data) {
+  const payload = Buffer.byteLength(data, 'utf8')
+  if (payload > MAX_CALLBACK_BYTES) {
+    throw new Error(`callback_data is ${String(payload)} bytes; the Bot API allows ${String(MAX_CALLBACK_BYTES)}`)
+  }
+  return { text, callback_data: data }
+}
+
+/**
+ * A keyboard of one button per row, which keeps long titles readable on a
+ * phone: two columns would truncate the names this bot shows.
+ *
+ * @param rows - buttons already built by {@link button}.
+ * @returns the Bot API `InlineKeyboardMarkup`, or undefined when there are none.
+ */
+export function keyboard (rows) {
+  if (rows.length === 0) return undefined
+  return { inline_keyboard: rows.map((row) => (Array.isArray(row) ? row : [row])) }
+}
+
+/**
+ * Keep a chat title short enough to sit on one button.
+ *
+ * @param title - the Session title, possibly empty.
+ * @param messages - the sender's table, for the fallback word.
+ * @returns one line, at most 48 characters.
+ */
+export function shortTitle (title, messages) {
+  const value = typeof title === 'string' ? title.replace(/\s+/g, ' ').trim() : ''
+  if (value === '') return messages.statusChat
+  return value.length > 48 ? `${value.slice(0, 47)}…` : value
+}
+
+/**
+ * A reason a prompt shows, in one reader's language.
+ *
+ * An approval request carries a locale map rather than one sentence, because
+ * every front end shows the same request in its own language; an older producer
+ * may still send a plain string.
+ *
+ * @param value - `displayReason`, as the request carries it.
+ * @param locale - a language tag, such as `ru` or `ru-RU`; empty means "the map's own fallback".
+ * @returns the sentence, or an empty string when the map has nothing usable.
+ */
+export function flattenReason (value, locale) {
+  if (typeof value === 'string') return value
+  if (value === null || typeof value !== 'object') return ''
+  const exact = typeof locale === 'string' && locale !== '' ? value[locale] : undefined
+  if (typeof exact === 'string' && exact !== '') return exact
+  const short = typeof locale === 'string' ? locale.split('-')[0] : ''
+  const near = short === '' ? undefined : value[short]
+  if (typeof near === 'string' && near !== '') return near
+  return typeof value.en === 'string' ? value.en : ''
+}
+
+/**
+ * The chat list and the buttons that switch to one of them.
+ *
+ * The same renderer draws both lists, because they differ only in their wording:
+ * `/chats` shows the chats a turn may run in and `/archive` the ones the Host has
+ * archived. Keeping them apart is not cosmetic — the Host refuses a step in an
+ * archived Session, so a chat it would silently refuse must not sit in the list
+ * someone picks from day to day.
+ *
+ * @param options.sessions - Session summaries, already filtered to real chats and
+ *   already reduced to `{ sessionId, title }`, because a summary carries no title
+ *   of its own: the runtime reads the `title` projection and passes the text in.
+ * @param options.currentSessionId - the chat this conversation is bound to.
+ * @param options.menuId - id of the menu being rendered, the first half of every payload.
+ * @param options.messages - the sender's table.
+ * @param options.archived - render the archived list instead of the active one.
+ * @param options.total - how many chats the list holds in all, when it was cut.
+ * @returns `{ text, markup }`.
+ */
+export function renderChatList ({ sessions, currentSessionId, menuId, messages, archived = false, total }) {
+  const title = archived ? messages.archiveTitle : messages.chatsTitle
+  const hint = archived ? messages.archiveHint : messages.chatsHint
+  if (sessions.length === 0) {
+    return { text: archived ? messages.archiveEmpty : messages.chatsEmpty, markup: undefined }
+  }
+  const lines = [`${title}: ${String(sessions.length)}`, '']
+  const rows = []
+  sessions.forEach((session, index) => {
+    const current = session.sessionId === currentSessionId
+    const mark = current ? ` · ${messages.current}` : ''
+    lines.push(`${String(index + 1)}. ${shortTitle(session.title, messages)}${mark}`)
+    rows.push(button(`${String(index + 1)}. ${shortTitle(session.title, messages)}${current ? ' ✓' : ''}`, `c:${menuId}:${String(index)}`))
+  })
+  lines.push('', hint)
+  if (typeof total === 'number' && total > sessions.length) {
+    lines.push(messages.chatsMore.replace('{shown}', String(sessions.length)).replace('{total}', String(total)))
+  }
+  return { text: lines.join('\n'), markup: keyboard(rows) }
+}
+
+/**
+ * The model list, one button per model.
+ *
+ * A model that offers thinking levels leads to a second menu, so its payload
+ * says so: the runtime decides between "select now" and "ask the level" by
+ * looking at the same catalog this menu was built from.
+ *
+ * @param options.groups - `ModelCatalog.groups`.
+ * @param options.current - the selection in effect, when one is known.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup, entries }` where `entries` maps a payload index to a model.
+ */
+export function renderModelMenu ({ groups, current, menuId, messages }) {
+  const entries = []
+  for (const group of groups) {
+    for (const model of group.models) entries.push({ provider: group.id, providerName: group.name, model })
+  }
+  if (entries.length === 0) return { text: messages.modelEmpty, markup: undefined, entries }
+  const lines = [`${messages.modelTitle}: ${String(entries.length)}`, '']
+  const rows = []
+  entries.forEach((entry, index) => {
+    const isCurrent = current !== undefined && current.provider === entry.provider && current.model === entry.model.id
+    const efforts = entry.model.reasoning?.efforts?.length ?? 0
+    lines.push(`${String(index + 1)}. ${entry.model.name} — ${entry.providerName}${isCurrent ? ` · ${messages.current}` : ''}`)
+    const suffix = efforts === 0 ? '' : ' ⌄'
+    rows.push(button(`${entry.model.name}${isCurrent ? ' ✓' : ''}${suffix}`, `m:${menuId}:${String(index)}`))
+  })
+  lines.push('', messages.modelHint)
+  return { text: lines.join('\n'), markup: keyboard(rows), entries }
+}
+
+/**
+ * The thinking levels of one model.
+ *
+ * @param options.entry - the model chosen in the first menu.
+ * @param options.current - the selection in effect, for the tick.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup, efforts }`.
+ */
+export function renderEffortMenu ({ entry, current, menuId, messages }) {
+  const efforts = entry.model.reasoning?.efforts ?? []
+  if (efforts.length === 0) return { text: messages.modelNoReasoning, markup: undefined, efforts }
+  const lines = [`${messages.modelChooseEffort} ${entry.model.name}:`, '']
+  const rows = []
+  efforts.forEach((effort, index) => {
+    const isCurrent = current !== undefined && current.reasoningEffort === effort.id
+    lines.push(`${String(index + 1)}. ${effort.name}${isCurrent ? ` · ${messages.current}` : ''}`)
+    rows.push(button(`${effort.name}${isCurrent ? ' ✓' : ''}`, `r:${menuId}:${String(index)}`))
+  })
+  lines.push('', messages.modelEffortHint)
+  return { text: lines.join('\n'), markup: keyboard(rows), efforts }
+}
+
+/**
+ * A model answer as a rich Markdown body, when it is worth a rich message.
+ *
+ * The body is returned unchanged: the platform's Markdown is GFM-shaped, so a
+ * code fence or a table in the answer survives. Only the reason to fall back is
+ * decided here — a body with no formatting at all reads well as plain text, and
+ * a body embedding an image would be refused, because media may only be a
+ * separate block.
+ *
+ * @param text - the answer.
+ * @param limit - rich body limit, in characters.
+ * @returns `{ rich: true, markdown }` or `{ rich: false, reason }`.
+ */
+export function asRichMarkdown (text, limit) {
+  const value = typeof text === 'string' ? text : ''
+  if (value === '') return { rich: false, reason: 'empty' }
+  if ([...value].length > limit) return { rich: false, reason: 'too-long' }
+  // An image the platform must fetch is only legal as its own block; a body
+  // mixing one with prose would be refused as a whole.
+  if (/!\[[^\]]*\]\(/.test(value)) return { rich: false, reason: 'media' }
+  return { rich: true, markdown: value }
+}
+
+/**
+ * A token count the way the Settings pages print it: `200k`, `1M`, `512`.
+ *
+ * @param value - a context window in tokens, when one is known.
+ * @returns the number with its unit, or an empty string when there is none.
+ */
+export function tokenText (value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return ''
+  const [scale, unit] = value >= 1_000_000 ? [1_000_000, 'M'] : value >= 1_000 ? [1_000, 'k'] : [1, '']
+  return `${String(Math.round((value / scale) * 10) / 10)}${unit}`
+}
+
+/**
+ * A directory as a phone-sized chat shows it: the home directory becomes `~`.
+ *
+ * The full path is what tells one checkout from another, so it is not shortened
+ * further than this — a workspace called `default-workspace` exists in more than
+ * one place on a machine.
+ *
+ * @param value - the Session's working directory, when it has one.
+ * @param home - the home directory to abbreviate, when it is known.
+ * @returns the path to print, or an empty string.
+ */
+export function shortPath (value, home) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  if (text === '') return ''
+  const root = typeof home === 'string' ? home.trim().replace(/\/+$/, '') : ''
+  if (root === '') return text
+  if (text === root) return '~'
+  if (text.startsWith(`${root}/`)) return `~${text.slice(root.length)}`
+  return text
+}
+
+/**
+ * Whether thinking is on, and at which level.
+ *
+ * Three states are not the same thing and are not collapsed into one: a model
+ * that offers no levels has thinking off by design, a model whose level was
+ * never chosen runs at the provider's default (which is on, not off), and a
+ * model the catalog does not describe is unknown rather than either of them.
+ *
+ * @param reasoning - `{ offered, off?, effort, effortName }`, or undefined when unknown.
+ * @param messages - the sender's table.
+ * @returns one line fragment.
+ */
+function reasoningText (reasoning, messages) {
+  if (reasoning === undefined || reasoning === null) return messages.headerUnknown
+  if (reasoning.offered === false) return messages.headerNever
+  const level = typeof reasoning.effortName === 'string' && reasoning.effortName !== ''
+    ? reasoning.effortName
+    : reasoning.effort
+  // A level spelled `off` is the provider's own way of saying thinking is
+  // turned off, so it reads as the switch rather than as a level called "off".
+  if (reasoning.off === true || level === 'off') return messages.headerOff
+  if (typeof level === 'string' && level !== '') return `${messages.headerOn} · ${level}`
+  return messages.headerDefault
+}
+
+/**
+ * Whether the provider's fast mode is on.
+ *
+ * An absent `fast` option means off, so a model that offers the switch and has
+ * no stored choice is reported as off rather than unknown; a model whose
+ * request parameters carry no `fast` at all cannot be in fast mode.
+ *
+ * @param fast - `{ offered, on }`, or undefined when unknown.
+ * @param messages - the sender's table.
+ * @returns one line fragment.
+ */
+function fastText (fast, messages) {
+  if (fast === undefined || fast === null) return messages.headerUnknown
+  if (fast.offered === false) return messages.headerNever
+  return fast.on === true ? messages.headerOn : messages.headerOff
+}
+
+/**
+ * The header above a mirrored prompt and above the answer to it.
+ *
+ * A chat that is not the window cannot see the window's own status bar, so each
+ * mirrored message carries the same five facts in the same order: where the turn
+ * runs, on which model, in which context window, with thinking and fast mode on
+ * or off. Two renderings are returned because the plain-text fallback must not
+ * show markup as literal characters.
+ *
+ * The two kinds are drawn differently on purpose — a prompt opens with a marked
+ * band, an answer with a heading — because the platform's rich Markdown offers
+ * one highlight colour and no way to choose one. Anything not known is printed
+ * as unknown instead of being guessed.
+ *
+ * @param options.kind - `'prompt'` or `'answer'`.
+ * @param options.workspace - the Session's working directory, already shortened.
+ * @param options.model - `{ id, name?, provider? }`, when a selection is known.
+ * @param options.contextWindow - the window in tokens, when it is known.
+ * @param options.reasoning - `{ offered, effort?, effortName? }` as above.
+ * @param options.fast - `{ offered, on }` as above.
+ * @param messages - the sender's table.
+ * @returns `{ markdown, plain }`, both ending without a trailing newline.
+ */
+export function headerBlock ({ kind, workspace, model, contextWindow, reasoning, fast }, messages) {
+  const unknown = messages.headerUnknown
+  const directory = typeof workspace === 'string' && workspace !== '' ? workspace : unknown
+  const named = []
+  if (model !== undefined && model !== null && typeof model.id === 'string' && model.id !== '') {
+    if (typeof model.name === 'string' && model.name !== '' && model.name !== model.id) named.push(`**${model.name}**`)
+    named.push(`\`${model.id}\``)
+    if (typeof model.provider === 'string' && model.provider !== '') named.push(model.provider)
+  }
+  const window = tokenText(contextWindow)
+  const thinking = reasoningText(reasoning, messages)
+  const speed = fastText(fast, messages)
+  const prompt = kind === 'prompt'
+  // The colour mark is an emoji, because the platform colours text only through
+  // one highlight span and offers no way to pick the colour: blue for what came
+  // in, green for what came out is the closest a chat can get to two colours.
+  const head = prompt ? `\u{1F535} ${messages.headerPrompt}` : `\u{1F7E2} ${messages.headerAnswer}`
+  const lines = [
+    `🗂 ${messages.headerWorkspace}: \`${directory}\``,
+    `🧠 ${messages.headerModel}: ${named.length === 0 ? unknown : named.join(' · ')}`,
+    `🪟 ${messages.headerContext}: \`${window === '' ? unknown : window}\``,
+    `💭 ${messages.headerReasoning}: ${thinking} · ⚡ ${messages.headerFast}: ${speed}`,
+  ]
+  // A blockquote keeps the whole header in one visually separate band; the first
+  // line alone decides how that band is drawn, which is what marks the two kinds.
+  // The answer takes the larger heading of the two, so the band is not the only
+  // thing that differs at a glance.
+  const markdown = prompt
+    ? `==${head}==\n${lines.map((line) => `> ${line}`).join('\n')}`
+    : `## ${head}\n${lines.map((line) => `> ${line}`).join('\n')}`
+  const plain = [
+    head,
+    `${messages.headerWorkspace}: ${directory}`,
+    `${messages.headerModel}: ${named.length === 0 ? unknown : named.map((part) => part.replace(/\*\*|`/g, '')).join(' · ')}`,
+    `${messages.headerContext}: ${window === '' ? unknown : window}`,
+    `${messages.headerReasoning}: ${thinking}`,
+    `${messages.headerFast}: ${speed}`,
+  ].join(' · ')
+  return { markdown, plain }
+}
+
+/**
+ * The always-available buttons under the help and start messages.
+ *
+ * @param messages - the sender's table.
+ * @returns `{ text, markup }` for the greeting.
+ */
+export function renderGreeting ({ hasChat, messages }) {
+  const rows = [button(messages.menuNewButton, 'a:new')]
+  // Status and stop only mean something once a chat is chosen, so they are not
+  // offered before that: pressing them would only answer with a refusal. The
+  // order follows the published command menu, so a button and its slash command
+  // sit in the same place whether the chat has a chosen Session or not.
+  if (hasChat) {
+    rows.push(button(messages.menuStopButton, 'a:stop'))
+  }
+  rows.push(button(messages.menuModelButton, 'a:model'))
+  if (hasChat) {
+    rows.push(button(messages.menuStatusButton, 'a:status'))
+  }
+  rows.push(button(messages.menuChatsButton, 'a:chats'))
+  rows.push(button(messages.menuArchiveButton, 'a:archive'))
+  return {
+    text: hasChat ? messages.help : `${messages.startNoChats}\n\n${messages.help}`,
+    markup: keyboard(rows),
+  }
+}
+
+/**
+ * What `/status` prints.
+ *
+ * @param options.session - the bound Session summary, when there is one.
+ * @param options.state - `SessionState` from the controller, when it answered.
+ * @param options.model - the selection in effect, when known.
+ * @param options.messages - the sender's table.
+ * @returns one message text.
+ */
+export function renderStatus ({ session, state, model, messages }) {
+  if (session === undefined) return messages.startNoChats
+  const lines = [
+    `${messages.statusChat}: ${shortTitle(session.title, messages)}`,
+    `${messages.statusModel}: ${model === undefined ? messages.statusDefaultModel : model.model}`,
+  ]
+  if (state === undefined) {
+    lines.push(messages.statusIdle)
+  } else {
+    lines.push(state.running === true ? messages.statusRunning : messages.statusIdle)
+    // `queue` is the messages waiting for the turn to end; `pendingInput` counts
+    // the forwarded requests (approvals, questions) and would name a different
+    // number here.
+    const queued = Array.isArray(state.queue) ? state.queue.length : 0
+    if (queued > 0) lines.push(`${messages.statusQueued}: ${String(queued)}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Describe one user message for a chat that did not send it.
+ *
+ * The echo exists so the operator can see, on a phone, what was typed into DSH
+ * from anywhere else. Only prose is quoted; an attachment is named because the
+ * chat cannot show the file itself, and the wording says which kind it was. A
+ * message with neither prose nor a named attachment returns an empty string,
+ * which the caller reads as "nothing worth saying".
+ *
+ * `kind: 'user'` covers more than a person typing: injected context, goal
+ * continuation rounds and plan-mode notes are user-role messages too. Those are
+ * filtered out by the caller, which alone can see the message source; this
+ * function describes whatever it is handed.
+ *
+ * @param message - a `user/message` payload, or anything shaped like it.
+ * @param messages - the chat's table of strings.
+ * @returns the body to send, or an empty string when there is nothing to echo.
+ */
+export function userEchoText (message, messages) {
+  const content = message?.content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  const notes = []
+  for (const part of content) {
+    if (part === null || typeof part !== 'object') continue
+    if (part.type === 'text' && typeof part.text === 'string' && part.text.trim() !== '') {
+      parts.push(part.text)
+      continue
+    }
+    // A file block names its bytes and a display name, and nothing else: there is
+    // no MIME type here, so the note names the file rather than pretending to
+    // know what it is.
+    if (part.type === 'file') {
+      const name = typeof part.attachment?.name === 'string' ? part.attachment.name : ''
+      notes.push(name === '' ? `${messages.echoFile} ?` : `${messages.echoFile} ${name}`)
+      continue
+    }
+    if (part.type === 'image') {
+      const name = typeof part.attachment?.name === 'string' ? part.attachment.name : ''
+      notes.push(name === '' ? messages.echoImage : `${messages.echoImage} ${name}`)
+    }
+  }
+  const text = parts.join('\n\n')
+  if (text === '' && notes.length === 0) return ''
+  const head = `${messages.echoUser}\n`
+  if (notes.length === 0) return head + text
+  if (text === '') return head + notes.join('\n')
+  return head + text + '\n\n' + notes.join('\n')
+}
+
+/**
+ * The text of one assistant message, however its parts are shaped.
+ *
+ * A message carries a list of parts and only some of them are prose: reasoning
+ * and tool traffic must not be forwarded to a chat that asked a question. The
+ * walk is tolerant on purpose — the part types are the Session's own, and a
+ * type this bot has never seen must be skipped rather than crash a turn.
+ *
+ * @param message - an `assistant/message` payload, or anything shaped like it.
+ * @returns the prose, joined without a separator between adjacent parts.
+ */
+export function assistantText (message) {
+  const content = message?.content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const part of content) {
+    if (part === null || typeof part !== 'object') continue
+    if (typeof part.text === 'string' && (part.type === 'text' || part.type === 'output_text')) parts.push(part.text)
+  }
+  return parts.join('')
+}
+
+/**
+ * Prose out of one live stream chunk.
+ *
+ * The stream frames carry provider-shaped chunks, so the text is found wherever
+ * it sits in the delta instead of at one fixed path. Anything that looks like
+ * reasoning or a tool call is skipped: this text is shown in a chat.
+ *
+ * @param value - a `SessionAssistantStreamFrame` or its `chunk` payload.
+ * @returns the text of this frame, or an empty string.
+ */
+export function chunkText (value) {
+  const found = []
+  const visit = (node, depth) => {
+    if (depth > 6 || node === null || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1)
+      return
+    }
+    // A reasoning or tool part is a different kind of delta; forwarding it would
+    // show the user the model's private scratchpad.
+    if (node.type === 'reasoning' || node.type === 'tool-call' || node.type === 'tool_call' || node.type === 'thinking') return
+    if (typeof node.text === 'string') {
+      found.push(node.text)
+      return
+    }
+    for (const [key, child] of Object.entries(node)) {
+      if (key === 'reasoning' || key === 'reasoning_content' || key === 'tool_calls') continue
+      visit(child, depth + 1)
+    }
+  }
+  visit(value, 0)
+  return found.join('')
+}
+
+/**
+ * Reasoning out of one live stream chunk.
+ *
+ * The mirror image of {@link chunkText}: exactly the deltas the answer skips are
+ * what the thinking bubble shows, because the user asked to see the process as
+ * it happens rather than as a footnote at the end.
+ *
+ * @param value - a `SessionAssistantStreamFrame` or its `chunk` payload.
+ * @returns the reasoning text of this frame, or an empty string.
+ */
+export function chunkReasoning (value) {
+  const found = []
+  const visit = (node, depth, inReasoning) => {
+    if (depth > 6 || node === null || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1, inReasoning)
+      return
+    }
+    const reasoning = inReasoning
+      || node.type === 'reasoning'
+      || node.type === 'reasoning-delta'
+      || node.type === 'thinking'
+    if (reasoning && typeof node.text === 'string') {
+      found.push(node.text)
+      return
+    }
+    if (typeof node.reasoning === 'string') {
+      found.push(node.reasoning)
+      return
+    }
+    for (const [key, child] of Object.entries(node)) {
+      if (key === 'reasoning_content' && typeof child === 'string') {
+        found.push(child)
+        continue
+      }
+      visit(child, depth + 1, reasoning || key === 'reasoning')
+    }
+  }
+  visit(value, 0, false)
+  return found.join('')
+}
+
+/**
+ * What one `assistant-stream` frame asks the chat to show.
+ *
+ * Kept here rather than in the runtime so the frame shapes are decided in one
+ * place: a `start` frame opens the bubbles, `chunk` fills them, and `end` says
+ * whether the answer was committed or abandoned.
+ *
+ * @param frame - `AssistantStreamFrame`.
+ * @returns `{ kind, text, reasoning, committed }`, all strings possibly empty.
+ */
+export function describeStreamFrame (frame) {
+  const kind = typeof frame?.type === 'string' ? frame.type : ''
+  if (kind === 'start') return { kind, text: '', reasoning: '', committed: undefined }
+  if (kind === 'end') {
+    // The terminal frame reports an `outcome`, not a reason: `committed` means the
+    // log holds the same content as a message, `abandoned` means the attempt was
+    // dropped and its text must not be forwarded as the answer.
+    const outcome = typeof frame.outcome?.kind === 'string' ? frame.outcome.kind : ''
+    return { kind, text: '', reasoning: '', committed: outcome === 'committed' }
+  }
+  const chunk = frame?.chunk ?? frame
+  return { kind: 'chunk', text: chunkText(chunk), reasoning: chunkReasoning(chunk), committed: undefined }
+}
+
+/**
+ * The keyboard answer for one approval request.
+ *
+ * Only one-shot outcomes are offered: the durable "always allow" answer is a
+ * policy decision the mobile card makes, and a chat message cannot show the
+ * scope it would apply to.
+ *
+ * @param options.requestId - short id the runtime keeps for this prompt.
+ * @param options.chatName - the Session the request came from, when it is not
+ * the chat's own; the chat then says which conversation it is being asked about.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup }`.
+ */
+export function renderApproval ({ requestId, toolName, reason, displayReason, chatName, messages }) {
+  const lines = [messages.approvalTitle]
+  if (typeof chatName === 'string' && chatName !== '') lines.push(`${messages.statusChat}: ${chatName}`)
+  if (typeof toolName === 'string' && toolName !== '') lines.push(`${messages.approvalTool}: ${toolName}`)
+  const detail = typeof displayReason === 'string' && displayReason !== ''
+    ? displayReason
+    : typeof reason === 'string' && reason !== '' ? reason : ''
+  if (detail !== '') lines.push('', detail)
+  const rows = [
+    button(messages.approvalAllow, `y:${requestId}:a`),
+    button(messages.approvalReject, `y:${requestId}:r`),
+  ]
+  return { text: lines.join('\n'), markup: keyboard(rows) }
+}
+
+/**
+ * One user question, as a message with one button per option.
+ *
+ * A question that allows several answers cannot be expressed by inline buttons
+ * alone, so the text names that and the runtime accepts a typed reply: a bot
+ * that silently dropped multi-select questions would lose the answer.
+ *
+ * @param options.requestId - short id the runtime keeps for this prompt.
+ * @param options.question - one `AskUserQuestionItem`.
+ * @param options.index - position in the request, for the payload.
+ * @param options.chatName - the Session the request came from, when it is not
+ * the chat's own; see {@link renderApproval}.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup }`, with no markup for a free-form question.
+ */
+export function renderQuestion ({ requestId, question, index, chatName, messages }) {
+  const head = typeof question?.header === 'string' && question.header !== '' ? question.header : messages.questionsTitle
+  const lines = [head]
+  if (typeof chatName === 'string' && chatName !== '') lines.push(`${messages.statusChat}: ${chatName}`)
+  lines.push('', typeof question?.question === 'string' ? question.question : '')
+  if (typeof question?.detail === 'string' && question.detail !== '') lines.push('', question.detail)
+  const options = Array.isArray(question?.options) ? question.options : []
+  const rows = []
+  options.forEach((option, at) => {
+    if (typeof option?.label !== 'string' || option.label === '') return
+    rows.push(button(option.label, `q:${requestId}:${String(index)}:${String(at)}`))
+  })
+  if (question?.multiSelect === true) lines.push('', messages.questionCustom)
+  return { text: lines.join('\n'), markup: keyboard(rows) }
+}
+
+/**
+ * Parse the Settings textarea of allowed Telegram accounts.
+ *
+ * One account per line, blanks and `#` comments ignored, so an operator can keep
+ * a note beside an id. Anything that is not a positive integer is reported
+ * rather than dropped: a silently ignored id looks like a working allowlist.
+ *
+ * @param text - textarea contents.
+ * @returns `{ ids, invalid }`, ids deduplicated and in the order typed.
+ */
+export function parseAllowlist (text) {
+  const ids = []
+  const invalid = []
+  const seen = new Set()
+  for (const raw of String(text ?? '').split(/[\n,]/)) {
+    const line = raw.trim()
+    if (line === '' || line.startsWith('#')) continue
+    const digits = line.startsWith('@') ? '' : line
+    if (!/^\d+$/.test(digits) || digits === '0') {
+      invalid.push(line)
+      continue
+    }
+    if (seen.has(digits)) continue
+    seen.add(digits)
+    ids.push(digits)
+  }
+  return { ids, invalid }
+}
+
+/**
+ * Whether a Telegram user id may talk to this bot.
+ *
+ * An empty allowlist admits nobody: the bot is owner-only by design, and a
+ * missing list must not turn into "everyone" the first time the token is pasted.
+ *
+ * @param userId - `from.id` of the sender.
+ * @param allowed - ids from the allowlist setting.
+ * @returns true only for an exact match.
+ */
+export function isAllowedUser (userId, allowed) {
+  const id = String(userId ?? '')
+  if (id === '') return false
+  return Array.isArray(allowed) && allowed.some((entry) => String(entry) === id)
+}
+
+/**
+ * Why a turn ended, in the sender's words.
+ *
+ * @param reason - `TurnEndReason`.
+ * @param messages - the sender's table.
+ * @returns a line worth sending, or an empty string for a normal finish.
+ */
+export function turnEndNote (reason, messages) {
+  if (reason === undefined || reason === null) return ''
+  const kind = typeof reason === 'object' && typeof reason.kind === 'string' ? reason.kind : ''
+  if (kind === 'completed') return ''
+  if (kind === 'aborted') return messages.cancelled
+  if (kind === 'interrupted') return messages.interrupted
+  if (kind === 'error') {
+    const failure = reason.error
+    const detail = typeof failure?.message === 'string' ? failure.message : ''
+    return detail === '' ? messages.failedTurn : `${messages.failedTurn}: ${detail}`
+  }
+  if (kind === 'max-tokens') return messages.failedTurn
+  if (kind === 'blocked') return messages.failedTurn
+  return ''
+}
+
+/**
+ * A bounded, per-chat store of rendered menus.
+ *
+ * Buttons stay live for as long as the platform keeps the message, which is
+ * days, so the list behind them has to survive a while and still be capped: the
+ * oldest menu of a chat is dropped when a newer one arrives.
+ */
+export class MenuStore {
+  constructor ({ ttlMs = MENU_TTL_MS, cap = MENU_CAP, now = () => Date.now() } = {}) {
+    this.ttlMs = ttlMs
+    this.cap = cap
+    this.now = now
+    this.byId = new Map()
+    this.counter = 0
+  }
+
+  /**
+   * Remember one menu and return the id its buttons carry.
+   *
+   * @param chatId - chat the menu was sent to, so one chat cannot press another's buttons.
+   * @param value - whatever the buttons index into.
+   * @returns the short menu id.
+   */
+  put (chatId, value) {
+    this.counter += 1
+    const id = `${String(chatId)}.${this.counter.toString(36)}`
+    this.byId.set(id, { chatId, value, at: this.now() })
+    this.sweep(chatId)
+    return id
+  }
+
+  /**
+   * Read one menu back.
+   *
+   * @param id - menu id from a callback payload.
+   * @param chatId - chat that pressed the button.
+   * @returns the value, or undefined when the menu is gone or belongs elsewhere.
+   */
+  get (id, chatId) {
+    const entry = this.byId.get(id)
+    if (entry === undefined) return undefined
+    if (this.now() - entry.at > this.ttlMs) {
+      this.byId.delete(id)
+      return undefined
+    }
+    if (entry.chatId !== chatId) return undefined
+    return entry.value
+  }
+
+  /** Drop expired menus, then the oldest ones above the cap, for one chat. */
+  sweep (chatId) {
+    const at = this.now()
+    for (const [id, entry] of this.byId) {
+      if (at - entry.at > this.ttlMs) this.byId.delete(id)
+    }
+    const mine = [...this.byId.entries()].filter(([, entry]) => entry.chatId === chatId)
+    while (mine.length > this.cap) {
+      const oldest = mine.shift()
+      if (oldest !== undefined) this.byId.delete(oldest[0])
+    }
+  }
+}

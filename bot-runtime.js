@@ -1,0 +1,2325 @@
+/**
+ * The Telegram bot: the half that talks to the Host.
+ *
+ * `bot.js` decides what a message says and `telegram.js` decides how the Bot API
+ * is called; this module owns the only stateful part — which chat is bound to
+ * which Session, which buttons are still live, and which turn is running — and
+ * turns one `Update` into a Host prompt and one Host event into a chat message.
+ *
+ * Two rules shape the state here. First, a chat is bound to a Session by an
+ * explicit choice (`/new` or `/chats`), never guessed from the newest Session:
+ * the bot answers in the chat the user picked, exactly as the desktop window
+ * does. A Session nobody bound is still reported — the prompt, the final answer,
+ * and an approval or a question — to every account on the allowlist, because that
+ * list is the owner and each id is a phone that should see the same decision.
+ * Second, everything that waits for a press is tied to the request's own
+ * `AbortSignal`, because a turn can be cancelled while a prompt is open and a
+ * stale keyboard would then answer a request nobody is waiting for any more. A
+ * press in any of those chats settles the request once.
+ */
+
+import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+
+import {
+  MenuStore,
+  asRichMarkdown,
+  assistantText,
+  botMessages,
+  commandPayload,
+  describeStreamFrame,
+  flattenReason,
+  headerBlock,
+  isAllowedUser,
+  parseCommand,
+  renderApproval,
+  renderChatList,
+  renderEffortMenu,
+  renderGreeting,
+  renderModelMenu,
+  renderQuestion,
+  renderStatus,
+  shortPath,
+  shortTitle,
+  turnEndNote,
+  userEchoText,
+} from './bot.js'
+import {
+  MAX_DOWNLOAD_BYTES,
+  MAX_MESSAGE_LENGTH,
+  MAX_RICH_MESSAGE_LENGTH,
+  answerCallbackQuery,
+  downloadFile,
+  editMessageText,
+  getFile,
+  sendChatAction,
+  sendMessage,
+  sendMessageDraft,
+  sendRichMessage,
+  setMyCommands,
+  splitMessage,
+} from './telegram.js'
+
+/** Where the chat-to-Session binding lives; a grant record of this plugin. */
+export const CHAT_RECORD = 'mobile-access/telegram-chats'
+
+/** How often a growing draft may be replaced, in milliseconds. */
+const DRAFT_INTERVAL_MS = 1_200
+
+/** How much of a draft the platform accepts, kept under the 4096-character cap. */
+const DRAFT_TEXT_LIMIT = 3_600
+
+/** How often the "typing…" status is refreshed; it lapses after about five seconds. */
+const TYPING_INTERVAL_MS = 4_500
+
+/** How many chats one `/chats` menu lists, so the keyboard stays readable. */
+const LIST_LIMIT = 10
+
+/**
+ * How many Session events may wait for the stored bindings to be read.
+ *
+ * A turn logs a handful of events, so this covers several turns and a slow read
+ * of the credential record; a Host whose record never resolves drops the oldest
+ * beyond it rather than growing without bound.
+ */
+const QUEUED_EVENT_LIMIT = 200
+
+/**
+ * How many times a refused binding read is tried again.
+ *
+ * The store can still be opening its file while the Host boots, so a couple of
+ * retries are worth it. A record that is corrupt for another reason is not:
+ * after these the bot stays quiet until an inbound update asks again, rather
+ * than writing a warning every second for the life of the process.
+ */
+const BINDINGS_ATTEMPTS = 5
+
+/**
+ * How long to wait before re-reading bindings the credential store refused.
+ *
+ * The store can still be opening its file while the Host boots; one retry a
+ * second later is enough to cover it without spinning on a broken record.
+ */
+const BINDINGS_RETRY_MS = 1_000
+
+/** Read timeout for the controller calls that back one chat message. */
+const READ_TIMEOUT_MS = 20_000
+
+/**
+ * How many of this bot's own prompt ids are remembered.
+ *
+ * One turn produces at most a handful, and an id only has to survive until its
+ * message is committed, which is seconds. The cap is what keeps a long-running
+ * Host from growing the set forever.
+ */
+const OWN_PROMPT_LIMIT = 200
+
+/**
+ * How long the model catalog behind a message header may be reused, in milliseconds.
+ *
+ * One turn produces a prompt header and an answer header seconds apart, and the
+ * catalog is what names the model and lists its thinking levels; reading it twice
+ * per turn would ask the provider the same question twice.
+ */
+const HEADER_CATALOG_TTL_MS = 30_000
+
+/**
+ * How long a header may wait for that catalog, in milliseconds.
+ *
+ * The provider behind it can answer over the network, and a header is a caption:
+ * the message it belongs to must not be held back by a slow catalog, so a read
+ * that takes longer is dropped and the fields it would have filled stay unknown.
+ */
+const HEADER_CATALOG_TIMEOUT_MS = 3_000
+
+/**
+ * One live bot.
+ *
+ * Constructed once the services it needs are mounted; `start()` attaches the
+ * Host listeners and returns the disposer.
+ */
+export class TelegramBot {
+  /**
+   * @param options.ctx - context carrying `credentials`, `sessionController`,
+   *   `fileUploads` and `userQuestions`.
+   * @param options.readToken - re-reads the bot token; the Settings form can
+   *   replace it while this Host runs, so it is never cached here.
+   * @param options.readUsers - re-reads the allowed Telegram user ids.
+   * @param options.readArchive - the Host's archive, or undefined when the
+   *   deployment has none; read on every use because archiving happens elsewhere.
+   * @param options.readEcho - whether the bound chat mirrors the Session: the
+   *   operator's own messages and the turn's final answer. Read on every use,
+   *   because the switch is flipped in Settings while this Host runs.
+   * @param options.logger - host logger; every failure that costs a message is reported here.
+   */
+  constructor ({ ctx, readToken, readUsers, readArchive = () => undefined, readEcho = async () => false, logger }) {
+    this.ctx = ctx
+    this.readToken = readToken
+    this.readUsers = readUsers
+    this.readArchive = readArchive
+    this.readEcho = readEcho
+    this.logger = logger
+    this.bindings = new Map()
+    this.chats = new Map()
+    this.locales = new Map()
+    this.turns = new Map()
+    this.approvals = new Map()
+    this.questions = new Map()
+    this.typed = new Map()
+    this.menus = new MenuStore()
+    // Prompts this bot submitted itself, kept by request id. The Host records a
+    // browser prompt's own id as the message source, so an echo can tell its own
+    // input from something another client typed — otherwise every Telegram
+    // message would come straight back to the chat that sent it.
+    this.ownPrompts = new Set()
+    this.draftCounter = 0
+    this.promptCounter = 0
+    this.loading = undefined
+    // Until the stored bindings are read back, a Session has no chat and its
+    // events would look like a stranger's: they wait in `queued` instead.
+    this.bindingsReady = false
+    this.queued = []
+    // Unbound Sessions resolve the allowlist asynchronously. The tail keeps one
+    // Session's events in log order, so the answer cannot leave before the turn opens.
+    this.mirrorTail = new Map()
+    this.retrying = false
+    this.bindingAttempts = 0
+    this.announcedFor = ''
+    this.started = false
+    // The last model catalog read for a header, with the moment it was read: a
+    // turn draws two headers, and the second must not interrogate the provider again.
+    this.headerCatalog = { at: 0, groups: [] }
+    // Context windows already asked of a provider, by `provider\u0000model`: the
+    // window of a model does not change while the Host runs, and the request is
+    // the expensive part of the fallback that reads it.
+    this.headerWindows = new Map()
+  }
+
+  /**
+   * Attach the Host listeners.
+   *
+   * @returns a disposer that detaches them; calling it twice is harmless.
+   */
+  start () {
+    if (this.started) return () => {}
+    this.started = true
+    const offs = [
+      // `global: true` is load-bearing. A Session publishes its events through a
+      // carrier tagged with the Session's scope key, and Cordis drops a tagged
+      // listener unless the listener's own context belongs to that scope or an
+      // ancestor of it. This bundle owns no Session — the agents are composed
+      // under the core's scopes — so without the flag the listener mounts,
+      // receives nothing, and every mirror of a turn silently disappears.
+      this.ctx.on('session/event', (session, event) => {
+        this.onSessionEvent(session, event)
+      }, { global: true }),
+      this.ctx.on('agent/assistant-stream', (payload) => {
+        this.onStream(payload)
+      }),
+      this.ctx.on('approval/request', (request, next) => this.onApproval(request, next)),
+      this.ctx.on('user-questions/request', (request, next) => this.onQuestion(request, next)),
+    ]
+    // A Host start empties every in-memory map while the chats bound to Sessions
+    // live on disk. Read them back now: waiting for the first inbound update
+    // would drop the mirror of every turn in a bound Session until the operator
+    // happened to write to the bot. Events logged during the read are held in
+    // `queued` and replayed as soon as the map is known.
+    void this.loadBindings()
+    void this.announce()
+    return () => {
+      this.started = false
+      for (const off of offs) {
+        if (typeof off === 'function') off()
+      }
+    }
+  }
+
+  /**
+   * Publish the command menu for both languages Telegram can pick.
+   *
+   * Best effort: a refused publish costs only the menu above the input field,
+   * and the commands themselves keep working.
+   */
+  async announce () {
+    const token = await this.token()
+    if (token === '' || this.announcedFor === token) return
+    try {
+      // The list without `language_code` is the fallback every client shows, so a
+      // failure here leaves the menu unset and is worth retrying next start.
+      const plain = await setMyCommands({ token, commands: commandPayload(botMessages('en')) })
+      if (!plain.ok) {
+        this.warn(`could not publish the command menu: ${plain.description}`)
+        return
+      }
+      const russian = await setMyCommands({
+        token,
+        commands: commandPayload(botMessages('ru')),
+        languageCode: 'ru',
+      })
+      // Russian is an extra, not the fallback: English stays the menu a client
+      // with no Russian preference sees, so a refusal here is reported and the
+      // cache still records the publish rather than re-spending both calls.
+      if (!russian.ok) this.warn(`could not publish the Russian command menu: ${russian.description}`)
+      this.announcedFor = token
+    } catch (cause) {
+      this.warn(`could not publish the command menu: ${firstLine(cause)}`)
+    }
+  }
+
+  /**
+   * Answer one Telegram update.
+   *
+   * @param update - a classified update from `readUpdate`.
+   */
+  async handle (update) {
+    await this.loadBindings()
+    if (update.kind === 'callback') return this.onCallback(update)
+    if (update.kind === 'message') return this.onMessage(update)
+  }
+
+  /* ------------------------------------------------------------------ binding */
+
+  /**
+   * Read the stored bindings once per process, then replay what waited.
+   *
+   * Called from `start()`, so a restart knows its chats again before any turn
+   * ends, and from `handle()`, so the first update of a freshly mounted Host
+   * waits for the same read instead of racing it.
+   */
+  async loadBindings () {
+    this.loading ??= (async () => {
+      const read = await this.readBindings()
+      if (!read) return false
+      this.bindingsReady = true
+      const waiting = this.queued
+      this.queued = []
+      for (const { session, event } of waiting) this.onSessionEvent(session, event)
+      return true
+    })()
+    const read = await this.loading
+    // A read that failed is not cached for the life of the process: the
+    // credential store can still be busy while the Host boots, and a successful
+    // read a second later is better than a bot that stays blind until a restart.
+    // The events it could not sort yet stay queued, and a retry is scheduled so
+    // they do not have to wait for the operator to write to the bot.
+    if (!read) {
+      this.loading = undefined
+      this.bindingAttempts += 1
+      this.retryBindings()
+    }
+    return read
+  }
+
+  /** Try the failed binding read again, a moment later, a few times at most. */
+  retryBindings () {
+    if (this.retrying || !this.started) return
+    if (this.bindingAttempts >= BINDINGS_ATTEMPTS) return
+    this.retrying = true
+    const timer = setTimeout(() => {
+      this.retrying = false
+      if (this.started) void this.loadBindings()
+    }, BINDINGS_RETRY_MS)
+    timer.unref?.()
+  }
+
+  /**
+   * Load the chat-to-Session map from the credential record.
+   *
+   * @returns true when the record was read, however empty it turned out to be.
+   */
+  async readBindings () {
+    try {
+      const record = await this.ctx.credentials.readRecord(CHAT_RECORD)
+      const { chats, locales } = knownOf(record)
+      for (const [chatId, sessionId] of Object.entries(chats)) {
+        this.bindings.set(chatId, sessionId)
+        this.chats.set(sessionId, chatId)
+      }
+      // A turn started from the desktop window has no update of its own, so the
+      // language of the mirror has to outlive the process: otherwise the first
+      // message after every restart speaks English to a chat that never did.
+      for (const [chatId, locale] of Object.entries(locales)) this.locales.set(chatId, locale)
+      return true
+    } catch (cause) {
+      // A corrupt record costs the remembered chat, not the bot: the next choice
+      // binds again and the record is rewritten with a valid shape.
+      this.warn(`could not read the chat bindings: ${firstLine(cause)}`)
+      return false
+    }
+  }
+
+  /**
+   * Point one chat at one Session, in memory and on disk.
+   *
+   * @param chatId - Telegram chat.
+   * @param sessionId - Session it now works in.
+   */
+  async bind (chatId, sessionId) {
+    const previous = this.bindings.get(chatId)
+    this.bindings.set(chatId, sessionId)
+    if (previous !== undefined && previous !== sessionId) this.chats.delete(previous)
+    this.chats.set(sessionId, chatId)
+    await this.rememberChats()
+  }
+
+  /**
+   * Write the chat map and the languages back to the credential record.
+   *
+   * One record holds both, because both are facts about a chat rather than about
+   * the bot: a failed write costs a remembered choice, never a running turn, so it
+   * is reported and otherwise ignored.
+   */
+  async rememberChats () {
+    const chats = Object.fromEntries(this.bindings)
+    const locales = Object.fromEntries(this.locales)
+    try {
+      await this.ctx.credentials.modifyRecord(CHAT_RECORD, (current) => {
+        // Merge rather than overwrite: a chat bound in another process, or a
+        // language written a moment earlier, must survive this write.
+        const known = knownOf(current)
+        return Promise.resolve({
+          kind: 'grant',
+          payload: {
+            version: 1,
+            chats: { ...known.chats, ...chats },
+            locales: { ...known.locales, ...locales },
+          },
+        })
+      })
+    } catch (cause) {
+      this.warn(`could not remember the chat binding: ${firstLine(cause)}`)
+    }
+  }
+
+  /* ------------------------------------------------------------------ messages */
+
+  /**
+   * Handle an incoming chat message.
+   *
+   * @param update - `readUpdate` message branch.
+   */
+  async onMessage (update) {
+    const chatId = update.chatId
+    if (chatId === '') return
+    const messages = botMessages(update.locale)
+    const known = this.locales.get(chatId)
+    this.locales.set(chatId, update.locale)
+    // Written once per chat, not on every message: a language rarely changes, and
+    // the mirror needs it after a restart, before any update has arrived.
+    if (known !== update.locale) void this.rememberChats()
+    if (update.chatType !== 'private') {
+      // A group chat would show the workspace to everybody in it, and the
+      // allowlist names people, not rooms.
+      await this.say(chatId, messages.privateOnly)
+      return
+    }
+    if (!(await this.allowed(update.userId))) {
+      await this.say(chatId, messages.denied)
+      return
+    }
+    // An edited message would otherwise run the same prompt twice: Telegram
+    // resends the whole message, and the turn it started still stands.
+    if (update.edited === true) return
+    const command = parseCommand(update.text)
+    if (command.command !== '') return this.onCommand(command, update, messages)
+    const pending = this.typed.get(chatId)
+    if (pending !== undefined) {
+      this.typed.delete(chatId)
+      if (typeof update.text === 'string' && update.text.trim() !== '') {
+        await pending.deliver(update.text.trim())
+        return
+      }
+    }
+    await this.onPrompt(update, messages)
+  }
+
+  /**
+   * Run one `/command`.
+   *
+   * @param command - `parseCommand` result.
+   * @param update - the message carrying it.
+   * @param messages - the sender's table.
+   */
+  async onCommand (command, update, messages) {
+    const chatId = update.chatId
+    switch (command.command) {
+      case 'chats': return this.showChats(chatId, messages)
+      case 'archive': return this.showArchive(chatId, messages)
+      case 'new': return this.newChat(chatId, messages)
+      case 'model': return this.showModels(chatId, messages)
+      case 'status': return this.showStatus(chatId, messages)
+      case 'stop': return this.stopTurn(chatId, messages)
+      default: return this.greeting(chatId, messages)
+    }
+  }
+
+  /** Send the greeting, with the buttons that need no typing. */
+  async greeting (chatId, messages) {
+    const view = renderGreeting({ hasChat: this.bindings.has(chatId), messages })
+    await this.say(chatId, view.text, view.markup)
+  }
+
+  /**
+   * List the Sessions this chat may switch to.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   */
+  async showChats (chatId, messages) {
+    await this.showChatList(chatId, messages, false)
+  }
+
+  /**
+   * List the chats the Host has archived.
+   *
+   * They are kept apart because the Host refuses a step in an archived Session:
+   * offering one next to the live chats would hand the user a button that can
+   * only fail. Picking one here restores it and binds the chat to it.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   */
+  async showArchive (chatId, messages) {
+    await this.showChatList(chatId, messages, true)
+  }
+
+  /**
+   * Render one of the two chat lists.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   * @param archived - list the archived chats instead of the live ones.
+   */
+  async showChatList (chatId, messages, archived) {
+    // Both lists are built from the archive, so neither can be trusted without
+    // it. The archive used to be optional, and a Host that could not answer it
+    // fell back to listing every Session — which put the archived ones (the very
+    // ones the user had put away) back among the live chats and made `/chats`
+    // read as "more chats than I have". Refusing is the honest answer: without
+    // the set, an archived chat cannot be told apart from a live one.
+    const archivedIds = this.archivedIds()
+    if (archivedIds === undefined) {
+      await this.say(chatId, archived ? messages.archiveUnavailable : messages.chatsUnavailable)
+      return
+    }
+    // A blank Session holds no history and no title of its own, so it would
+    // appear as an unnamed "Chat" row and make the list read as more chats than
+    // the window shows. The one this Telegram chat is bound to stays, because
+    // `/new` followed by `/chats` must still show where the conversation is.
+    const bound = this.bindings.get(chatId)
+    let items
+    let total
+    try {
+      const answer = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
+      const listed = (answer.items ?? [])
+        .filter((item) => item.origin !== 'subagent')
+        .filter((item) => item.blank !== true || String(item.sessionId) === bound)
+        .filter((item) => archivedIds.has(String(item.sessionId)) === archived)
+      // The cut is silent otherwise: a list of ten chat titles that says "10"
+      // reads as the whole history, and a chat beyond it is simply unreachable.
+      total = listed.length
+      items = listed
+        .slice(0, LIST_LIMIT)
+        .map((item) => ({ sessionId: item.sessionId, title: titleOf(item) }))
+    } catch (cause) {
+      await this.say(chatId, `${messages.sendFailed}: ${firstLine(cause)}`)
+      return
+    }
+    const menuId = this.menus.put(chatId, { kind: 'chats', archived, items })
+    const view = renderChatList({
+      sessions: items,
+      currentSessionId: this.bindings.get(chatId),
+      menuId,
+      messages,
+      archived,
+      total,
+    })
+    await this.say(chatId, view.text, view.markup)
+  }
+
+  /**
+   * Start (or reuse) a blank Session and bind the chat to it.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   */
+  async newChat (chatId, messages) {
+    await this.say(chatId, messages.newCreating)
+    try {
+      const created = await this.ctx.sessionController.create({})
+      await this.bind(chatId, created.sessionId)
+      await this.say(chatId, messages.newReady)
+    } catch (cause) {
+      await this.say(chatId, `${messages.newFailed}: ${firstLine(cause)}`)
+    }
+  }
+
+  /** Show the model menu, with the selection the bound Session has now. */
+  async showModels (chatId, messages) {
+    await this.sendModels(chatId, messages)
+  }
+
+  /**
+   * Render and send the model menu.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   * @param options.edit - message to replace instead of sending a new one.
+   */
+  async sendModels (chatId, messages, options = {}) {
+    let catalog
+    let current
+    try {
+      catalog = await this.ctx.sessionController.modelCatalog()
+      current = await this.currentModel(chatId)
+    } catch (cause) {
+      await this.say(chatId, `${messages.modelFailed}: ${firstLine(cause)}`)
+      return
+    }
+    const menuId = this.menus.put(chatId, { kind: 'models', entries: [], current })
+    const view = renderModelMenu({ groups: catalog.groups ?? [], current, menuId, messages })
+    const entry = this.menus.get(menuId, chatId)
+    if (entry !== undefined) entry.entries = view.entries
+    await this.deliver(chatId, view.text, view.markup, options.edit)
+  }
+
+  /**
+   * The model selection recorded for the bound Session, when there is one.
+   *
+   * @param chatId - Telegram chat.
+   * @returns `{ provider, model, reasoningEffort? }`, or undefined.
+   */
+  async currentModel (chatId) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return undefined
+    try {
+      const value = await this.ctx.sessionController.projections(
+        { sessionId },
+        AbortSignal.timeout(READ_TIMEOUT_MS),
+      )
+      const selection = value?.values?.modelSelection?.next
+      if (selection === null || typeof selection !== 'object') return undefined
+      if (typeof selection.provider !== 'string' || typeof selection.model !== 'string') return undefined
+      return selection
+    } catch {
+      // The menu opens on the default when the projection cannot be read.
+      return undefined
+    }
+  }
+
+  /**
+   * The header a mirrored message carries, read from the Session it belongs to.
+   *
+   * A phone shows one chat and nothing else, so every mirrored message repeats the
+   * five facts the desktop window keeps in its status bar: the workspace, the
+   * model, its context window, thinking and fast mode. Each fact comes from the
+   * place that owns it, and each may be genuinely unknown — a Session that has not
+   * sent a request yet has no measured window, and a provider that declares no
+   * settings namespace has no fast switch — in which case the renderer prints the
+   * unknown word rather than a guess.
+   *
+   * Nothing here may cost the message: every lookup is bounded and swallowed.
+   * The caller names the Session when the chat is only an audience — an
+   * allowlisted account following a desktop Session — because that chat may be
+   * bound to a different conversation, and its binding must not caption this one.
+   * With no Session to caption, the message goes out without a header.
+   *
+   * @param chatId - Telegram chat.
+   * @param kind - `'prompt'` or `'answer'`; the two are drawn differently.
+   * @param sessionId - Session the message belongs to. Defaults to the chat's binding.
+   * @returns `{ markdown, plain }`, or undefined when there is no Session to caption.
+   */
+  async headerFor (chatId, kind, sessionId = this.bindings.get(chatId)) {
+    try {
+      if (sessionId === undefined) return undefined
+      const messages = this.messagesFor(chatId)
+      const values = await this.projectionValues(sessionId)
+      // A Session shows the model it selected; before the first selection the
+      // deployment default is what the turn actually runs on, so it is the truth
+      // here rather than a missing value.
+      const selection = modelSelectionOf(values?.modelSelection?.next) ?? this.defaultSelection()
+      const known = await this.describeModel(selection)
+      return headerBlock({
+        kind,
+        workspace: shortPath(workspaceOf(values) ?? this.defaultWorkspace(), homedir()),
+        model: selection === undefined
+          ? undefined
+          : { id: selection.model, name: known?.name, provider: selection.provider },
+        contextWindow: await this.contextWindowOf(selection, values),
+        reasoning: reasoningOf(known?.reasoning, selection),
+        fast: this.fastOf(selection),
+      }, messages)
+    } catch (cause) {
+      // A header is a caption. If reading one of the five facts goes wrong in a
+      // way no single lookup swallowed, the message loses its header rather than
+      // its body.
+      this.warn(`could not build a message header: ${firstLine(cause)}`)
+      return undefined
+    }
+  }
+
+  /**
+   * A service this plugin did not declare, or undefined when it is not there.
+   *
+   * The bot is mounted with a narrow injection: it declares only the three
+   * services it cannot run without, and reads everything else — the catalog, the
+   * settings, the workspace — through this optional lookup, which is the sanctioned
+   * way to ask for something that may be absent. A context without `get` at all is
+   * a test double, and it is answered the same way a missing service is.
+   *
+   * @param name - service name.
+   * @returns the service, or undefined.
+   */
+  lookup (name) {
+    try {
+      return typeof this.ctx.get === 'function' ? this.ctx.get(name) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The projection values of one Session, or undefined when they cannot be read.
+   *
+   * @param sessionId - Session to read.
+   * @returns the wire view of every registered projection, keyed by name.
+   */
+  async projectionValues (sessionId) {
+    try {
+      const value = await this.ctx.sessionController.projections(
+        { sessionId },
+        AbortSignal.timeout(READ_TIMEOUT_MS),
+      )
+      const values = value?.values
+      return values === null || typeof values !== 'object' ? undefined : values
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The model the deployment runs on when a Session has not chosen one.
+   *
+   * @returns `{ provider, model, reasoningEffort? }`, or undefined.
+   */
+  defaultSelection () {
+    try {
+      return modelSelectionOf(this.lookup('agentDefaultModel')?.currentSelection?.())
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The workspace a Session runs in when its projection names none.
+   *
+   * @returns the directory, or undefined.
+   */
+  defaultWorkspace () {
+    try {
+      const directory = this.lookup('workingDirectory')?.defaultDirectory
+      return typeof directory === 'string' ? directory : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * The catalog row behind one selection, for its display name and its levels.
+   *
+   * The catalog is what the model menu already reads, so it is the same answer a
+   * person sees there. It is cached briefly and waited on only briefly: it is a
+   * caption, and the provider behind it can answer over the network.
+   *
+   * @param selection - the selection in effect, when there is one.
+   * @returns `{ name?, reasoning? }`, or undefined when the catalog cannot say.
+   */
+  async describeModel (selection) {
+    if (selection === undefined) return undefined
+    if (Date.now() - this.headerCatalog.at >= HEADER_CATALOG_TTL_MS) {
+      const catalog = await within(() => this.ctx.sessionController.modelCatalog(), HEADER_CATALOG_TIMEOUT_MS)
+      if (Array.isArray(catalog?.groups)) this.headerCatalog = { at: Date.now(), groups: catalog.groups }
+    }
+    for (const group of this.headerCatalog.groups) {
+      if (group?.id !== selection.provider) continue
+      const row = (Array.isArray(group.models) ? group.models : [])
+        .find((candidate) => candidate?.id === selection.model)
+      if (row === undefined) return undefined
+      return { name: typeof row.name === 'string' ? row.name : undefined, reasoning: row.reasoning }
+    }
+    return undefined
+  }
+
+  /**
+   * The context window of one selection, in tokens.
+   *
+   * The measured pressure of the Session is the honest number once a request has
+   * run, because it is the window that request was actually given. Before that —
+   * the very first prompt of a chat — the provider's own description of the model
+   * is the only source, so it is asked once per selection and kept.
+   *
+   * @param selection - the selection in effect, when there is one.
+   * @param values - the Session's projection values.
+   * @returns the window in tokens, or undefined.
+   */
+  async contextWindowOf (selection, values) {
+    const measured = values?.contextPressure?.contextWindow
+    if (isTokenCount(measured)) return measured
+    if (selection === undefined) return undefined
+    const key = `${selection.provider}\u0000${selection.model}`
+    if (this.headerWindows.has(key)) return this.headerWindows.get(key)
+    const llm = this.lookup('llm')
+    if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return undefined
+    const info = await within(() => llm.resolveModelInfo(selection.provider, selection.model), HEADER_CATALOG_TIMEOUT_MS)
+    const window = info?.context?.contextWindow
+    if (!isTokenCount(window)) return undefined
+    this.headerWindows.set(key, window)
+    return window
+  }
+
+  /**
+   * Whether the provider's fast mode is on for one selection.
+   *
+   * Fast mode is not a DSH field: it is an option of the provider's own settings
+   * namespace, which the LLM registry declares for providers that have one. That
+   * directory therefore decides whether the switch exists at all, its volatile
+   * live catalog decides whether this model has it, and the stored `modelOptions`
+   * decides whether it is on. A catalog that has not loaded is unknown, not off.
+   *
+   * @param selection - the selection in effect, when there is one.
+   * @returns `{ offered, on? }`, or undefined when it cannot be read.
+   */
+  fastOf (selection) {
+    if (selection === undefined) return undefined
+    try {
+      const llm = this.lookup('llm')
+      if (llm === undefined || typeof llm.listConfigurableProviders !== 'function') return undefined
+      const directory = llm.listConfigurableProviders()
+      // A directory that cannot be read says nothing about this provider, so the
+      // answer is unknown; only a directory that answered without it proves the
+      // provider has no settings namespace and therefore no options.
+      if (!Array.isArray(directory)) return undefined
+      const entry = directory.find((candidate) => candidate?.provider === selection.provider)
+      if (entry === undefined) return { offered: false }
+      const settings = this.lookup('settings')
+      if (settings === undefined || typeof settings.describe !== 'function') return undefined
+      const rows = settings.describe({ redactSecrets: true })
+      const row = (Array.isArray(rows) ? rows : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      const config = pathOf(row?.value, entry.settingsPath)
+      if (config === null || typeof config !== 'object') return undefined
+      const catalog = Array.isArray(config.liveCatalog) ? config.liveCatalog : undefined
+      if (catalog === undefined) return undefined
+      const model = catalog.find((candidate) => candidate?.id === selection.model)
+      if (model?.hasFast !== true) return { offered: false }
+      return { offered: true, on: config.modelOptions?.[selection.model]?.fast === true }
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Report what the bound Session is doing. */
+  async showStatus (chatId, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.startNoChats)
+      return
+    }
+    let session
+    let state
+    try {
+      const answer = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
+      const item = (answer.items ?? []).find((candidate) => candidate.sessionId === sessionId)
+      session = item === undefined ? { sessionId, title: '' } : { sessionId, title: titleOf(item) }
+    } catch {
+      session = { sessionId, title: '' }
+    }
+    try {
+      state = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(READ_TIMEOUT_MS))
+    } catch {
+      state = undefined
+    }
+    const model = await this.currentModel(chatId)
+    await this.say(chatId, renderStatus({ session, state, model, messages }))
+  }
+
+  /** Cancel the running turn of the bound Session. */
+  async stopTurn (chatId, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.stopNoSession)
+      return
+    }
+    let running = true
+    try {
+      const state = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(READ_TIMEOUT_MS))
+      running = state?.running === true
+    } catch {
+      running = true
+    }
+    if (!running) {
+      await this.say(chatId, messages.stopNothing)
+      return
+    }
+    try {
+      this.ctx.sessionController.cancel({ sessionId })
+      await this.say(chatId, messages.stopAsked)
+    } catch (cause) {
+      await this.say(chatId, `${messages.sendFailed}: ${firstLine(cause)}`)
+    }
+  }
+
+  /**
+   * Send one prompt into the bound Session.
+   *
+   * @param update - the message carrying it.
+   * @param messages - the sender's table.
+   */
+  async onPrompt (update, messages) {
+    const chatId = update.chatId
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.startNoChats)
+      return
+    }
+    // The Host's own `agent/pre-step` gate refuses a step in an archived Session,
+    // so a prompt here would only produce a silent refusal. Say why instead, and
+    // point at the two ways out.
+    if (this.isArchived(sessionId)) {
+      await this.say(chatId, messages.chatArchived)
+      return
+    }
+    let content
+    try {
+      content = await this.promptContent(update, sessionId, messages)
+    } catch (cause) {
+      await this.say(chatId, `${messages.attachmentFailed}: ${firstLine(cause)}`)
+      return
+    }
+    if (content === undefined) return
+    if (content.length === 0) {
+      await this.say(chatId, messages.unsupported)
+      return
+    }
+    // The id is kept, not discarded: the Host records it on the message it
+    // commits, so an echo can recognise this chat's own input and stay quiet.
+    // It is remembered before the call, because the message can be committed
+    // before `prompt()` resolves.
+    const requestId = randomUUID()
+    this.ownPrompts.add(requestId)
+    if (this.ownPrompts.size > OWN_PROMPT_LIMIT) {
+      // A bounded set: the oldest id is the least likely to still be in flight,
+      // and an id that was forgotten only costs one echo of own input.
+      const oldest = this.ownPrompts.values().next().value
+      if (oldest !== undefined) this.ownPrompts.delete(oldest)
+    }
+    try {
+      // The public controller method takes a cancellation signal for the
+      // admission read; the bound is the same as for every other read here.
+      await this.ctx.sessionController.prompt({
+        requestId,
+        sessionId,
+        mode: 'queue',
+        content,
+      }, AbortSignal.timeout(READ_TIMEOUT_MS))
+    } catch (cause) {
+      this.ownPrompts.delete(requestId)
+      await this.reportPromptFailure(chatId, cause, messages)
+      return
+    }
+    void this.chatAction(chatId)
+  }
+
+  /**
+   * Turn one message into prompt parts, downloading its attachment first.
+   *
+   * A photo and an image document are staged as images, so the turn sees them
+   * the way the desktop window would; any other document is staged as a file.
+   *
+   * @param update - the message.
+   * @param sessionId - Session the attachment is staged for.
+   * @param messages - the sender's table.
+   * @returns the parts, an empty list when there is nothing to send, or
+   *   undefined when the refusal has been reported already.
+   */
+  async promptContent (update, sessionId, messages) {
+    const parts = []
+    const text = typeof update.caption === 'string' && update.caption !== ''
+      ? update.caption
+      : typeof update.text === 'string' ? update.text : ''
+    if (text.trim() !== '') parts.push({ type: 'text', text })
+    const attachment = update.photo ?? update.document
+    if (attachment === undefined) return parts
+    if (attachment.fileSize !== undefined && attachment.fileSize > MAX_DOWNLOAD_BYTES) {
+      await this.say(update.chatId, messages.attachmentTooLarge)
+      return undefined
+    }
+    const token = await this.token()
+    if (token === '') return undefined
+    const described = await getFile({ token, fileId: attachment.fileId })
+    if (!described.ok) {
+      this.warn(`could not resolve an attachment: ${described.description}`)
+      await this.say(update.chatId, messages.attachmentFailed)
+      return undefined
+    }
+    const downloaded = await downloadFile({ token, path: described.path })
+    if (!downloaded.ok) {
+      const text = downloaded.code === 'too-large' ? messages.attachmentTooLarge : messages.attachmentFailed
+      await this.say(update.chatId, text)
+      return undefined
+    }
+    const name = update.photo !== undefined ? 'photo.jpg' : attachment.name
+    const mediaType = update.photo !== undefined
+      ? 'image/jpeg'
+      : typeof update.document?.mimeType === 'string' ? update.document.mimeType : ''
+    // Both staging calls reject rather than return a failure: an unreadable type
+    // arrives as a thrown `session/attachment-invalid`, and a cancelled upload
+    // rethrows the abort. The refusal is reported in the chat either way.
+    let receiptId
+    try {
+      if (mediaType.startsWith('image/')) {
+        try {
+          const image = await this.ctx.fileUploads.uploadImageStream({
+            sessionId,
+            data: once(downloaded.data),
+            mediaType,
+            name,
+          })
+          receiptId = image.receiptId
+        } catch (cause) {
+          // A type this deployment refuses as an image is still a document; the
+          // turn reads it as a file rather than failing the message.
+          this.warn(`could not stage an image, trying it as a file: ${firstLine(cause)}`)
+        }
+      }
+      if (receiptId === undefined) {
+        const file = await this.ctx.fileUploads.uploadStream({ sessionId, data: once(downloaded.data), name })
+        receiptId = file.receiptId
+      }
+    } catch (cause) {
+      this.warn(`could not stage an attachment: ${firstLine(cause)}`)
+      await this.say(update.chatId, `${messages.attachmentFailed}: ${firstLine(cause)}`)
+      return undefined
+    }
+    parts.push({ type: 'file', receiptId })
+    return parts
+  }
+
+  /**
+   * Say why a prompt was refused, in the sender's words.
+   *
+   * @param chatId - Telegram chat.
+   * @param cause - the thrown value.
+   * @param messages - the sender's table.
+   */
+  async reportPromptFailure (chatId, cause, messages) {
+    const code = typeof cause?.code === 'string' ? cause.code : ''
+    if (code === 'session/agent-busy') {
+      await this.say(chatId, messages.busyHint)
+      return
+    }
+    if (code === 'session/not-found') {
+      this.bindings.delete(chatId)
+      await this.say(chatId, messages.startNoChats)
+      return
+    }
+    if (code === 'session/attachment-invalid') {
+      const reason = typeof cause?.data?.reason === 'string' ? cause.data.reason : firstLine(cause)
+      await this.say(chatId, `${messages.attachmentFailed}: ${reason}`)
+      return
+    }
+    await this.say(chatId, `${messages.sendFailed}: ${firstLine(cause)}`)
+  }
+
+  /* ------------------------------------------------------------------ callbacks */
+
+  /**
+   * Handle one pressed inline button.
+   *
+   * Every branch answers the callback query, because the platform keeps the
+   * button spinning until it does.
+   *
+   * @param update - `readUpdate` callback branch.
+   */
+  async onCallback (update) {
+    const messages = botMessages(update.locale)
+    if (!(await this.allowed(update.userId))) {
+      await this.answerCall(update.callbackId, messages.denied)
+      return
+    }
+    const [kind, id, ...rest] = String(update.data ?? '').split(':')
+    if (kind === 'y') {
+      await this.pickApproval(update.callbackId, id, rest[0], messages)
+      return
+    }
+    if (kind === 'q') {
+      await this.pickQuestion(update.callbackId, update, id, rest, messages)
+      return
+    }
+    if (kind === 'a') {
+      await this.answerCall(update.callbackId, undefined)
+      await this.runAction(id, update.chatId, messages)
+      return
+    }
+    if (kind === 'c') {
+      await this.pickChat(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'm') {
+      await this.pickModel(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'r') {
+      await this.pickEffort(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    await this.answerCall(update.callbackId, messages.menuStale)
+  }
+
+  /**
+   * Run one of the greeting buttons.
+   *
+   * @param action - `new`, `chats`, `model`, `status` or `stop`.
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   */
+  async runAction (action, chatId, messages) {
+    if (action === 'new') return this.newChat(chatId, messages)
+    if (action === 'chats') return this.showChats(chatId, messages)
+    if (action === 'archive') return this.showArchive(chatId, messages)
+    if (action === 'model') return this.showModels(chatId, messages)
+    if (action === 'status') return this.showStatus(chatId, messages)
+    if (action === 'stop') return this.stopTurn(chatId, messages)
+    await this.say(chatId, messages.menuStale)
+  }
+
+  /** Switch the chat to the Session behind one button. */
+  async pickChat (callbackId, update, menuId, index, messages) {
+    const menu = this.menus.get(menuId, update.chatId)
+    const picked = menu?.kind === 'chats' ? menu.items[Number(index)] : undefined
+    if (picked === undefined) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    // A chat picked out of the archive is restored first: binding to an archived
+    // Session would leave the chat in a state where every turn is refused.
+    if (menu.archived === true && !(await this.unarchive(picked.sessionId))) {
+      await this.answerCall(callbackId, messages.archiveUnavailable)
+      return
+    }
+    await this.bind(update.chatId, picked.sessionId)
+    const note = menu.archived === true ? messages.archiveRestored : messages.chosen
+    await this.answerCall(callbackId, note)
+    await this.replace(update, `${note}: ${shortTitle(picked.title, messages)}`)
+  }
+
+  /**
+   * Drop one Session from the Host's archive.
+   *
+   * @param sessionId - Session to restore.
+   * @returns true once the archive no longer holds it.
+   */
+  async unarchive (sessionId) {
+    const registry = this.readArchive()
+    if (typeof registry?.unarchiveSession !== 'function') return false
+    try {
+      await registry.unarchiveSession(sessionId)
+      return true
+    } catch (cause) {
+      this.warn(`could not restore an archived chat: ${firstLine(cause)}`)
+      return false
+    }
+  }
+
+  /**
+   * Either select the model at once or open its thinking levels.
+   *
+   * @param callbackId - press to acknowledge.
+   * @param update - the callback update, for the chat and the message.
+   * @param menuId - menu the button belongs to.
+   * @param index - position in `entries`.
+   * @param messages - the sender's table.
+   */
+  async pickModel (callbackId, update, menuId, index, messages) {
+    const chatId = update.chatId
+    const menu = this.menus.get(menuId, chatId)
+    const entry = menu?.kind === 'models' ? menu.entries[Number(index)] : undefined
+    if (entry === undefined) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const efforts = entry.model.reasoning?.efforts ?? []
+    if (efforts.length === 0) {
+      const outcome = await this.select(chatId, { provider: entry.provider, model: entry.model.id }, messages)
+      await this.answerCall(callbackId, outcome.ok ? messages.modelSet : outcome.text)
+      if (outcome.ok) await this.replace(update, `${messages.modelSet}: ${entry.model.name}`)
+      return
+    }
+    await this.answerCall(callbackId, undefined)
+    const nextId = this.menus.put(chatId, { kind: 'efforts', entry, current: menu.current })
+    const view = renderEffortMenu({ entry, current: menu.current, menuId: nextId, messages })
+    await this.deliver(chatId, view.text, view.markup, update.messageId)
+  }
+
+  /** Select the thinking level of the model chosen a step earlier. */
+  async pickEffort (callbackId, update, menuId, index, messages) {
+    const chatId = update.chatId
+    const menu = this.menus.get(menuId, chatId)
+    const entry = menu?.kind === 'efforts' ? menu.entry : undefined
+    const effort = entry === undefined ? undefined : (entry.model.reasoning?.efforts ?? [])[Number(index)]
+    if (entry === undefined || effort === undefined) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const outcome = await this.select(
+      chatId,
+      { provider: entry.provider, model: entry.model.id, reasoningEffort: effort.id },
+      messages,
+    )
+    await this.answerCall(callbackId, outcome.ok ? messages.modelSetEffort : outcome.text)
+    if (outcome.ok) await this.replace(update, `${messages.modelSetEffort}: ${entry.model.name} · ${effort.name}`)
+  }
+
+  /**
+   * Record one model selection on the bound Session.
+   *
+   * @param chatId - Telegram chat.
+   * @param selection - `{ provider, model, reasoningEffort? }`.
+   * @param messages - the sender's table.
+   * @returns `{ ok, text }`, the text being why not when `ok` is false.
+   */
+  async select (chatId, selection, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return { ok: false, text: messages.startNoChats }
+    try {
+      await this.ctx.sessionController.selectModel({ sessionId, ...selection })
+      return { ok: true, text: messages.modelSet }
+    } catch (cause) {
+      return { ok: false, text: `${messages.modelFailed}: ${firstLine(cause)}` }
+    }
+  }
+
+  /** Answer one approval prompt. */
+  async pickApproval (callbackId, requestId, action, messages) {
+    const entry = this.approvals.get(requestId)
+    if (entry === undefined) {
+      await this.answerCall(callbackId, messages.approvalGone)
+      return
+    }
+    this.approvals.delete(requestId)
+    entry.settle(action === 'a' ? 'allowed-once' : 'rejected')
+    await this.answerCall(callbackId, messages.approvalAnswered)
+    // Every copy carried the same question. The one that was pressed and the
+    // ones that were not all lose their buttons, each in its own language.
+    for (const copy of entry.copies) {
+      const wording = this.messagesFor(copy.chatId)
+      await this.editPlain(copy.chatId, copy.messageId, `${copy.text}\n\n${wording.approvalAnswered}`, null)
+    }
+  }
+
+  /** Answer one option of a user question. */
+  async pickQuestion (callbackId, update, requestId, rest, messages) {
+    const entry = this.questions.get(requestId)
+    const index = Number(rest[0])
+    const at = Number(rest[1])
+    const waiter = entry?.current
+    if (entry === undefined || waiter === undefined || waiter.index !== index) {
+      await this.answerCall(callbackId, messages.approvalGone)
+      return
+    }
+    const option = (entry.questions[index]?.options ?? [])[at]
+    if (option === undefined || typeof option.label !== 'string') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    entry.current = undefined
+    this.clearTyped(entry)
+    waiter.settle({ id: entry.questions[index].id, selected: [option.label] })
+    await this.answerCall(callbackId, messages.questionsAnswered)
+    await this.retireQuestionCopies(entry, update, (wording) => `${wording.questionsAnswered}: ${option.label}`)
+  }
+
+  /* ------------------------------------------------------------------ approvals */
+
+  /**
+   * Offer an approval in the chats of the owner.
+   *
+   * The chat bound to the asking Session is preferred, and an unbound Session —
+   * one started on the desktop window, usually — is asked of every account on
+   * the allowlist, so a blocked turn is never left waiting for a window nobody
+   * is looking at. The first press settles it; the other copies lose their
+   * buttons. Only when no permitted chat exists at all does the next answerer
+   * take the request. A send that reaches nobody is the same case: the chain
+   * still owes an answer.
+   *
+   * @param request - the approval request.
+   * @param next - the rest of the chain.
+   * @returns the outcome for this request.
+   */
+  async onApproval (request, next) {
+    try {
+      const target = await this.promptChats(request.agent)
+      if (target === undefined) return await next()
+      if (request.signal?.aborted === true) return 'cancelled'
+      const requestId = this.nextPromptId()
+      // Only a prompt that is not this chat's own conversation needs naming:
+      // otherwise every approval would repeat the title of the chat it is in.
+      const chatName = target.own ? undefined : await this.promptName(request.agent)
+      const copies = []
+      for (const chatId of target.chatIds) {
+        const messages = this.messagesFor(chatId)
+        const view = renderApproval({
+          requestId,
+          toolName: request.toolName,
+          reason: request.reason,
+          displayReason: flattenReason(request.displayReason, this.locales.get(chatId) ?? ''),
+          chatName,
+          messages,
+        })
+        const sent = await this.say(chatId, view.text, view.markup)
+        if (sent?.ok === true) copies.push({ chatId, messageId: sent.messageId, text: view.text })
+      }
+      if (copies.length === 0) return await next()
+      const outcome = await new Promise((resolve) => {
+        this.approvals.set(requestId, { copies, settle: resolve })
+        request.signal?.addEventListener('abort', () => {
+          if (this.approvals.delete(requestId)) resolve('cancelled')
+        }, { once: true })
+      })
+      return outcome
+    } catch (cause) {
+      this.warn(`could not ask for an approval: ${firstLine(cause)}`)
+      return await next()
+    }
+  }
+
+  /* ------------------------------------------------------------------ questions */
+
+  /**
+   * Ask the Agent's questions in a chat of the owner.
+   *
+   * The button press answers one question; a question that accepts several
+   * answers is answered by typing, because a chat keyboard cannot express a
+   * set. A timed ask whose window closed keeps its buttons live: the answer then
+   * goes through the questions projection, which is what settles the tool call.
+   *
+   * The chats are chosen exactly as an approval's are: the bound one first,
+   * every allowlisted account otherwise.
+   *
+   * @param request - the user-questions request.
+   * @param next - the rest of the chain.
+   * @returns the answers, or the next answerer's result.
+   */
+  async onQuestion (request, next) {
+    try {
+      const target = await this.promptChats(request.agent)
+      if (target === undefined) return await next()
+      if (request.signal?.aborted === true) return await next()
+      const requestId = this.nextPromptId()
+      const entry = {
+        chatIds: target.chatIds,
+        copies: [],
+        messages: this.messagesFor(target.chatIds[0]),
+        chatName: target.own ? '' : await this.promptName(request.agent),
+        questions: request.questions,
+        answers: [],
+        current: undefined,
+        late: undefined,
+        done: false,
+        resolve: undefined,
+        reject: undefined,
+      }
+      const promise = new Promise((resolve, reject) => {
+        entry.resolve = resolve
+        entry.reject = reject
+      })
+      this.questions.set(requestId, entry)
+      request.signal?.addEventListener('abort', () => {
+        if (entry.done) return
+        if (request.wait?.callId !== undefined && request.agent !== undefined) {
+          // The tool already returned "pending"; a later press still settles it.
+          entry.late = { agent: request.agent, callId: request.wait.callId }
+          entry.reject(new Error('the question was answered after the ask window closed'))
+          return
+        }
+        entry.done = true
+        this.questions.delete(requestId)
+        entry.reject(new Error('the question was cancelled'))
+      }, { once: true })
+      void this.askAll(entry, requestId)
+      return await promise
+    } catch (cause) {
+      this.warn(`could not ask a question: ${firstLine(cause)}`)
+      return await next()
+    }
+  }
+
+  /**
+   * Walk the questions one at a time and settle the request.
+   *
+   * @param entry - the request entry registered by {@link onQuestion}.
+   * @param requestId - its id in `questions`.
+   */
+  async askAll (entry, requestId) {
+    try {
+      for (const [index, question] of entry.questions.entries()) {
+        entry.answers.push(await this.askOne(entry, question, index, requestId))
+      }
+      if (entry.late !== undefined) {
+        // The tool call is already parked in the projection, so the answer is a
+        // steered reply rather than the return value of this promise.
+        await this.ctx.userQuestions.answer(entry.late.agent, entry.late.callId, { answers: entry.answers })
+        for (const chatId of entry.chatIds) {
+          await this.say(chatId, this.messagesFor(chatId).questionsAnswered)
+        }
+      }
+      entry.done = true
+      this.questions.delete(requestId)
+      this.clearTyped(entry)
+      entry.resolve({ answers: entry.answers })
+    } catch (cause) {
+      entry.done = true
+      this.questions.delete(requestId)
+      this.clearTyped(entry)
+      entry.reject(cause)
+    }
+  }
+
+  /**
+   * Ask one question and wait for its answer.
+   *
+   * @param entry - the request entry.
+   * @param question - one `AskUserQuestionItem`.
+   * @param index - its position, which the button payload names.
+   * @param requestId - the request id the payload names.
+   * @returns the answer for this question.
+   */
+  async askOne (entry, question, index, requestId) {
+    return await new Promise((resolve) => {
+      entry.current = { index, settle: resolve }
+      entry.copies = []
+      void (async () => {
+        for (const chatId of entry.chatIds) {
+          const messages = this.messagesFor(chatId)
+          const view = renderQuestion({
+            requestId,
+            question,
+            index,
+            chatName: entry.chatName,
+            messages,
+          })
+          // A typed reply is the only way to name several options, so it is offered
+          // for exactly those questions rather than swallowing every message.
+          // Every chat that was asked can type: the first reply settles it.
+          if (question.multiSelect === true) {
+            this.typed.set(chatId, {
+              deliver: async (text) => {
+                if (entry.current?.index !== index) return
+                const settle = entry.current.settle
+                entry.current = undefined
+                this.clearTyped(entry)
+                const answer = typedAnswer(question, text)
+                const picked = answer.selected.length > 0 ? answer.selected.join(', ') : (answer.custom ?? text)
+                await this.retireQuestionCopies(entry, undefined, (wording) => `${wording.questionsAnswered}: ${picked}`)
+                settle(answer)
+              },
+            })
+          }
+          if (entry.current?.index !== index) return
+          const sent = await this.say(chatId, view.text, view.markup)
+          if (sent?.ok === true) entry.copies.push({ chatId, messageId: sent.messageId, text: view.text })
+        }
+        // Nobody could be asked, so the promise must not wait forever: the
+        // chain still has other front ends, and a rejected ask falls through to them.
+        if (entry.copies.length === 0 && entry.current?.index === index) {
+          entry.current = undefined
+          resolve(Promise.reject(new Error('the question reached no chat')))
+        }
+      })()
+    })
+  }
+
+  /**
+   * Drop the buttons on every copy of a question that was just answered.
+   *
+   * The chat that was pressed is edited at the message Telegram named. The other
+   * copies are edited at the ids stored when they were sent. Each chat keeps the
+   * wording it was asked in.
+   *
+   * @param entry - the question entry.
+   * @param update - the callback, when a button was pressed. Absent for a typed answer.
+   * @param suffixFor - the closing line, in one chat's wording.
+   */
+  async retireQuestionCopies (entry, update, suffixFor) {
+    for (const copy of entry.copies ?? []) {
+      const pressed = update !== undefined && String(copy.chatId) === String(update.chatId)
+      const messageId = pressed ? update.messageId : copy.messageId
+      const wording = this.messagesFor(copy.chatId)
+      await this.editPlain(copy.chatId, messageId, `${copy.text}\n\n${suffixFor(wording)}`, null)
+    }
+  }
+
+  /** Forget a typed answer waiting in any chat that was asked. */
+  clearTyped (entry) {
+    for (const chatId of entry.chatIds ?? []) this.typed.delete(chatId)
+  }
+
+  /* ------------------------------------------------------------------ turn events */
+
+  /**
+   * Mirror one committed Session event into the chats that follow it.
+   *
+   * A bound Session reports to its own chat. A Session with no binding — one
+   * started on the desktop, usually — reports to every account on the allowlist,
+   * so two phones the owner listed both see the prompt and the answer. That
+   * lookup is asynchronous, and the events of one Session stay in log order:
+   * the answer must not leave before the turn is open.
+   *
+   * @param session - Session that logged the event.
+   * @param event - the committed event.
+   */
+  onSessionEvent (session, event) {
+    // A turn that starts while the bindings are still being read must not look
+    // like a stranger's: held here, it is replayed by `loadBindings` a moment
+    // later, when the Session either has a chat or provably has none.
+    if (!this.bindingsReady) {
+      // The queue is bounded because a Host that never finishes reading its
+      // record would otherwise grow it on every event; the oldest are the ones
+      // whose answers already went stale.
+      if (this.queued.length < QUEUED_EVENT_LIMIT) this.queued.push({ session, event })
+      return
+    }
+    const sessionId = session?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    const bound = this.chats.get(sessionId)
+    if (bound !== undefined) {
+      this.dispatchMirror(session, event, [bound])
+      return
+    }
+    const previous = this.mirrorTail.get(sessionId) ?? Promise.resolve()
+    const run = previous
+      .catch(() => {})
+      .then(() => this.dispatchUnbound(session, event))
+    this.mirrorTail.set(sessionId, run)
+    void run.finally(() => {
+      if (this.mirrorTail.get(sessionId) === run) this.mirrorTail.delete(sessionId)
+    })
+  }
+
+  /**
+   * Deliver one event of a Session that has no chat of its own.
+   *
+   * A subagent is a step inside a parent turn. The parent already carries the
+   * prompt and the answer, and announcing the step as well would make the owner
+   * read the same work twice.
+   *
+   * @param session - Session that logged the event.
+   * @param event - the committed event.
+   */
+  async dispatchUnbound (session, event) {
+    if (this.isSubagent(session)) return
+    const owners = await this.ownerChatIds()
+    if (owners === undefined || owners.length === 0) return
+    // Wait for the send. The next event of this Session — the answer, usually —
+    // must not overtake the prompt in the chat.
+    await this.dispatchMirror(session, event, owners)
+  }
+
+  /**
+   * Apply one event to a known set of chats.
+   *
+   * @param session - Session that logged the event.
+   * @param event - the committed event.
+   * @param chatIds - chats that follow this Session.
+   */
+  dispatchMirror (session, event, chatIds) {
+    const type = event?.type
+    if (type === 'turn/start') {
+      this.turnStarted(session.id, chatIds)
+      return
+    }
+    if (type === 'user/message') return this.userMessage(event.data, chatIds, session.id)
+    if (type === 'assistant/message') {
+      const state = this.turns.get(session.id)
+      if (state === undefined) return
+      const text = assistantText(event.data?.message)
+      // Only the last message that says something is kept: a turn that ran tools
+      // logs several messages, and the one that speaks to the operator is the
+      // final one. An empty message — reasoning only, or a tool call with no
+      // prose — must not erase an answer an earlier message already produced.
+      if (text.trim() !== '') state.answer = text
+      return
+    }
+    if (type === 'turn/end') return this.turnEnded(session.id, event)
+  }
+
+  /**
+   * Whether a Session is a subagent's.
+   *
+   * The Host names the origin on the session header. A double sometimes puts the
+   * same fact on the session itself. Either form is enough.
+   *
+   * @param session - a Session, or the agent session a prompt carries.
+   * @returns true when the work is a step inside a parent turn.
+   */
+  isSubagent (session) {
+    return session?.header?.origin === 'subagent' || session?.origin === 'subagent'
+  }
+
+  /**
+   * Mirror one message the user sent into DSH from this Host.
+   *
+   * The switch is off by default and the chat may have been unbound or its
+   * account removed from the allowlist since: all of that is re-read here rather
+   * than trusted from when the turn began. A message this bot itself submitted
+   * is skipped — it is already in the chat it came from, and echoing it back
+   * would put every prompt there twice.
+   *
+   * `user/message` also carries messages nobody typed: injected context, goal
+   * continuation rounds, plan-mode notes and skill invocations. They are
+   * user-role messages with a `source.kind` of their own, so only `kind: 'user'`
+   * — a person writing a prompt — is echoed.
+   *
+   * @param data - the `user/message` payload.
+   * @param chatIds - chats that follow the Session that logged it.
+   * @param sessionId - that Session, named on the header even when no chat is bound to it.
+   */
+  userMessage (data, chatIds, sessionId) {
+    const source = data?.source
+    if (source === null || typeof source !== 'object' || source.kind !== 'user') return
+    const rpcId = typeof source.rpcId === 'string' ? source.rpcId : undefined
+    if (rpcId !== undefined) {
+      if (this.ownPrompts.has(rpcId)) {
+        this.ownPrompts.delete(rpcId)
+        return
+      }
+    }
+    return (async () => {
+      try {
+        if (!(await this.readEcho())) return
+      } catch {
+        return
+      }
+      for (const chatId of chatIds) {
+        const messages = this.messagesFor(chatId)
+        const text = userEchoText(data, messages)
+        // Nothing was typed and nothing was attached: every chat would say the
+        // same empty thing, so the walk stops rather than repeating the check.
+        if (text === '') return
+        if (!(await this.chatPermitted(chatId))) continue
+        await this.sendAnswer(chatId, text, 'prompt', sessionId)
+      }
+    })()
+  }
+
+  /**
+   * Open the bookkeeping for one turn. A second opener for the same Session
+   * replaces the first rather than losing the typing timer.
+   *
+   * @param sessionId - Session that started a turn.
+   * @param chatIds - chats it reports to.
+   */
+  turnStarted (sessionId, chatIds) {
+    const previous = this.turns.get(sessionId)
+    if (previous !== undefined) this.closeTurn(previous)
+    const state = {
+      sessionId,
+      chatIds,
+      reasoning: '',
+      draftId: this.nextDraftId(),
+      draftAt: 0,
+      draftTimer: undefined,
+      answer: '',
+      typing: chatIds.map((chatId) => this.startTyping(chatId)),
+    }
+    this.turns.set(sessionId, state)
+  }
+
+  /** Release the timers a turn held. */
+  closeTurn (state) {
+    for (const stop of state.typing ?? []) {
+      if (typeof stop === 'function') stop()
+    }
+    if (state.draftTimer !== undefined) clearTimeout(state.draftTimer)
+  }
+
+  /**
+   * Report the end of a turn: the answer, then why it stopped.
+   *
+   * One message, not one per model step. A turn that ran tools logs several
+   * assistant messages, and the chat asked a question once: the intermediate
+   * narrations are the working, and only the last message that said something is
+   * the answer. The same rule is what the push notification already uses.
+   *
+   * @param sessionId - Session whose turn closed.
+   * @param event - the `turn/end` event.
+   */
+  turnEnded (sessionId, event) {
+    const state = this.turns.get(sessionId)
+    if (state === undefined) return
+    this.turns.delete(sessionId)
+    this.closeTurn(state)
+    const reason = event.data?.reason
+    return (async () => {
+      // An account may have been removed from the allowlist while the turn ran:
+      // that chat is skipped rather than handed to a stranger who was once
+      // allowed. Asked now, not when the turn started. One chat losing access
+      // does not silence the others that still have it.
+      for (const chatId of state.chatIds) {
+        if (!(await this.chatPermitted(chatId))) continue
+        const messages = this.messagesFor(chatId)
+        const note = turnEndNote(reason, messages)
+        if (state.answer !== '') await this.sendAnswer(chatId, state.answer, 'answer', state.sessionId)
+        if (state.answer === '' && reason?.kind === 'completed') {
+          await this.say(chatId, messages.noAnswer)
+        }
+        if (note !== '') await this.say(chatId, note)
+      }
+    })()
+  }
+
+  /**
+   * Follow the reasoning of a live attempt into the ephemeral draft bubble.
+   *
+   * @param payload - `{ agent, frame }` from `agent/assistant-stream`.
+   */
+  onStream (payload) {
+    const sessionId = payload?.agent?.session?.id
+    if (typeof sessionId !== 'string') return
+    const state = this.turns.get(sessionId)
+    if (state === undefined) return
+    const described = describeStreamFrame(payload.frame)
+    if (described.kind !== 'chunk' || described.reasoning === '') return
+    state.reasoning += described.reasoning
+    this.scheduleDraft(state)
+  }
+
+  /**
+   * Send the draft now, or in a moment when it was sent a moment ago.
+   *
+   * @param state - the running turn.
+   */
+  scheduleDraft (state) {
+    const wait = DRAFT_INTERVAL_MS - (Date.now() - state.draftAt)
+    if (wait <= 0) {
+      void this.sendDraft(state)
+      return
+    }
+    if (state.draftTimer !== undefined) return
+    state.draftTimer = setTimeout(() => {
+      state.draftTimer = undefined
+      void this.sendDraft(state)
+    }, wait)
+    state.draftTimer.unref?.()
+  }
+
+  /**
+   * Replace the draft bubble with the reasoning collected so far.
+   *
+   * A draft is ephemeral by design: it is re-sent on every update and vanishes a
+   * short while after the last one, which is exactly the live "thinking" bubble
+   * the chat should show. The answer itself is a real message.
+   *
+   * @param state - the running turn.
+   */
+  async sendDraft (state) {
+    const token = await this.token()
+    if (token === '') return
+    const body = state.reasoning.length > DRAFT_TEXT_LIMIT
+      ? `…${state.reasoning.slice(-DRAFT_TEXT_LIMIT)}`
+      : state.reasoning
+    state.draftAt = Date.now()
+    for (const chatId of state.chatIds) {
+      // The allowlist may have changed since the draft was scheduled.
+      if (!(await this.chatPermitted(chatId))) continue
+      const messages = this.messagesFor(chatId)
+      const text = body === '' ? messages.thinking : `${messages.thinkingTitle}\n\n${body}`
+      const answer = await sendMessageDraft({ token, chatId, draftId: state.draftId, text })
+      if (!answer.ok && answer.code !== 'rate-limited') {
+        this.warn(`could not update the thinking draft: ${answer.description}`)
+      }
+    }
+  }
+
+  /**
+   * Send one mirrored message: as a rich body when it fits, plain text otherwise.
+   *
+   * The header travels with it, because the chat has no status bar of its own.
+   * Both renderings are prepared before the choice of transport: a body that has
+   * to go out as plain text takes the header's plain rendering, so the reader
+   * never sees `**` and backticks as literal characters.
+   *
+   * @param chatId - Telegram chat.
+   * @param text - the prose of one assistant message, or one mirrored prompt.
+   * @param kind - `'prompt'` or `'answer'`, which the header draws differently.
+   * @param sessionId - Session the header captions. Omitted, the chat's binding is used.
+   */
+  async sendAnswer (chatId, text, kind, sessionId) {
+    const token = await this.token()
+    if (token === '') return
+    const header = await this.headerFor(chatId, kind, sessionId)
+    if (header !== undefined) {
+      const markdown = `${header.markdown}\n\n${text}`
+      if (asRichMarkdown(markdown, MAX_RICH_MESSAGE_LENGTH).rich) {
+        const answer = await sendRichMessage({ token, chatId, markdown })
+        if (answer.ok) return
+        // A body the platform refused is sent as plain text: losing the markup is
+        // better than losing the answer.
+        this.warn(`rich message refused, falling back to plain text: ${answer.description}`)
+      }
+      await this.sendChunks(chatId, `${header.plain}\n\n${text}`, token)
+      return
+    }
+    const rich = asRichMarkdown(text, MAX_RICH_MESSAGE_LENGTH)
+    if (rich.rich) {
+      const answer = await sendRichMessage({ token, chatId, markdown: rich.markdown })
+      if (answer.ok) return
+      // A body the platform refused is sent as plain text: losing the markup is
+      // better than losing the answer.
+      this.warn(`rich message refused, falling back to plain text: ${answer.description}`)
+    }
+    await this.sendChunks(chatId, text, token)
+  }
+
+  /**
+   * Send one long body as the plain messages it has to be split into.
+   *
+   * @param chatId - Telegram chat.
+   * @param text - the whole body.
+   * @param token - the bot token, already read.
+   */
+  async sendChunks (chatId, text, token) {
+    const chunks = splitMessage(text, MAX_MESSAGE_LENGTH)
+    for (const chunk of chunks) {
+      const answer = await sendMessage({ token, chatId, text: chunk })
+      // A chunk the chat refused stops the rest: retrying would either duplicate
+      // a delivered part or lose the order, so one warning is the whole report.
+      if (!answer.ok) {
+        this.warn(`could not send an answer: ${answer.description}`)
+        return
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------ plumbing */
+
+  /** The bot token in effect, or an empty string. */
+  async token () {
+    try {
+      const value = await this.readToken()
+      return typeof value === 'string' ? value : ''
+    } catch (cause) {
+      this.warn(`could not read the bot token: ${firstLine(cause)}`)
+      return ''
+    }
+  }
+
+  /**
+   * Whether one Telegram account may talk to this bot.
+   *
+   * @param userId - `from.id` of the update.
+   * @returns false for everybody when the list cannot be read.
+   */
+  async allowed (userId) {
+    try {
+      return isAllowedUser(userId, await this.readUsers())
+    } catch (cause) {
+      this.warn(`could not read the allowed Telegram accounts: ${firstLine(cause)}`)
+      return false
+    }
+  }
+
+  /**
+   * Whether one chat may still be shown output nobody asked for right now.
+   *
+   * A turn, an approval and a question all outlive the update that started them,
+   * and the allowlist can be edited in Settings while they run. Only private
+   * chats are served, and a private chat's id is the account's id, so this list
+   * also decides whether a chat still receives background messages: removing an
+   * id stops the next draft and the next answer instead of waiting for the turn
+   * to finish.
+   *
+   * @param chatId - Telegram chat.
+   * @returns true while the chat's account is still on the list.
+   */
+  async chatPermitted (chatId) {
+    return await this.allowed(chatId)
+  }
+
+  /**
+   * The archived Session ids, or undefined when this Host cannot say.
+   *
+   * The archive is the Workspace registry's own set, the same one the Host's
+   * `agent/pre-step` gate reads to refuse a step in an archived Session. It is
+   * an optional service, and the registry activates while the Host boots, so it
+   * is read through `ctx.get` on every call rather than captured once. A missing
+   * registry is not "nothing is archived": it means the set is unknown, and the
+   * chat lists refuse to draw rather than show archived chats as live ones.
+   *
+   * @returns a set of ids, or undefined.
+   */
+  archivedIds () {
+    const ids = this.readArchive()?.archivedSessionIds
+    if (!Array.isArray(ids)) return undefined
+    return new Set(ids.map(String))
+  }
+
+  /**
+   * Whether one Session is archived right now.
+   *
+   * @param sessionId - Session to check.
+   * @returns true only when the archive says so.
+   */
+  isArchived (sessionId) {
+    const ids = this.archivedIds()
+    return ids !== undefined && ids.has(String(sessionId))
+  }
+
+  /** The chat bound to one Agent's Session, when there is one. */
+  chatOfAgent (agent) {
+    const sessionId = agent?.session?.id
+    if (typeof sessionId !== 'string') return undefined
+    return this.chats.get(sessionId)
+  }
+
+  /**
+   * The chats that should be shown a prompt from one Agent.
+   *
+   * A prompt is a decision the workspace cannot take on its own, and the turn
+   * behind it stays blocked for as long as nobody answers. So the chat bound to
+   * the asking Session is only the first choice: whenever no chat is bound — a
+   * Session started on the desktop window, or one whose binding was dropped —
+   * the prompt goes to every account the allowlist names. That is the same list
+   * the owner edits in Settings, so the fallback cannot reach a stranger, and
+   * its order makes delivery stable across prompts and restarts. A private
+   * chat's id is the account's id, which is why an allowlisted account is also
+   * an addressable chat.
+   *
+   * A subagent's request is left to the other front ends. It is a step inside a
+   * parent turn rather than a decision of its own, and the Host already shows it
+   * under the parent's card; announcing it here would ask the same thing twice.
+   *
+   * @param agent - the asking Agent, as the request carries it.
+   * @returns `{ chatIds, own }` — `own` when the chat is the Session's own — or
+   * undefined when no permitted chat exists and the chain must answer instead.
+   */
+  async promptChats (agent) {
+    if (this.isSubagent(agent?.session)) return undefined
+    const bound = this.chatOfAgent(agent)
+    if (bound !== undefined) {
+      // A binding outlives an allowlist edit, so the chat is asked again — and a
+      // chat that lost its access is the end of the line rather than a reason to
+      // try another account: removing one is how the owner stops being asked.
+      return (await this.chatPermitted(bound)) ? { chatIds: [bound], own: true } : undefined
+    }
+    const owners = await this.ownerChatIds()
+    if (owners === undefined || owners.length === 0) return undefined
+    return { chatIds: owners, own: false }
+  }
+
+  /**
+   * Every account the allowlist names, in the order Settings stores them.
+   *
+   * An unreadable list is `undefined` rather than empty. Empty means the owner
+   * named nobody. The two stay apart so a prompt can fall through to the other
+   * front ends, and a mirror stays quiet, without treating a broken record as
+   * an empty one.
+   *
+   * @returns the chat ids, an empty list, or undefined when the list cannot be read.
+   */
+  async ownerChatIds () {
+    let users
+    try {
+      users = await this.readUsers()
+    } catch (cause) {
+      this.warn(`could not read the allowed Telegram accounts: ${firstLine(cause)}`)
+      return undefined
+    }
+    const ids = []
+    const seen = new Set()
+    for (const entry of Array.isArray(users) ? users : []) {
+      const id = String(entry)
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
+      if (await this.chatPermitted(id)) ids.push(id)
+    }
+    return ids
+  }
+
+  /**
+   * How a prompt names the Session it came from.
+   *
+   * A chat only needs this when the prompt is not its own conversation: without
+   * it the owner would be answering a question with no way to tell which window
+   * is waiting. The title is the Session's own, so it is the same word the
+   * desktop tabs show; a Session that has none yet is named by its short id
+   * rather than by a guess.
+   *
+   * @param agent - the asking Agent.
+   * @returns a one-line name, never empty for a Session that has an id.
+   */
+  async promptName (agent) {
+    const sessionId = agent?.session?.id
+    if (typeof sessionId !== 'string' || sessionId === '') return ''
+    const values = await this.projectionValues(sessionId)
+    const title = typeof values?.title === 'string' ? values.title.replace(/\s+/g, ' ').trim() : ''
+    if (title !== '') return title.length > 48 ? `${title.slice(0, 47)}…` : title
+    return sessionId.replace(/^session-/, '').slice(0, 8)
+  }
+
+  /** The wording of one chat, in the last language its user wrote in. */
+  messagesFor (chatId) {
+    return botMessages(this.locales.get(chatId) ?? '')
+  }
+
+  /** A short id for one prompt's buttons; ASCII only, so it fits the payload limit. */
+  nextPromptId () {
+    this.promptCounter = (this.promptCounter + 1) % 1_000_000
+    return this.promptCounter.toString(36)
+  }
+
+  /** A non-zero draft id, as the Bot API requires. */
+  nextDraftId () {
+    this.draftCounter = (this.draftCounter + 1) % 2_000_000_000
+    return this.draftCounter + 1
+  }
+
+  /**
+   * Repeat the "typing" status while a turn runs.
+   *
+   * The indicator lasts a few seconds on the client, so it is refreshed on a
+   * timer; the allowlist is re-read on each beat because a turn outlives the
+   * update that started it and an account can be removed while it runs.
+   */
+  startTyping (chatId) {
+    const beat = () => {
+      void this.chatPermitted(chatId).then((ok) => {
+        if (ok) void this.chatAction(chatId)
+      })
+    }
+    beat()
+    const timer = setInterval(beat, TYPING_INTERVAL_MS)
+    timer.unref?.()
+    return () => clearInterval(timer)
+  }
+
+  /** Show the typing status once. */
+  async chatAction (chatId) {
+    const token = await this.token()
+    if (token === '') return
+    await sendChatAction({ token, chatId })
+  }
+
+  /**
+   * Send one text message.
+   *
+   * @param chatId - Telegram chat.
+   * @param text - the body.
+   * @param markup - inline keyboard, when the message carries buttons.
+   * @returns the Bot API result, or undefined when no token is configured.
+   */
+  async say (chatId, text, markup) {
+    const token = await this.token()
+    if (token === '') {
+      this.warn('a bot message was dropped because no bot token is configured')
+      return undefined
+    }
+    const answer = await sendMessage({ token, chatId, text, replyMarkup: markup })
+    if (!answer.ok) this.warn(`could not send a bot message: ${answer.description}`)
+    return answer
+  }
+
+  /**
+   * Send a message, or replace one when the caller named it.
+   *
+   * @param chatId - Telegram chat.
+   * @param text - the body.
+   * @param markup - inline keyboard.
+   * @param messageId - message to replace, when there is one.
+   */
+  async deliver (chatId, text, markup, messageId) {
+    if (messageId === undefined) {
+      await this.say(chatId, text, markup)
+      return
+    }
+    await this.editPlain(chatId, messageId, text, markup)
+  }
+
+  /** Replace one message, dropping its keyboard when `markup` is null. */
+  async editPlain (chatId, messageId, text, markup) {
+    const token = await this.token()
+    if (token === '' || messageId === undefined) return
+    const answer = await editMessageText({ token, chatId, messageId, text, replyMarkup: markup })
+    // Editing to the text a message already has is a refusal Telegram reports
+    // like any other; it is the one that means the message is already right.
+    if (!answer.ok && !isUnchanged(answer)) {
+      this.warn(`could not replace a bot message: ${answer.description}`)
+    }
+  }
+
+  /** Replace the message a button was pressed on, without its keyboard. */
+  async replace (update, text) {
+    await this.editPlain(update.chatId, update.messageId, text, null)
+  }
+
+  /** Retire the spinner on a pressed button. */
+  async answerCall (callbackId, text) {
+    const token = await this.token()
+    if (token === '') return
+    // A press Telegram no longer knows about (a stale menu) is harmless, but any
+    // other refusal leaves the spinner turning in the chat, which is worth one
+    // line.
+    const answer = await answerCallbackQuery({ token, callbackId, text })
+    if (!answer.ok) this.warn(`could not answer a button press: ${answer.description}`)
+  }
+
+  /** Report a failure that cost a message but not the bot. */
+  warn (message) {
+    try {
+      this.logger?.warn?.(`mobile access: telegram bot: ${message}`)
+    } catch {
+      // Logging is best effort and must not break an update.
+    }
+  }
+}
+
+/**
+ * Build the bot for one mounted Host.
+ *
+ * @param options - see {@link TelegramBot}.
+ * @returns the bot, not yet started.
+ */
+export function createTelegramBot (options) {
+  return new TelegramBot(options)
+}
+
+/**
+ * The chat map of a stored record, refusing a shape this plugin does not own.
+ *
+ * @param record - the credential record, when there is one.
+ * @returns chat id to Session id.
+ */
+/**
+ * The chats and languages a stored record holds, tolerating a record written
+ * before languages were stored at all.
+ *
+ * @param record - the credential record, or undefined when there is none.
+ * @returns `{ chats, locales }`.
+ */
+function knownOf (record) {
+  if (record === undefined) return { chats: {}, locales: {} }
+  const chats = record?.payload?.chats
+  if (record.kind !== 'grant' || chats === null || typeof chats !== 'object') {
+    throw new Error(`${CHAT_RECORD} holds a record in an unexpected format; delete it to start over`)
+  }
+  const valid = {}
+  for (const [chatId, sessionId] of Object.entries(chats)) {
+    if (typeof sessionId === 'string' && sessionId !== '') valid[chatId] = sessionId
+  }
+  const stored = record?.payload?.locales
+  const locales = {}
+  if (stored !== null && typeof stored === 'object') {
+    for (const [chatId, locale] of Object.entries(stored)) {
+      if (typeof locale === 'string') locales[chatId] = locale
+    }
+  }
+  return { chats: valid, locales }
+}
+
+/**
+ * The title a Session list row shows.
+ *
+ * A summary carries no title of its own — the text lives in the `title`
+ * projection — so it is read from the summary hints and left empty when the
+ * Session has none yet, which the renderer replaces with a neutral word.
+ *
+ * @param item - one `SessionSummary`.
+ * @returns the title, or an empty string.
+ */
+function titleOf (item) {
+  const title = item?.projections?.values?.title
+  return typeof title === 'string' ? title : ''
+}
+
+/**
+ * One attachment as the stream the upload service takes.
+ *
+ * @param bytes - the downloaded body.
+ * @returns an async iterable yielding it once.
+ */
+async function* once (bytes) {
+  yield bytes
+}
+
+/**
+ * The answer a typed reply gives to one question.
+ *
+ * A reply naming every option exactly is a selection; anything else is free
+ * text, which the question may accept as its own `custom` answer.
+ *
+ * @param question - the question being answered.
+ * @param text - what the user typed.
+ * @returns `{ id, selected, custom? }`.
+ */
+function typedAnswer (question, text) {
+  const labels = (question.options ?? [])
+    .map((option) => option?.label)
+    .filter((label) => typeof label === 'string')
+  const parts = text.split(/[,;\n]/).map((part) => part.trim()).filter((part) => part !== '')
+  const selected = []
+  for (const part of parts) {
+    const hit = labels.find((label) => label.toLowerCase() === part.toLowerCase())
+    if (hit !== undefined && !selected.includes(hit)) selected.push(hit)
+  }
+  if (selected.length > 0 && selected.length === parts.length) {
+    return { id: question.id, selected }
+  }
+  return { id: question.id, selected: [], custom: text }
+}
+
+/**
+ * The model selection in one projection value, when it is usable.
+ *
+ * @param value - `modelSelection.next`, or anything shaped like it.
+ * @returns `{ provider, model, reasoningEffort? }`, or undefined.
+ */
+function modelSelectionOf (value) {
+  if (value === null || typeof value !== 'object') return undefined
+  if (typeof value.provider !== 'string' || value.provider === '') return undefined
+  if (typeof value.model !== 'string' || value.model === '') return undefined
+  return value
+}
+
+/**
+ * The working directory a Session reports, when it reports one.
+ *
+ * The projection's wire view is the bare path rather than an object, which is
+ * what a new reader gets wrong first.
+ *
+ * @param values - the Session's projection values.
+ * @returns the directory, or undefined.
+ */
+function workspaceOf (values) {
+  const value = values?.workingDirectory
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+/**
+ * Whether a value is a context window worth printing.
+ *
+ * @param value - any projection value.
+ * @returns true for a positive finite number.
+ */
+function isTokenCount (value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+/**
+ * The thinking state behind one catalogue row and one selection.
+ *
+ * Three cases differ and are kept apart: a model whose catalogue row carries no
+ * `reasoning` has no thinking switch at all; a model that offers levels but
+ * whose Session never chose one runs at the provider's `defaultEffort`; and a
+ * Session that did choose reports the level it chose. The level is matched
+ * against the row to use the provider's own name for it, which is what the
+ * desktop menu shows.
+ *
+ * @param reasoning - the catalogue row's `reasoning`, when it has one.
+ * @param selection - the selection in effect, when there is one.
+ * @returns `{ offered, off?, effort?, effortName? }`, or undefined when unknown.
+ */
+function reasoningOf (reasoning, selection) {
+  if (selection === undefined) return undefined
+  if (reasoning === undefined || reasoning === null) return { offered: false }
+  const efforts = Array.isArray(reasoning.efforts) ? reasoning.efforts : []
+  if (efforts.length === 0) return { offered: false }
+  const chosen = typeof selection.reasoningEffort === 'string' && selection.reasoningEffort !== ''
+    ? selection.reasoningEffort
+    : undefined
+  const effort = chosen ?? (typeof reasoning.defaultEffort === 'string' ? reasoning.defaultEffort : undefined)
+  if (effort === undefined) return { offered: true }
+  const row = efforts.find((candidate) => candidate?.id === effort)
+  return {
+    offered: true,
+    ...effort === 'off' ? { off: true } : {},
+    effort,
+    ...typeof row?.name === 'string' && row.name !== '' ? { effortName: row.name } : {},
+  }
+}
+
+/**
+ * One value out of a settings object, along a declared path.
+ *
+ * A provider declares where its own options sit inside its settings namespace —
+ * the cursor provider keeps them at the root, but the directory allows a nested
+ * path — so the path is walked rather than assumed empty.
+ *
+ * @param value - the row's redacted `value`.
+ * @param path - the provider's `settingsPath`.
+ * @returns the value at that path, or null when the walk fails.
+ */
+function pathOf (value, path) {
+  let current = value
+  for (const key of Array.isArray(path) ? path : []) {
+    if (current === null || typeof current !== 'object') return null
+    current = current[key]
+  }
+  return current === undefined ? null : current
+}
+
+/**
+ * Wait for work to finish, or give up on it after a while.
+ *
+ * A header is a caption: whatever the work would have said is worth less than the
+ * message it decorates, so a slow answer is abandoned rather than awaited. The
+ * work is given as a function rather than a promise so that a call which throws
+ * before returning anything is caught by the same rule. Abandoned work is left to
+ * settle on its own.
+ *
+ * @param work - a function producing the promise to wait for.
+ * @param ms - how long to wait, in milliseconds.
+ * @returns its value, or undefined when it was too slow or threw.
+ */
+async function within (work, ms) {
+  let timer
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => { resolve(undefined) }, ms)
+    timer.unref?.()
+  })
+  let pending
+  try {
+    pending = Promise.resolve(work())
+  } catch {
+    clearTimeout(timer)
+    return undefined
+  }
+  try {
+    return await Promise.race([pending.catch(() => undefined), timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * First line of a thrown value, for a report that has to stay one line.
+ *
+ * @param cause - any thrown value.
+ * @returns a single-line message.
+ */
+function firstLine (cause) {
+  const message = cause instanceof Error ? cause.message : String(cause)
+  return message.split('\n').find((line) => line.trim() !== '') ?? 'unknown error'
+}
+
+/**
+ * Whether a refusal only says the message already carries this text.
+ *
+ * Telegram answers an edit that changes nothing with `400 MESSAGE_NOT_MODIFIED`.
+ * That is the desired state, not a failure: a menu pressed twice, or a prompt
+ * replaced by the same body, must not be logged as a lost message.
+ *
+ * @param answer - a `{ ok: false, ... }` Bot API result.
+ * @returns true when the refusal is about an unchanged message.
+ */
+function isUnchanged (answer) {
+  return answer?.ok === false && answer.code === 'not-modified'
+}

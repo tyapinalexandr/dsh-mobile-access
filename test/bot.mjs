@@ -1,0 +1,1681 @@
+// The bot runtime, driven against a fake Bot API and fake Host services.
+//
+// `gate.mjs` covers the plugin's routes and settings; this file covers the half
+// that talks to Sessions, which nothing exercised before: one Telegram update in,
+// one Bot API call out. The Bot API is a fetch stub because the module under test
+// reaches it through `globalThis.fetch`, and the services are plain objects whose
+// answers the scenarios choose.
+//
+//   node test/bot.mjs
+
+import assert from 'node:assert/strict'
+
+import { CHAT_RECORD, createTelegramBot } from '../bot-runtime.js'
+import { commandPayload, botMessages } from '../bot.js'
+import { MAX_MESSAGE_LENGTH } from '../telegram.js'
+import { readUpdate } from '../webhook.js'
+
+// Deliberately synthetic: every Bot API call in this file goes to a stub, and a
+// realistic literal in a public repository is the kind of string scanners lift.
+const TOKEN = '424242:TEST-TOKEN-NOT-A-REAL-BOT-SECRET'
+
+/**
+ * Replace `fetch` with a Bot API that records every call.
+ *
+ * Responses are the platform's own envelope, because the client parses `ok` and
+ * `description` rather than the HTTP status: a stub that answered with statuses
+ * only would test a code path the real API never takes.
+ *
+ * @param options.fail - method name to a `{ code, description }` refusal.
+ * @returns the recorded calls, newest last.
+ */
+function installBotApi (options = {}) {
+  const calls = []
+  // Scenarios that need a refusal only part-way through a turn add the method
+  // here: the list doubles as the recorder and as the switch.
+  calls.refuse = new Set(Object.keys(options.fail ?? {}))
+  let messageId = 100
+  globalThis.fetch = async (url, init) => {
+    const parsed = new URL(String(url))
+    if (parsed.pathname.startsWith('/file/bot')) {
+      calls.push({ method: 'download', path: parsed.pathname })
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg', 'content-length': '3' },
+      })
+    }
+    const method = parsed.pathname.slice(parsed.pathname.lastIndexOf('/') + 1)
+    const params = init === undefined || init.body === undefined ? {} : JSON.parse(String(init.body))
+    calls.push({ method, params })
+    const refused = calls.refuse.has(method) ? (options.fail?.[method] ?? {}) : undefined
+    if (refused !== undefined) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error_code: refused.code ?? 400,
+        description: refused.description ?? 'refused',
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    // The real Bot API refuses a JSON `null` here, so a fake that took one would
+    // hide a keyboard the bot never manages to drop.
+    if (params.reply_markup === null) {
+      return new Response(JSON.stringify({
+        ok: false,
+        error_code: 400,
+        description: 'Bad Request: object expected as reply markup',
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (method === 'getFile') {
+      return json({ file_id: params.file_id, file_path: 'photos/one.jpg', file_size: 3 })
+    }
+    if (method === 'getMe') return json({ id: 1, is_bot: true, username: 'probe_bot', first_name: 'Probe' })
+    messageId += 1
+    return json({ message_id: messageId })
+  }
+  return calls
+}
+
+function json (result) {
+  return new Response(JSON.stringify({ ok: true, result }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+/** Let the runtime's fire-and-forget work settle. */
+async function flush () {
+  for (let i = 0; i < 12; i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+/**
+ * One Host, as far as the bot can tell.
+ *
+ * The services answer with the shapes the real ones return; each is overridable
+ * per scenario, which is what keeps the assertions about the bot rather than
+ * about a stub.
+ */
+function makeWorld (options = {}) {
+  const records = new Map()
+  const listeners = new Map()
+  const warnings = []
+  const controller = {
+    prompts: [],
+    selections: [],
+    cancels: [],
+    sessions: [
+      { sessionId: 's1', origin: 'main', projections: { values: { title: 'Alpha chat' } } },
+      { sessionId: 'sub-1', origin: 'subagent', projections: { values: { title: 'Helper' } } },
+    ],
+    runState: { cursor: 1, active: true, running: false, queue: [], pendingInput: [] },
+    selection: { provider: 'deepseek', model: 'deepseek-flash', reasoningEffort: 'low' },
+    promptError: undefined,
+    selectError: undefined,
+    async list () { return { items: controller.sessions } },
+    async create () {
+      const sessionId = `new-${String(controller.sessions.length)}`
+      // A created Session starts blank, and the Host reports it as such: it has
+      // no history and no title until the first prompt.
+      controller.sessions.push({ sessionId, origin: 'main', blank: true, projections: { values: { title: '' } } })
+      return { sessionId }
+    },
+    // The public SessionController method opens with `signal.throwIfAborted()`,
+    // so a caller that forgets the signal fails here exactly as it does live.
+    async prompt (request, signal) {
+      signal.throwIfAborted()
+      if (controller.promptError !== undefined) throw controller.promptError
+      controller.prompts.push(request)
+    },
+    async selectModel (selection) {
+      if (controller.selectError !== undefined) throw controller.selectError
+      controller.selections.push(selection)
+    },
+    async modelCatalog () {
+      return {
+        groups: [{
+          id: 'deepseek',
+          name: 'DeepSeek',
+          models: [
+            {
+              id: 'deepseek-flash',
+              name: 'Flash',
+              reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }] },
+            },
+            { id: 'deepseek-pro', name: 'Pro' },
+          ],
+        }],
+      }
+    },
+    async state () { return controller.runState },
+    // A scenario supplies the projection values its header reads — the workspace,
+    // the context window — and the rest stay as a live Host would report them.
+    async projections () {
+      return {
+        values: {
+          modelSelection: { next: controller.selection },
+          title: 'Alpha chat',
+          ...options.projectionValues,
+        },
+      }
+    },
+    cancel (request) { controller.cancels.push(request) },
+  }
+  const uploads = { images: [], files: [], imageError: undefined }
+  const uploadService = {
+    async uploadImageStream (request) {
+      if (uploads.imageError !== undefined) throw uploads.imageError
+      for await (const chunk of request.data) uploads.images.push({ ...request, data: chunk.length })
+      return { receiptId: `image-${String(uploads.images.length)}`, file: {} }
+    },
+    async uploadStream (request) {
+      for await (const chunk of request.data) uploads.files.push({ ...request, data: chunk.length })
+      return { receiptId: `file-${String(uploads.files.length)}`, file: {} }
+    },
+  }
+  const questions = { answers: [] }
+  const questionService = {
+    async answer (agent, callId, answer) {
+      questions.answers.push({ agent, callId, answer })
+      return true
+    },
+  }
+  // The services the bot reaches through `ctx.get` instead of its injection. They
+  // are absent unless a scenario supplies them, because that is the honest shape
+  // of a Host that does not have them: the header must degrade, not throw.
+  const services = options.services ?? {}
+  const credentials = {
+    async readRecord (key) {
+      if (options.recordThrows?.[key] === true) throw new Error(`cannot read ${key}`)
+      return records.get(key)
+    },
+    async modifyRecord (key, mutate) {
+      const current = records.get(key)
+      const next = await mutate(current)
+      if (next === undefined) return current
+      records.set(key, next)
+      return next
+    },
+  }
+  const ctx = {
+    credentials,
+    sessionController: controller,
+    fileUploads: uploadService,
+    userQuestions: questionService,
+    logger: { warn: (line) => warnings.push(line) },
+    on (name, listener) {
+      listeners.set(name, listener)
+      return () => { listeners.delete(name) }
+    },
+    // The plugin is mounted with a narrow injection and reads everything else
+    // through this optional lookup. A scenario that says nothing leaves it empty,
+    // which is how a Host without the service behaves: the header then prints the
+    // unknown word rather than inventing a value.
+    get (name) { return services[name] },
+  }
+  // The archive is the Workspace registry's set, so the fake Host keeps one and
+  // hands it in the way the mount point does. `undefined` models a Host whose
+  // registry cannot answer at all, and then no list may be drawn: an archived
+  // chat would be indistinguishable from a live one.
+  const archive = { ids: options.archived ?? [], restores: [] }
+  const registry = {
+    get archivedSessionIds () { return [...archive.ids] },
+    async unarchiveSession (sessionId) {
+      archive.restores.push(sessionId)
+      if (options.unarchiveThrows === true) throw new Error('the archive refused')
+      archive.ids = archive.ids.filter((id) => id !== sessionId)
+    },
+  }
+  const users = options.users ?? ['42']
+  const echo = { on: options.echo === true }
+  const bot = createTelegramBot({
+    ctx,
+    readToken: async () => options.token ?? TOKEN,
+    readUsers: async () => {
+      if (options.usersThrow === true) throw new Error('the allowlist is unreadable')
+      return users
+    },
+    readArchive: () => (options.noArchive === true ? undefined : registry),
+    // The switch is the Host's, read on every use: a scenario flips it in place
+    // to prove that a running bot follows it without a restart.
+    readEcho: async () => {
+      if (options.echoThrow === true) throw new Error('the switch is unreadable')
+      return echo.on
+    },
+    logger: ctx.logger,
+  })
+  const api = installBotApi({ fail: options.fail ?? {} })
+  return { bot, records, listeners, warnings, controller, uploads, questions, api, users, archive, echo }
+}
+
+/** One private text message, as Telegram delivers it. */
+function message (chatId, fromId, text, extra = {}) {
+  return {
+    update_id: 1,
+    message: {
+      message_id: 7,
+      chat: { id: Number(chatId), type: 'private' },
+      from: { id: Number(fromId), language_code: 'en' },
+      text,
+      ...extra,
+    },
+  }
+}
+
+/** One pressed inline button. */
+function press (chatId, fromId, data) {
+  return {
+    update_id: 2,
+    callback_query: {
+      id: `cb-${data}`,
+      data,
+      from: { id: Number(fromId), language_code: 'en' },
+      message: { message_id: 55, chat: { id: Number(chatId), type: 'private' } },
+    },
+  }
+}
+
+/** The inline keyboard of the most recent message the bot sent. */
+function lastKeyboard (api) {
+  for (let i = api.length - 1; i >= 0; i -= 1) {
+    const markup = api[i].params?.reply_markup
+    if (markup?.inline_keyboard !== undefined) return markup.inline_keyboard
+  }
+  return undefined
+}
+
+/**
+ * Every text the bot put into the chat, in order.
+ *
+ * An answer arrives as a new message, but a menu press and an answered prompt
+ * replace the message they belong to, so the edits are part of the same story.
+ */
+function sentTexts (api) {
+  return api
+    .filter((call) => call.method === 'sendMessage'
+      || call.method === 'sendRichMessage'
+      || call.method === 'editMessageText')
+    .map((call) => call.params.text ?? call.params.rich_message?.markdown ?? '')
+}
+
+/** Rich or plain bodies sent to one chat, in order. */
+function richBodies (api, chatId) {
+  return api
+    .filter((call) => (call.method === 'sendRichMessage' || call.method === 'sendMessage')
+      && String(call.params?.chat_id) === String(chatId))
+    .map((call) => call.params.rich_message?.markdown ?? call.params.text ?? '')
+}
+
+/** Only the texts sent as ordinary messages, for the fallback path. */
+function plainTexts (api) {
+  return api
+    .filter((call) => call.method === 'sendMessage')
+    .map((call) => call.params.text ?? '')
+}
+
+/**
+ * The header above a mirrored message, or an empty string when there is none.
+ *
+ * A mirrored message is one body: the header, a blank line, then the text the
+ * chat cares about. The header itself never contains a blank line, so the first
+ * one separates the two halves.
+ *
+ * @param text - a message the bot sent.
+ * @returns the header lines, joined with newlines.
+ */
+function headerOf (text) {
+  const value = String(text ?? '')
+  const at = value.indexOf('\n\n')
+  return at === -1 ? '' : value.slice(0, at)
+}
+
+/**
+ * The body of a mirrored message, without the header above it.
+ *
+ * @param text - a message the bot sent.
+ * @returns everything after the separating blank line, or the whole text.
+ */
+function bodyOf (text) {
+  const value = String(text ?? '')
+  const at = value.indexOf('\n\n')
+  return at === -1 ? value : value.slice(at + 2)
+}
+
+const scenarios = []
+const scenario = (name, run) => scenarios.push({ name, run })
+
+scenario('announce publishes the menu once, in both languages', async () => {
+  const world = makeWorld()
+  const stop = world.bot.start()
+  await flush()
+  const published = world.api.filter((call) => call.method === 'setMyCommands')
+  assert.equal(published.length, 2, 'English and Russian lists')
+  assert.equal(published[0].params.language_code, undefined, 'the fallback list carries no language')
+  assert.equal(published[1].params.language_code, 'ru')
+  assert.ok(published[0].params.commands.length > 0)
+  // A second start on the same bot is a no-op rather than a duplicate menu.
+  world.bot.start()
+  await flush()
+  assert.equal(world.api.filter((call) => call.method === 'setMyCommands').length, 2)
+  stop()
+  assert.equal(world.listeners.size, 0, 'the disposer detaches every listener')
+})
+
+scenario('the command menu carries descriptions, not separators', async () => {
+  for (const locale of ['en', 'ru']) {
+    const commands = commandPayload(botMessages(locale))
+    assert.ok(commands.length > 0)
+    for (const { command, description } of commands) {
+      assert.ok(description.length > 0, `${locale}/${command} has a description`)
+      assert.ok(description.length <= 256, `${locale}/${command} fits the platform limit`)
+      // The help text separates the name from its meaning with a dash; the menu
+      // is a bare description, so a leading dash is a copy bug, not wording.
+      assert.doesNotMatch(description, /^[\s\u2014\u2013-]/, `${locale}/${command} starts with ${JSON.stringify(description)}`)
+    }
+  }
+  assert.equal(commandPayload(botMessages('en')).find((entry) => entry.command === 'chats').description, 'pick the chat to work in')
+  // The menu is ordered by use, and `/start` is left out on purpose: it only
+  // prints the same help text `/help` does, so an entry for it is one tap of noise.
+  const names = commandPayload(botMessages('en')).map((entry) => entry.command)
+  assert.deepEqual(names, ['new', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
+  assert.deepEqual(commandPayload(botMessages('ru')).map((entry) => entry.command), names,
+    'both languages publish the same order')
+  assert.equal(names.includes('start'), false, '/start is not published')
+})
+
+scenario('a group chat and a stranger are both refused', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  const group = message('42', '42', 'hi')
+  group.message.chat.type = 'group'
+  await world.bot.handle(readUpdate(group))
+  assert.match(sentTexts(world.api).at(-1), /private chat/)
+  assert.equal(world.controller.prompts.length, 0)
+
+  await world.bot.handle(readUpdate(message('999', '999', 'let me in')))
+  assert.match(sentTexts(world.api).at(-1), /only answers its owner/)
+  assert.equal(world.controller.prompts.length, 0)
+})
+
+scenario('an unreadable allowlist admits nobody', async () => {
+  const world = makeWorld({ usersThrow: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', 'hello')))
+  assert.match(sentTexts(world.api).at(-1), /only answers its owner/)
+  assert.equal(world.controller.prompts.length, 0)
+  assert.match(world.warnings.join('\n'), /allowed Telegram accounts/)
+})
+
+scenario('/new binds the chat and a message becomes a prompt', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.equal(world.bot.bindings.get('42'), 'new-2')
+  // The chat map and the language are written together: a turn that starts from
+  // the desktop window has no update of its own, so the mirror's wording has to
+  // outlive the process.
+  assert.deepEqual(world.records.get(CHAT_RECORD).payload, {
+    version: 1,
+    chats: { 42: 'new-2' },
+    locales: { 42: 'en' },
+  })
+
+  await world.bot.handle(readUpdate(message('42', '42', 'write the report')))
+  assert.equal(world.controller.prompts.length, 1)
+  const prompt = world.controller.prompts[0]
+  assert.equal(prompt.sessionId, 'new-2')
+  assert.equal(prompt.mode, 'queue')
+  assert.deepEqual(prompt.content, [{ type: 'text', text: 'write the report' }])
+  assert.equal(typeof prompt.requestId, 'string')
+  // The typing status follows a prompt, and is what the user sees while waiting.
+  assert.ok(world.api.some((call) => call.method === 'sendChatAction'))
+})
+
+scenario('a message without a chosen chat says so', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', 'hello')))
+  assert.match(sentTexts(world.api).at(-1), /No chat is chosen yet/)
+  assert.equal(world.controller.prompts.length, 0)
+})
+
+scenario('a busy turn and a stale chat are reported, not thrown', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const busy = new Error('busy')
+  busy.code = 'session/agent-busy'
+  world.controller.promptError = busy
+  await world.bot.handle(readUpdate(message('42', '42', 'again')))
+  assert.match(sentTexts(world.api).at(-1), /already running in this chat/)
+
+  const gone = new Error('gone')
+  gone.code = 'session/not-found'
+  world.controller.promptError = gone
+  await world.bot.handle(readUpdate(message('42', '42', 'again')))
+  assert.match(sentTexts(world.api).at(-1), /No chat is chosen yet/)
+  assert.equal(world.bot.bindings.has('42'), false, 'a vanished Session unbinds the chat')
+})
+
+scenario('a photo is staged as an image and a document as a file', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+
+  await world.bot.handle(readUpdate(message('42', '42', '', {
+    caption: 'what is this?',
+    photo: [{ file_id: 'p1', file_size: 3, width: 1, height: 1 }],
+  })))
+  assert.equal(world.uploads.images.length, 1)
+  assert.equal(world.uploads.images[0].mediaType, 'image/jpeg')
+  assert.deepEqual(world.controller.prompts.at(-1).content, [
+    { type: 'text', text: 'what is this?' },
+    { type: 'file', receiptId: 'image-1' },
+  ])
+
+  await world.bot.handle(readUpdate(message('42', '42', '', {
+    document: { file_id: 'd1', file_name: 'notes.pdf', mime_type: 'application/pdf', file_size: 3 },
+  })))
+  assert.equal(world.uploads.files.length, 1)
+  assert.equal(world.uploads.files[0].name, 'notes.pdf')
+  assert.deepEqual(world.controller.prompts.at(-1).content, [{ type: 'file', receiptId: 'file-1' }])
+})
+
+scenario('an image the deployment refuses is retried as a file', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const refusal = new Error('unsupported image')
+  refusal.code = 'session/attachment-invalid'
+  world.uploads.imageError = refusal
+  await world.bot.handle(readUpdate(message('42', '42', '', {
+    photo: [{ file_id: 'p2', file_size: 3, width: 1, height: 1 }],
+  })))
+  assert.equal(world.uploads.files.length, 1, 'the bytes still reach the turn')
+  assert.deepEqual(world.controller.prompts.at(-1).content, [{ type: 'file', receiptId: 'file-1' }])
+})
+
+scenario('an oversized attachment is refused before any download', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '', {
+    document: { file_id: 'big', file_name: 'huge.zip', mime_type: 'application/zip', file_size: 21 * 1024 * 1024 },
+  })))
+  assert.match(sentTexts(world.api).at(-1), /too large/)
+  assert.equal(world.api.some((call) => call.method === 'download'), false)
+  assert.equal(world.controller.prompts.length, 0)
+})
+
+scenario('an edited message does not run twice, and the wrong kind is named', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate({ update_id: 3, edited_message: {
+    message_id: 8,
+    chat: { id: 923, type: 'private' },
+    from: { id: 42, language_code: 'en' },
+    text: 'fixed typo',
+  } }))
+  assert.equal(world.controller.prompts.length, 0)
+
+  // A sticker carries neither text nor an attachment.
+  await world.bot.handle(readUpdate(message('42', '42', '', { sticker: { file_id: 'st' } })))
+  assert.match(sentTexts(world.api).at(-1), /not handled here/)
+})
+
+scenario('turn events become a draft, an answer and a closing note', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  const session = { id: sessionId }
+
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  world.listeners.get('agent/assistant-stream')({
+    agent: { session: { id: sessionId } },
+    frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'checking the files' } },
+  })
+  await flush()
+  const draft = world.api.filter((call) => call.method === 'sendMessageDraft').at(-1)
+  assert.ok(draft !== undefined, 'reasoning is shown as a draft bubble')
+  assert.equal(draft.params.draft_id > 0, true, 'draft_id is a non-zero integer')
+  assert.match(String(draft.params.text), /checking the files/)
+
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Here is the plan.' }] } },
+  })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  const rich = world.api.filter((call) => call.method === 'sendRichMessage').at(-1)
+  assert.ok(rich !== undefined, 'an answer that fits is sent as a rich message')
+  // The answer travels under a header that says where and how the turn ran, so
+  // the two halves are asserted apart rather than as one blob.
+  assert.equal(bodyOf(rich.params.rich_message.markdown), 'Here is the plan.')
+  assert.match(headerOf(rich.params.rich_message.markdown), /ANSWER/, 'an answer is headed')
+  // Plain text stays the fallback: the answer never goes out as a second copy.
+  assert.equal(plainTexts(world.api).some((text) => bodyOf(text) === 'Here is the plan.'), false)
+})
+
+scenario('a turn that produced nothing says so, and a cancel is named', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  const session = { id: sessionId }
+
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  assert.match(sentTexts(world.api).at(-1), /ended without an answer/)
+
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+  await flush()
+  assert.match(sentTexts(world.api).at(-1), /cancelled/)
+})
+
+scenario('a long or unformatted answer falls back to split plain text', async () => {
+  const world = makeWorld({ fail: { sendRichMessage: { code: 400, description: 'rich message refused' } } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  const body = 'a'.repeat(MAX_MESSAGE_LENGTH + 500)
+  const mark = world.api.length
+  world.listeners.get('session/event')({ id: sessionId }, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')({ id: sessionId }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: body }] } },
+  })
+  world.listeners.get('session/event')({ id: sessionId }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  const plain = world.api.slice(mark)
+    .filter((call) => call.method === 'sendMessage')
+    .map((call) => call.params.text)
+  assert.ok(plain.length >= 2, 'the answer is split, not clipped')
+  // The header rides on the first message of the answer, so the split body is
+  // what remains after it — and that remainder must be the answer exactly.
+  const first = plain[0]
+  const header = headerOf(first)
+  assert.match(header, /ANSWER/, 'the fallback carries the same header as a rich body')
+  assert.equal(header.includes('**'), false, 'the plain header shows no markup as literal characters')
+  assert.equal(header.includes('`'), false, 'the plain header shows no backticks')
+  assert.equal(header.includes('=='), false, 'the plain header carries no highlight marks')
+  const joined = [bodyOf(first), ...plain.slice(1)].join('')
+  assert.equal(joined.length, body.length, 'no character is lost between chunks')
+  assert.equal(joined, body, 'the chunks are the answer itself')
+  assert.ok(plain.every((text) => text.length <= MAX_MESSAGE_LENGTH))
+  assert.ok(world.warnings.some((line) => /rich message refused/.test(line)))
+})
+
+scenario('the greeting offers status and stop only once a chat is chosen', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/help')))
+  const before = lastKeyboard(world.api).flat().map((row) => row.callback_data)
+  assert.equal(before.includes('a:status'), false)
+  assert.equal(before.includes('a:stop'), false)
+  assert.equal(before.includes('a:new'), true)
+  // The buttons follow the published command order, so a press and its slash
+  // command are in the same place; stop and status are simply absent without a chat.
+  assert.deepEqual(before, ['a:new', 'a:model', 'a:chats', 'a:archive'])
+
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/help')))
+  const after = lastKeyboard(world.api).flat().map((row) => row.callback_data)
+  assert.equal(after.includes('a:status'), true)
+  assert.equal(after.includes('a:stop'), true)
+  assert.deepEqual(after, ['a:new', 'a:stop', 'a:model', 'a:status', 'a:chats', 'a:archive'])
+
+  // The buttons work: the status press answers with the chat it is bound to.
+  await world.bot.handle(readUpdate(press('42', '42', 'a:status')))
+  assert.match(sentTexts(world.api).at(-1), /Chat: /)
+})
+
+scenario('a reply that a chat refuses is reported once, not retried', async () => {
+  const world = makeWorld({ fail: { sendRichMessage: { code: 400, description: 'no rich' } } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  world.api.refuse.add('sendMessage')
+  const body = 'a'.repeat(MAX_MESSAGE_LENGTH + 500)
+  world.listeners.get('session/event')({ id: sessionId }, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')({ id: sessionId }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: body }] } },
+  })
+  world.listeners.get('session/event')({ id: sessionId }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  const attempts = plainTexts(world.api).filter((text) => bodyOf(text).startsWith('a')).length
+  assert.equal(attempts, 1, 'a refused chunk stops the rest of the answer')
+  // The attempt is the head of the answer, and the header it carries counts as
+  // part of the same message rather than as a message of its own.
+  const sent = plainTexts(world.api).filter((text) => bodyOf(text).startsWith('a'))
+  assert.match(headerOf(sent[0]), /ANSWER/)
+  assert.ok(world.warnings.some((line) => /could not send an answer/.test(line)))
+})
+
+scenario('/chats lists real Sessions only, and a press switches the chat', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const listText = sentTexts(world.api).at(-1)
+  assert.match(listText, /Alpha chat/)
+  assert.equal(/Helper/.test(listText), false, 'a subagent Session is not a chat to work in')
+  const rows = lastKeyboard(world.api)
+  assert.equal(rows.length, 1, 'one real Session is one button')
+
+  const data = rows[0][0].callback_data
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(world.bot.bindings.get('42'), 's1')
+  assert.match(sentTexts(world.api).at(-1), /Now working in: Alpha chat/)
+})
+
+scenario('/chats hides the archived Sessions, and /archive opens them', async () => {
+  const world = makeWorld({ archived: ['old-1'] })
+  world.controller.sessions.push({ sessionId: 'old-1', origin: 'main', projections: { values: { title: 'Old chat' } } })
+  world.bot.start()
+  await flush()
+
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const live = sentTexts(world.api).at(-1)
+  assert.match(live, /Alpha chat/)
+  assert.equal(/Old chat/.test(live), false, 'an archived chat is not offered as a chat to work in')
+  assert.equal(lastKeyboard(world.api).length, 1)
+
+  // The archived list carries the other chat and nothing else.
+  await world.bot.handle(readUpdate(message('42', '42', '/archive')))
+  const archived = sentTexts(world.api).at(-1)
+  assert.match(archived, /Archived chats/)
+  assert.match(archived, /Old chat/)
+  assert.equal(/Alpha chat/.test(archived), false, 'a live chat is not in the archive list')
+  const rows = lastKeyboard(world.api)
+  assert.equal(rows.length, 1)
+
+  // Picking one restores it before binding, so the chat cannot end up pointing
+  // at a Session every turn would be refused in.
+  await world.bot.handle(readUpdate(press('42', '42', rows[0][0].callback_data)))
+  assert.deepEqual(world.archive.restores, ['old-1'])
+  assert.equal(world.bot.bindings.get('42'), 'old-1')
+  assert.match(sentTexts(world.api).at(-1), /Restored and chosen: Old chat/)
+
+  // And it is a live chat again, so the next prompt reaches the controller.
+  await world.bot.handle(readUpdate(message('42', '42', 'hello')))
+  assert.equal(world.controller.prompts.at(-1)?.sessionId, 'old-1')
+})
+
+scenario('an empty archive says so instead of showing the live chats', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/archive')))
+  assert.match(sentTexts(world.api).at(-1), /no archived chats/)
+  assert.equal(lastKeyboard(world.api), undefined, 'an empty list offers nothing to press')
+})
+
+scenario('a Host that cannot answer the archive refuses both lists', async () => {
+  const world = makeWorld({ noArchive: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const live = sentTexts(world.api).at(-1)
+  assert.match(live, /does not expose the archive/)
+  assert.equal(/Alpha chat/.test(live), false, 'nothing is listed when the archive is unknown')
+  assert.equal(lastKeyboard(world.api), undefined, 'and nothing is offered to press')
+
+  await world.bot.handle(readUpdate(message('42', '42', '/archive')))
+  assert.match(sentTexts(world.api).at(-1), /cannot be listed/)
+})
+
+scenario('/chats leaves out the rows that are not chats to work in', async () => {
+  // The complaint this covers: the list held more chats than the window did.
+  // Two sources of such a row are covered here — a subagent Session and a
+  // Session the Host archived but the bot still listed.
+  const world = makeWorld({ archived: ['old-1'] })
+  world.controller.sessions.push(
+    { sessionId: 'old-1', origin: 'main', projections: { values: { title: 'Old chat' } } },
+    { sessionId: 'blank-1', origin: 'main', blank: true, projections: { values: { title: '' } } },
+  )
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Alpha chat/, 'the one real chat is there')
+  assert.equal(/Helper/.test(text), false, 'a subagent Session is not a chat to work in')
+  assert.equal(/Old chat/.test(text), false, 'an archived chat stays out of the live list')
+  assert.equal(/blank-1/.test(text), false, 'a blank Session contributes no row')
+  assert.equal(lastKeyboard(world.api).length, 1, 'one real chat is one button')
+})
+
+scenario('the blank chat this conversation is bound to stays in the list', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  // `/new` binds a Session that has no history yet, so hiding every blank one
+  // would leave the user unable to find the chat they are writing in.
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const bound = world.bot.bindings.get('42')
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const rows = lastKeyboard(world.api)
+  assert.equal(rows.length, 2, 'the blank bound chat and the titled one')
+  const texts = sentTexts(world.api).at(-1)
+  assert.match(texts, /current/, 'and it is marked as the current one')
+  assert.ok(rows.flat().some((row) => row.callback_data.startsWith('c:')), 'it is still pressable')
+
+  // Once the chat has a history of its own the mark moves with the binding, and
+  // the row count does not depend on which Session happens to be blank.
+  world.controller.sessions.find((session) => session.sessionId === bound).blank = false
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  assert.equal(lastKeyboard(world.api).length, 2)
+})
+
+scenario('a failed restore leaves the chat where it was', async () => {
+  const world = makeWorld({ archived: ['s1'], unarchiveThrows: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/archive')))
+  const rows = lastKeyboard(world.api)
+  assert.equal(rows.length, 1)
+
+  await world.bot.handle(readUpdate(press('42', '42', rows[0][0].callback_data)))
+  assert.equal(world.bot.bindings.get('42'), undefined, 'nothing is bound to a chat that was not restored')
+  assert.ok(world.warnings.some((line) => /could not restore an archived chat/.test(line)))
+})
+
+scenario('a prompt in an archived chat explains the refusal instead of sending it', async () => {
+  const world = makeWorld({ archived: ['s1'] })
+  world.bot.start()
+  await flush()
+  // Bound while live, archived afterwards: the state the Host's step gate refuses.
+  world.bot.bindings.set('42', 's1')
+  world.bot.chats.set('s1', '42')
+  await world.bot.handle(readUpdate(message('42', '42', 'hello')))
+  assert.equal(world.controller.prompts.length, 0, 'the Host would refuse the step, so nothing is sent')
+  assert.match(sentTexts(world.api).at(-1), /This chat is archived/)
+})
+
+scenario('the archived chats are offered by a command of their own', async () => {
+  const world = makeWorld({ archived: ['s1'] })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/help')))
+  const buttons = lastKeyboard(world.api).flat().map((row) => row.callback_data)
+  assert.equal(buttons.includes('a:archive'), true)
+  assert.equal(buttons.includes('a:chats'), true)
+})
+
+scenario('a list longer than the limit says how many were left out', async () => {
+  const world = makeWorld()
+  for (let i = 0; i < 12; i += 1) {
+    world.controller.sessions.push({ sessionId: `extra-${String(i)}`, origin: 'main', projections: { values: { title: `Chat ${String(i)}` } } })
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Showing 10 of 13/, 'the cut is disclosed, not passed off as the whole list')
+  assert.equal(lastKeyboard(world.api).length, 10)
+})
+
+scenario('/model selects at once, or asks for a thinking level first', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  const models = lastKeyboard(world.api)
+  assert.equal(models.length, 2)
+
+  // Pro has no thinking levels, so the press selects it directly.
+  await world.bot.handle(readUpdate(press('42', '42', models[1][0].callback_data)))
+  assert.deepEqual(world.controller.selections.at(-1), {
+    sessionId: world.bot.bindings.get('42'), provider: 'deepseek', model: 'deepseek-pro',
+  })
+
+  // Flash offers levels: the press opens that menu and the level is chosen next.
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const efforts = lastKeyboard(world.api)
+  assert.equal(efforts.length, 2)
+  await world.bot.handle(readUpdate(press('42', '42', efforts[1][0].callback_data)))
+  assert.deepEqual(world.controller.selections.at(-1), {
+    sessionId: world.bot.bindings.get('42'),
+    provider: 'deepseek',
+    model: 'deepseek-flash',
+    reasoningEffort: 'high',
+  })
+})
+
+scenario('a stale menu says so instead of selecting anything', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(press('42', '42', 'm:999.1:0')))
+  assert.equal(world.controller.selections.length, 0)
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer.params.text), /out of date/)
+})
+
+scenario('/status reports the chat, and /stop cancels a running turn', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  world.controller.runState = { cursor: 2, active: true, running: true, queue: ['one'], pendingInput: [] }
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  const status = sentTexts(world.api).at(-1)
+  assert.match(status, /Alpha chat/)
+  assert.match(status, /deepseek-flash/)
+  assert.match(status, /A turn is running/)
+  assert.match(status, /Queued messages: 1/)
+
+  await world.bot.handle(readUpdate(message('42', '42', '/stop')))
+  assert.deepEqual(world.controller.cancels, [{ sessionId: 's1' }])
+  assert.match(sentTexts(world.api).at(-1), /Stopping/)
+})
+
+scenario('/stop with nothing running is a sentence, not a cancel', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(message('42', '42', '/stop')))
+  assert.equal(world.controller.cancels.length, 0)
+  assert.match(sentTexts(world.api).at(-1), /Nothing is running/)
+})
+
+scenario('an approval is offered in the bound chat and answered once', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+
+  const request = {
+    agent: { session: { id: 's1' } },
+    toolName: 'shell',
+    reason: 'writes a file',
+    displayReason: { en: 'Write a file', ru: 'Записать файл' },
+    signal: new AbortController().signal,
+  }
+  const pending = world.listeners.get('approval/request')(request, async () => 'unavailable')
+  await flush()
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Approval needed/)
+  assert.match(text, /shell/)
+  assert.match(text, /Write a file/)
+
+  const rows = lastKeyboard(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', rows[0][0].callback_data)))
+  assert.equal(await pending, 'allowed-once')
+  assert.match(sentTexts(world.api).at(-1), /Approval needed[\s\S]*Answered/)
+  // Dropping the buttons is part of answering: an edit the Bot API refuses
+  // leaves the user looking at a question that was already answered.
+  const replacement = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  assert.deepEqual(replacement.params.reply_markup, { inline_keyboard: [] })
+  assert.deepEqual(world.warnings, [])
+})
+
+scenario('a rejected approval and an aborted one both settle', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+
+  const rejected = world.listeners.get('approval/request')({
+    agent: { session: { id: 's1' } },
+    toolName: 'shell',
+    signal: new AbortController().signal,
+  }, async () => 'unavailable')
+  await flush()
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[1][0].callback_data)))
+  assert.equal(await rejected, 'rejected')
+
+  const control = new AbortController()
+  const aborted = world.listeners.get('approval/request')({
+    agent: { session: { id: 's1' } },
+    toolName: 'shell',
+    signal: control.signal,
+  }, async () => 'unavailable')
+  await flush()
+  control.abort()
+  assert.equal(await aborted, 'cancelled')
+})
+
+scenario('an approval for an unbound Session goes to the owner chat', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  // No `/chats` first: nothing is bound, which is the case a Session started on
+  // the desktop window is in. The owner's chats are the allowlist, and the card
+  // names the Session that is waiting so the answer is not a guess.
+  const pending = world.listeners.get('approval/request')({
+    agent: { session: { id: 'session-abcdef12-0000-4000-8000-000000000000' } },
+    toolName: 'shell',
+    signal: new AbortController().signal,
+  }, async () => 'unavailable')
+  await flush()
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Approval needed/)
+  assert.match(text, /Chat: Alpha chat/)
+  assert.match(text, /shell/)
+  const rows = lastKeyboard(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', rows[0][0].callback_data)))
+  assert.equal(await pending, 'allowed-once')
+})
+
+scenario('a prompt for a subagent is left to the other front ends', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  let reached = 0
+  const outcome = await world.listeners.get('approval/request')({
+    agent: { session: { id: 'sub-1', header: { origin: 'subagent' } } },
+    toolName: 'shell',
+    signal: new AbortController().signal,
+  }, async () => { reached += 1; return 'unavailable' })
+  assert.equal(outcome, 'unavailable')
+  assert.equal(reached, 1, 'a step inside a parent turn is not asked twice')
+})
+
+scenario('a question for an unbound Session goes to the owner chat', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  const pending = world.listeners.get('user-questions/request')({
+    agent: { session: { id: 'session-ffffffff-0000-4000-8000-000000000000' } },
+    questions: [{ id: 'q5', question: 'Which file?', options: [{ label: 'a.txt' }, { label: 'b.txt' }] }],
+    signal: new AbortController().signal,
+  }, async () => { throw new Error('no other answerer') })
+  await flush()
+  assert.match(sentTexts(world.api).at(-1), /Which file\?/)
+  assert.match(sentTexts(world.api).at(-1), /Chat: Alpha chat/)
+  const rows = lastKeyboard(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', rows[1][0].callback_data)))
+  assert.deepEqual(await pending, { answers: [{ id: 'q5', selected: ['b.txt'] }] })
+})
+
+scenario('with no allowlisted account a prompt stays with the other front ends', async () => {
+  const world = makeWorld({ users: [] })
+  world.bot.start()
+  await flush()
+  let reached = 0
+  const outcome = await world.listeners.get('approval/request')({
+    agent: { session: { id: 'nobody' } },
+    toolName: 'shell',
+    signal: new AbortController().signal,
+  }, async () => { reached += 1; return 'unavailable' })
+  assert.equal(outcome, 'unavailable')
+  assert.equal(reached, 1, 'nobody to ask means the desktop window answers')
+  assert.equal(world.api.some((call) => String(call.params?.text ?? '').includes('Approval needed')), false)
+})
+
+scenario('a question is answered by pressing an option', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+
+  const pending = world.listeners.get('user-questions/request')({
+    agent: { session: { id: 's1' } },
+    questions: [{
+      id: 'q1',
+      header: 'Pick one',
+      question: 'Which file?',
+      options: [{ label: 'a.txt' }, { label: 'b.txt' }],
+    }],
+    signal: new AbortController().signal,
+  }, async () => { throw new Error('no other answerer') })
+  await flush()
+  assert.match(sentTexts(world.api).at(-1), /Which file\?/)
+  const rows = lastKeyboard(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', rows[1][0].callback_data)))
+  assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['b.txt'] }] })
+})
+
+scenario('a multi-select question is answered by typing', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+
+  const pending = world.listeners.get('user-questions/request')({
+    agent: { session: { id: 's1' } },
+    questions: [{
+      id: 'q2',
+      question: 'Which ones?',
+      multiSelect: true,
+      options: [{ label: 'x' }, { label: 'y' }],
+    }],
+    signal: new AbortController().signal,
+  }, async () => { throw new Error('no other answerer') })
+  await flush()
+  assert.match(sentTexts(world.api).at(-1), /Type your answer/)
+  await world.bot.handle(readUpdate(message('42', '42', 'x, y')))
+  assert.deepEqual(await pending, { answers: [{ id: 'q2', selected: ['x', 'y'] }] })
+  assert.equal(world.controller.prompts.length, 0, 'the reply is an answer, not a prompt')
+})
+
+scenario('a late question answer goes through the projection', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+
+  const control = new AbortController()
+  const pending = world.listeners.get('user-questions/request')({
+    agent: { session: { id: 's1' } },
+    questions: [{ id: 'q3', question: 'Which?', options: [{ label: 'one' }] }],
+    wait: { callId: 'call-9' },
+    signal: control.signal,
+  }, async () => { throw new Error('no other answerer') })
+  await flush()
+  const rows = lastKeyboard(world.api)
+  // The ask window closes while the buttons stay live.
+  control.abort()
+  await assert.rejects(pending)
+  await world.bot.handle(readUpdate(press('42', '42', rows[0][0].callback_data)))
+  assert.equal(world.questions.answers.length, 1)
+  assert.equal(world.questions.answers[0].callId, 'call-9')
+  assert.deepEqual(world.questions.answers[0].answer, { answers: [{ id: 'q3', selected: ['one'] }] })
+})
+
+scenario('a bot without a token drops its messages and says why', async () => {
+  const world = makeWorld({ token: '' })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.equal(world.api.length, 0)
+  assert.match(world.warnings.join('\n'), /no bot token is configured/)
+})
+
+scenario('the token never appears in anything the bot sends', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', 'hello')))
+  await flush()
+  const secret = TOKEN.slice(TOKEN.indexOf(':') + 1)
+  for (const call of world.api) {
+    assert.equal(JSON.stringify(call.params ?? {}).includes(secret), false, `${call.method} must not carry the token`)
+  }
+  for (const line of world.warnings) {
+    assert.equal(line.includes(secret), false, 'a warning must not carry the token')
+  }
+})
+
+scenario('a revoked allowlist silences a running turn', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  const session = { id: sessionId }
+
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  await flush()
+  // The binding survives an allowlist edit, so the turn asks again before it
+  // says anything else: removing the account must stop the next message.
+  const before = world.api.length
+  world.users.length = 0
+  world.listeners.get('agent/assistant-stream')({
+    agent: { session: { id: sessionId } },
+    frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'secrets of the workspace' } },
+  })
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Here is the plan.' }] } },
+  })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  const after = world.api.slice(before)
+  assert.deepEqual(after, [], 'nothing reaches a chat that lost its access')
+})
+
+scenario('a revoked allowlist is not offered approvals or questions', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  world.users.length = 0
+
+  let approvalChain = 0
+  const outcome = await world.listeners.get('approval/request')({
+    agent: { session: { id: 's1' } },
+    toolName: 'shell',
+    signal: new AbortController().signal,
+  }, async () => { approvalChain += 1; return 'unavailable' })
+  assert.equal(outcome, 'unavailable', 'the other front ends answer instead')
+  assert.equal(approvalChain, 1)
+  assert.equal(world.api.some((call) => String(call.params?.text ?? '').includes('Approval needed')), false)
+
+  let questionChain = 0
+  const answers = await world.listeners.get('user-questions/request')({
+    agent: { session: { id: 's1' } },
+    questions: [{ id: 'q9', question: 'Which file?', options: [{ label: 'a.txt' }] }],
+    signal: new AbortController().signal,
+  }, async () => { questionChain += 1; return { answers: [] } })
+  assert.deepEqual(answers, { answers: [] })
+  assert.equal(questionChain, 1)
+  assert.equal(world.api.some((call) => String(call.params?.text ?? '').includes('Which file?')), false)
+})
+
+scenario('the mirror stays silent until the switch is on', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const session = { id: world.bot.bindings.get('42') }
+
+  const before = world.api.length
+  world.listeners.get('session/event')(session, {
+    type: 'user/message',
+    data: {
+      id: 'm1',
+      content: [{ type: 'text', text: 'Typed on the laptop.' }],
+      source: { kind: 'user', rpcId: 'browser-1' },
+    },
+  })
+  await flush()
+  assert.equal(world.api.length, before, 'nothing is sent while the switch is off')
+
+  // A switch that cannot be read is a switch that is off: a broken grant must not
+  // turn a silent card into a chat that repeats everything.
+  world.echo.on = true
+  const broken = makeWorld({ echo: true, echoThrow: true })
+  broken.bot.start()
+  await flush()
+  await broken.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sentBefore = broken.api.length
+  broken.listeners.get('session/event')({ id: broken.bot.bindings.get('42') }, {
+    type: 'user/message',
+    data: { id: 'm2', content: [{ type: 'text', text: 'quiet' }], source: { kind: 'user', rpcId: 'browser-2' } },
+  })
+  await flush()
+  assert.equal(broken.api.length, sentBefore, 'an unreadable switch mirrors nothing')
+})
+
+scenario('a mirrored message quotes the prompt and names its attachments', async () => {
+  const world = makeWorld({ echo: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const session = { id: world.bot.bindings.get('42') }
+
+  const mark = world.api.length
+  world.listeners.get('session/event')(session, {
+    type: 'user/message',
+    data: {
+      id: 'm1',
+      content: [{ type: 'text', text: 'Please look at the log.' }],
+      source: { kind: 'user', rpcId: 'browser-1' },
+    },
+  })
+  await flush()
+  const mirrored = world.api.slice(mark).filter((call) => call.method === 'sendRichMessage')
+  assert.equal(mirrored.length, 1, 'one message for one prompt')
+  assert.equal(bodyOf(mirrored[0].params.rich_message.markdown), 'Your message:\nPlease look at the log.')
+  // A mirrored prompt is a prompt, not an answer, and the header says which.
+  assert.match(headerOf(mirrored[0].params.rich_message.markdown), /PROMPT/)
+
+  // A prompt nobody typed is not echoed: injected context, a goal continuation
+  // round and a plan-mode note are user-role messages with their own source.
+  const quiet = world.api.length
+  for (const kind of ['runtime-context', 'goal', 'plan-mode', 'skill-invocation']) {
+    world.listeners.get('session/event')(session, {
+      type: 'user/message',
+      data: { id: `x-${kind}`, content: [{ type: 'text', text: 'not mine' }], source: { kind } },
+    })
+  }
+  await flush()
+  assert.equal(world.api.length, quiet, "only a message a person typed is mirrored")
+
+  // An attachment has no prose of its own, so the note is the whole body.
+  const files = world.api.length
+  world.listeners.get('session/event')(session, {
+    type: 'user/message',
+    data: {
+      id: 'm2',
+      content: [{ type: 'file', attachment: { attachmentId: 'a1', name: 'report.pdf', bytes: 12 } }],
+      source: { kind: 'user', rpcId: 'browser-3' },
+    },
+  })
+  await flush()
+  const noted = world.api.slice(files).filter((call) => call.method === 'sendRichMessage')
+  assert.equal(noted.length, 1)
+  assert.equal(bodyOf(noted[0].params.rich_message.markdown), 'Your message:\nFile: report.pdf')
+
+  // The bot's own prompt is already in this chat; echoing it back would put it
+  // there twice, so the id it submitted is recognised.
+  await world.bot.handle(readUpdate(message('42', '42', 'sent from Telegram')))
+  const own = world.controller.prompts.at(-1).requestId
+  const before = world.api.length
+  world.listeners.get('session/event')(session, {
+    type: 'user/message',
+    data: { id: 'm3', content: [{ type: 'text', text: 'sent from Telegram' }], source: { kind: 'user', rpcId: own } },
+  })
+  await flush()
+  assert.equal(world.api.length, before, "the chat own prompt is not mirrored back")
+})
+
+scenario('a mirrored prompt and its answer are headed differently, with all five facts', async () => {
+  // A phone shows one chat and nothing else, so each mirrored message repeats the
+  // window's status bar. The prompt and the answer are told apart by how the band
+  // is drawn, because the platform has one highlight colour and no way to pick it.
+  const world = makeWorld({
+    echo: true,
+    projectionValues: {
+      workingDirectory: '/Users/alex/projects/demo',
+      contextPressure: { contextWindow: 200000 },
+    },
+    services: {
+      llm: {
+        listConfigurableProviders: () => [
+          { provider: 'deepseek', displayName: 'DeepSeek', settingsNs: 'llm-deepseek', settingsPath: [] },
+        ],
+      },
+      settings: {
+        describe: () => [{
+          ns: 'llm-deepseek',
+          value: {
+            liveCatalog: [{ id: 'deepseek-flash', hasFast: true }],
+            modelOptions: { 'deepseek-flash': { fast: true } },
+          },
+        }],
+      },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const session = { id: world.bot.bindings.get('42') }
+
+  const mark = world.api.length
+  world.listeners.get('session/event')(session, {
+    type: 'user/message',
+    data: { id: 'm1', content: [{ type: 'text', text: 'check the log' }], source: { kind: 'user', rpcId: 'browser-1' } },
+  })
+  await flush()
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'It restarted at 09:12.' }] } },
+  })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+
+  const sent = world.api.slice(mark)
+    .filter((call) => call.method === 'sendRichMessage')
+    .map((call) => call.params.rich_message.markdown)
+  assert.equal(sent.length, 2, 'the prompt and the answer, one message each')
+  const [prompt, answer] = sent
+
+  // Every fact the header promises, on both kinds.
+  for (const text of [prompt, answer]) {
+    const header = headerOf(text)
+    assert.match(header, /~\/projects\/demo/, 'the workspace is shortened to the home directory')
+    assert.match(header, /\*\*Flash\*\* · `deepseek-flash` · deepseek/, 'the model, its name and provider')
+    assert.match(header, /`200k`/, 'the context window the Session reported')
+    assert.match(header, /Thinking: on · Low/, 'the thinking level in effect')
+    assert.match(header, /Fast mode: on/, 'fast mode from the provider settings')
+  }
+  assert.equal(bodyOf(prompt), 'Your message:\ncheck the log')
+  assert.equal(bodyOf(answer), 'It restarted at 09:12.')
+  // The two kinds are drawn apart: the prompt opens a marked band, the answer a
+  // heading, and neither borrows the other's first line or its colour mark.
+  assert.match(prompt, /^==\u{1F535} PROMPT==\n/u, 'a prompt opens a highlighted band')
+  assert.match(answer, /^## \u{1F7E2} ANSWER\n/u, 'an answer opens a heading')
+  assert.equal(/\u{1F7E2}/u.test(prompt), false, 'an answer mark never appears on a prompt')
+  assert.equal(/\u{1F535}/u.test(answer), false, 'a prompt mark never appears on an answer')
+  // Every header line stays inside the blockquote so the band reads as one unit.
+  for (const text of [prompt, answer]) {
+    const lines = headerOf(text).split('\n')
+    assert.equal(lines.slice(1).every((line) => line.startsWith('> ')), true, 'the facts are quoted')
+  }
+})
+
+scenario('a header says unknown rather than guessing, and follows the chat language', async () => {
+  // A Host without the LLM registry, no measured window and no workspace
+  // projection: nothing here may be invented, and nothing may throw.
+  const world = makeWorld({ echo: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new', {
+    from: { id: 42, language_code: 'ru' },
+  })))
+  const session = { id: world.bot.bindings.get('42') }
+
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Готово.' }] } },
+  })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+
+  const rich = world.api.filter((call) => call.method === 'sendRichMessage').at(-1)
+  const header = headerOf(rich.params.rich_message.markdown)
+  assert.match(header, /^## \u{1F7E2} ОТВЕТ\n/u, 'the header speaks the chat language')
+  assert.match(header, /Рабочая область: `неизвестно`/, 'no workspace is an honest unknown')
+  assert.match(header, /Контекстное окно: `неизвестно`/, 'no measured window is an honest unknown')
+  // The model is known from the selection even when the catalogue cannot name it,
+  // and the level comes from the selection rather than the catalogue's default.
+  assert.match(header, /`deepseek-flash`/, 'the selection is still reported')
+  assert.match(header, /Размышление: включено · Low/, 'the chosen level is named')
+  // No LLM registry in this world, so fast mode cannot be established either way.
+  assert.match(header, /Быстрый режим: неизвестно/, 'a missing registry is unknown, not off')
+  // Rich markdown is where the name is bolded, so the bold here is intended —
+  // what must not appear is a doubled backtick or a stray asterisk run.
+  assert.match(header, /\*\*Flash\*\*/, 'the catalogue name is bolded')
+  assert.equal(/``/.test(header), false, 'no doubled backticks')
+})
+
+scenario('a mirrored turn sends its final answer only', async () => {
+  const world = makeWorld({ echo: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const session = { id: world.bot.bindings.get('42') }
+
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Let me check the files.' }] } },
+  })
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'tool-call', id: 'c1', name: 'shell', arguments: '{}' }] } },
+  })
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'The log shows a restart at 09:12.' }] } },
+  })
+  const mark = world.api.length
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+
+  const answers = world.api.slice(mark)
+    .filter((call) => call.method === 'sendRichMessage' || call.method === 'sendMessage')
+    .map((call) => call.params.rich_message?.markdown ?? call.params.text)
+  assert.deepEqual(answers.map(bodyOf), ['The log shows a restart at 09:12.'], 'one answer, and it is the last one')
+  assert.match(headerOf(answers[0]), /ANSWER/, 'the answer is the one that carries a header')
+})
+
+scenario('an unbound Session is mirrored to every allowlisted account', async () => {
+  const world = makeWorld({ echo: true, users: ['42', '77'] })
+  world.bot.start()
+  await flush()
+
+  const session = { id: 'somebody-else' }
+  const mark = world.api.length
+  world.listeners.get('session/event')(session, {
+    type: 'user/message',
+    data: {
+      id: 'm1',
+      content: [{ type: 'text', text: 'From the desktop.' }],
+      source: { kind: 'user', rpcId: 'browser-1' },
+    },
+  })
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Working.' }] } },
+  })
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Done on the desktop.' }] } },
+  })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+
+  for (const chatId of ['42', '77']) {
+    const bodies = richBodies(world.api.slice(mark), chatId)
+    assert.deepEqual(
+      bodies.map(bodyOf),
+      ['Your message:\nFrom the desktop.', 'Done on the desktop.'],
+      `chat ${chatId} receives the prompt and the final answer`,
+    )
+    assert.match(headerOf(bodies[0]), /PROMPT/, 'the prompt carries its header')
+    assert.match(headerOf(bodies[1]), /ANSWER/, 'the answer carries its header')
+  }
+
+  // A subagent's turn is a step of its parent. The parent is what the owner follows.
+  const quiet = world.api.length
+  const sub = { id: 'sub-1', header: { origin: 'subagent' } }
+  world.listeners.get('session/event')(sub, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(sub, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'internal' }] } },
+  })
+  world.listeners.get('session/event')(sub, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  assert.equal(world.api.length, quiet, 'a subagent turn is not mirrored')
+
+  // Binding still wins: that Session reports to its own chat and not to the other account.
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const bound = { id: world.bot.bindings.get('42') }
+  const boundMark = world.api.length
+  world.listeners.get('session/event')(bound, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(bound, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Only in the bound chat.' }] } },
+  })
+  world.listeners.get('session/event')(bound, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  const boundSent = world.api.slice(boundMark)
+    .filter((call) => call.method === 'sendRichMessage' || call.method === 'sendMessage')
+  assert.deepEqual(boundSent.map((call) => String(call.params.chat_id)), ['42'])
+  assert.equal(bodyOf(boundSent[0].params.rich_message?.markdown ?? boundSent[0].params.text), 'Only in the bound chat.')
+})
+
+scenario('an approval for an unbound Session reaches every allowlisted account', async () => {
+  const world = makeWorld({ users: ['42', '77'] })
+  world.bot.start()
+  await flush()
+  const pending = world.listeners.get('approval/request')({
+    agent: { session: { id: 'session-abcdef12-0000-4000-8000-000000000000' } },
+    toolName: 'shell',
+    signal: new AbortController().signal,
+  }, async () => 'unavailable')
+  await flush()
+  const asks = world.api.filter((call) => call.method === 'sendMessage'
+    && String(call.params.text ?? '').includes('Approval needed'))
+  assert.deepEqual(asks.map((call) => String(call.params.chat_id)), ['42', '77'])
+  for (const call of asks) assert.match(call.params.text, /Chat: Alpha chat/)
+  const data = asks[1].params.reply_markup.inline_keyboard[0][0].callback_data
+  await world.bot.handle(readUpdate(press('77', '77', data)))
+  assert.equal(await pending, 'allowed-once')
+  const edits = world.api.filter((call) => call.method === 'editMessageText')
+  assert.deepEqual(edits.map((call) => String(call.params.chat_id)).sort(), ['42', '77'])
+  assert.equal(edits.every((call) => String(call.params.text).includes('Answered')), true)
+})
+
+scenario('a question for an unbound Session reaches every allowlisted account', async () => {
+  const world = makeWorld({ users: ['42', '77'] })
+  world.bot.start()
+  await flush()
+  const pending = world.listeners.get('user-questions/request')({
+    agent: { session: { id: 'session-ffffffff-0000-4000-8000-000000000000' } },
+    questions: [{ id: 'q5', question: 'Which file?', options: [{ label: 'a.txt' }, { label: 'b.txt' }] }],
+    signal: new AbortController().signal,
+  }, async () => { throw new Error('no other answerer') })
+  await flush()
+  const asks = world.api.filter((call) => call.method === 'sendMessage'
+    && String(call.params.text ?? '').includes('Which file?'))
+  assert.deepEqual(asks.map((call) => String(call.params.chat_id)), ['42', '77'])
+  const data = asks[1].params.reply_markup.inline_keyboard[1][0].callback_data
+  await world.bot.handle(readUpdate(press('77', '77', data)))
+  assert.deepEqual(await pending, { answers: [{ id: 'q5', selected: ['b.txt'] }] })
+  const edits = world.api.filter((call) => call.method === 'editMessageText')
+  assert.deepEqual(edits.map((call) => String(call.params.chat_id)).sort(), ['42', '77'])
+})
+
+scenario('a bound chat that lost its access is not replaced by another account', async () => {
+  const world = makeWorld({ users: ['42', '77'] })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  world.users.splice(0, world.users.length, '77')
+
+  let reached = 0
+  const outcome = await world.listeners.get('approval/request')({
+    agent: { session: { id: 's1' } },
+    toolName: 'shell',
+    signal: new AbortController().signal,
+  }, async () => { reached += 1; return 'unavailable' })
+  assert.equal(outcome, 'unavailable', 'the other front ends answer instead')
+  assert.equal(reached, 1)
+  assert.equal(world.api.some((call) => String(call.params?.text ?? '').includes('Approval needed')), false)
+
+  const mark = world.api.length
+  world.listeners.get('session/event')({ id: 's1' }, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')({ id: 's1' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'should stay put' }] } },
+  })
+  world.listeners.get('session/event')({ id: 's1' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  assert.equal(world.api.length, mark, 'a revoked binding is not handed to the other account')
+})
+
+scenario('a stored binding is known before Telegram says anything', async () => {
+  // A Host restart empties every in-memory map, while the chat bound to a
+  // Session lives on disk. The mirror used to learn that binding only from an
+  // inbound update, so after a restart each turn of a bound Session was dropped
+  // until the operator happened to write to the bot — the answer was worked out
+  // and never delivered.
+  const world = makeWorld({ echo: true })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 's1' } },
+  })
+  world.bot.start()
+  await flush()
+
+  const mark = world.api.length
+  world.listeners.get('session/event')({ id: 's1' }, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')({ id: 's1' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Answered before anyone wrote.' }] } },
+  })
+  world.listeners.get('session/event')({ id: 's1' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+
+  const answers = world.api.slice(mark)
+    .filter((call) => call.method === 'sendRichMessage' || call.method === 'sendMessage')
+    .map((call) => call.params.rich_message?.markdown ?? call.params.text)
+  assert.deepEqual(answers.map(bodyOf), ['Answered before anyone wrote.'], 'the stored binding mirrors its turn')
+})
+
+scenario('a failed binding read is retried, and what waited for it still arrives', async () => {
+  // The credential store can refuse while the Host is still booting. Caching that
+  // failure would leave the bot blind for the life of the process, and the turns
+  // logged meanwhile — the very ones a restart interrupts — would be lost.
+  const options = { echo: true, recordThrows: { [CHAT_RECORD]: true } }
+  const world = makeWorld(options)
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 's1' } },
+  })
+  world.bot.start()
+  await flush()
+
+  const mark = world.api.length
+  world.listeners.get('session/event')({ id: 's1' }, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')({ id: 's1' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Answered after the retry.' }] } },
+  })
+  world.listeners.get('session/event')({ id: 's1' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  assert.equal(world.api.length, mark, 'nothing is sent while the bindings are unknown')
+  assert.ok(world.warnings.some((line) => line.includes('chat bindings')), 'the refusal is reported')
+
+  // The store answers now: the same read, tried again, sorts the held events.
+  options.recordThrows = {}
+  await world.bot.loadBindings()
+  await flush()
+
+  const answers = world.api.slice(mark)
+    .filter((call) => call.method === 'sendRichMessage' || call.method === 'sendMessage')
+    .map((call) => call.params.rich_message?.markdown ?? call.params.text)
+  assert.deepEqual(answers.map(bodyOf), ['Answered after the retry.'], 'the held turn is mirrored once the map is known')
+})
+
+scenario('a restart keeps the language of the chat, so the mirror never switches to English', async () => {
+  // A turn started in the desktop window arrives with no update of its own, so the
+  // language has to come from the record the bot wrote when the person last spoke
+  // to it. This is exactly the message a fresh process sends first.
+  const world = makeWorld({ echo: true })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 's1' }, locales: { 42: 'ru' } },
+  })
+  world.bot.start()
+  await flush()
+
+  const mark = world.api.length
+  world.listeners.get('session/event')({ id: 's1' }, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')({ id: 's1' }, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Готово.' }] } },
+  })
+  world.listeners.get('session/event')({ id: 's1' }, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+
+  const rich = world.api.slice(mark).filter((call) => call.method === 'sendRichMessage').at(-1)
+  assert.ok(rich !== undefined, 'the mirrored turn still arrives')
+  assert.match(headerOf(rich.params.rich_message.markdown), /ОТВЕТ/, 'the header speaks the stored language')
+  assert.equal(bodyOf(rich.params.rich_message.markdown), 'Готово.')
+})
+
+scenario('a record written before languages were stored is still readable', async () => {
+  // The record on disk today has `chats` and nothing else. Read as corrupt, it
+  // would cost every bound chat on the first start after the upgrade.
+  const world = makeWorld({ echo: true })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 's1' } },
+  })
+  world.bot.start()
+  await flush()
+  assert.equal(world.bot.bindings.get('42'), 's1', 'the binding survives the upgrade')
+  assert.equal(world.warnings.some((line) => line.includes('chat bindings')), false, 'and is not reported as corrupt')
+})
+
+let failed = 0
+for (const { name, run } of scenarios) {
+  try {
+    await run()
+    console.log(`ok   ${name}`)
+  } catch (cause) {
+    failed += 1
+    console.error(`FAIL ${name}\n${cause?.stack ?? String(cause)}\n`)
+  }
+}
+
+console.log(`bot: ${String(scenarios.length - failed)}/${String(scenarios.length)} scenarios passed`)
+process.exit(failed === 0 ? 0 : 1)
