@@ -1297,23 +1297,33 @@ async function readGestureFlags (credentials) {
 }
 
 /**
- * Store the gesture switches.
+ * Store the switches this request changed.
  *
- * The whole set is written every time, so a later read does not mistake a key
- * this save did not mention for "still the default". `modifyRecord` is the
- * serialised write, same as the echo grant: two windows saving at once cannot
- * leave a half-merged record.
+ * The patch is merged inside `modifyRecord`, against the record that write
+ * sees, not against a copy read a moment earlier. Two devices saving different
+ * switches would otherwise both succeed, and the later full payload would put
+ * the other switch back. The stored payload is still the whole set: a later
+ * read must not mistake a key this save did not mention for "still the default".
+ *
+ * A record that is not a grant is replaced. A foreign kind reads as all on,
+ * and a save is the moment it becomes a grant this plugin understands.
  *
  * @param credentials - the persistent credential provider.
- * @param flags - the five booleans to store.
+ * @param patch - the flags this request set, and only those.
+ * @returns the five flags now stored.
  */
-async function writeGestureFlags (credentials, flags) {
-  const payload = { version: 1 }
-  for (const key of GESTURE_FLAG_KEYS) payload[key] = flags[key] === true
-  await credentials.modifyRecord(GESTURE_RECORD, () => Promise.resolve({
-    kind: 'grant',
-    payload,
-  }))
+async function writeGestureFlags (credentials, patch) {
+  const record = await credentials.modifyRecord(GESTURE_RECORD, (current) => {
+    const base = current?.kind === 'grant' ? gestureFlagsFrom(current.payload) : gestureFlagsFrom(undefined)
+    const flags = { ...base }
+    for (const key of GESTURE_FLAG_KEYS) {
+      if (typeof patch?.[key] === 'boolean') flags[key] = patch[key]
+    }
+    const payload = { version: 1 }
+    for (const key of GESTURE_FLAG_KEYS) payload[key] = flags[key] === true
+    return Promise.resolve({ kind: 'grant', payload })
+  })
+  return gestureFlagsFrom(record?.payload)
 }
 
 /**
@@ -3353,28 +3363,24 @@ export async function apply (ctx) {
       if (typeof credentials.modifyRecord !== 'function') {
         return reply({ ok: false, message: 'The mounted credential provider cannot store values, so the setting cannot be saved here.' }, 503)
       }
-      const next = await readGestureFlags(credentials)
+      const patch = {}
       if (typeof body.flag === 'string') {
         if (!GESTURE_FLAG_KEYS.includes(body.flag)) {
           return reply({ ok: false, message: 'Unknown gesture.' }, 400)
         }
-        next[body.flag] = body.value === true
+        patch[body.flag] = body.value === true
       } else {
-        let touched = false
         for (const key of GESTURE_FLAG_KEYS) {
-          if (typeof body[key] === 'boolean') {
-            next[key] = body[key]
-            touched = true
-          }
+          if (typeof body[key] === 'boolean') patch[key] = body[key]
         }
-        if (!touched) return reply({ ok: false, message: 'The gesture is missing.' }, 400)
+        if (Object.keys(patch).length === 0) return reply({ ok: false, message: 'The gesture is missing.' }, 400)
       }
       try {
-        await writeGestureFlags(credentials, next)
+        const stored = await writeGestureFlags(credentials, patch)
+        return reply({ ok: true, gestures: stored })
       } catch (cause) {
         return reply({ ok: false, message: firstLine(cause) }, 500)
       }
-      return reply({ ok: true, gestures: next })
     },
   }), 'mobile-access: gesture flags')
 

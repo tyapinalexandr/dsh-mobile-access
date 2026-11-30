@@ -1924,6 +1924,40 @@ async function pickerScenarios () {
   }))).json()
   assert.equal(unknownGesture.ok, false)
   assert.equal(records.get('mobile-access/ui-gestures').payload.edgeSwipe, false, 'a refused flag is not stored')
+  // A second device can commit another switch after this request has decided
+  // what to write and before the store applies it. The save has to merge into
+  // the record the callback is given, or the later payload puts that switch back.
+  const modifyRecord = ctx.credentials.modifyRecord
+  try {
+    ctx.credentials.modifyRecord = async (key, mutate) => {
+      if (key === 'mobile-access/ui-gestures') {
+        const current = records.get(key)
+        records.set(key, {
+          kind: 'grant',
+          payload: { ...current.payload, trackpadSwipe: false },
+        })
+      }
+      return modifyRecord(key, mutate)
+    }
+    const raced = await (await gesturesRoute.fetch(gesturesRequest({
+      action: 'gestures', flag: 'swipeAnywhere', value: false,
+    }))).json()
+    assert.equal(raced.ok, true)
+    assert.equal(raced.gestures.swipeAnywhere, false)
+    assert.equal(raced.gestures.edgeSwipe, false, 'the switch this request did not touch stays off')
+    assert.equal(raced.gestures.trackpadSwipe, false, 'a switch committed before the write is kept')
+    assert.equal(raced.gestures.backInApp, true)
+    assert.deepEqual(records.get('mobile-access/ui-gestures').payload, {
+      version: 1,
+      edgeSwipe: false,
+      swipeAnywhere: false,
+      trackpadSwipe: false,
+      backInApp: true,
+      settingsSwipe: true,
+    })
+  } finally {
+    ctx.credentials.modifyRecord = modifyRecord
+  }
   // A record this plugin did not write stays at the defaults rather than
   // failing the status read: the links and the bot card must still render.
   records.set('mobile-access/ui-gestures', { kind: 'note', payload: { edgeSwipe: false } })

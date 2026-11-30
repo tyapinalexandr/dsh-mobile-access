@@ -985,6 +985,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 
 			const onStart = (event) => {
 				if (event.touches.length !== 1) return reset();
+				// Settings sits over the drawer. The section gesture, and a
+				// right swipe on the first section that does nothing, must not
+				// also open or close the list underneath.
+				if (settingsRoot(document) != null) return reset();
 				const shut = drawerShut();
 				if (shut === undefined) return reset();
 				const touch = event.touches[0];
@@ -1010,6 +1014,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (Math.abs(dx) <= Math.abs(dy) * DRAWER_DIRECTION_RATIO) return reset();
 				const shut = drawerShut();
 				if (shut === undefined) return reset();
+				if (settingsRoot(document) != null) return reset();
 				if (shut ? dx > 0 : dx < 0) toggle();
 				reset();
 			};
@@ -1701,7 +1706,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		/**
 		 * A right swipe anywhere on the screen opens the list; a left swipe
 		 * closes it. The edge-only flag does not use this — it keeps
-		 * {@link installDrawerSwipe} unchanged.
+		 * {@link installDrawerSwipe}, including the same quiet while Settings
+		 * is open.
 		 *
 		 * While Settings is open the swipe belongs to the sections, not to the
 		 * list, even if the section flag is off: the list is underneath the
@@ -1915,7 +1921,15 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					armed = false;
 				}
 			};
-			const onPop = () => {
+			const onPop = (event) => {
+				// Forward lands on the trap again. That is not a Back: running
+				// the action and dropping `armed` would let the next tap push a
+				// second entry on top of the one we just returned to.
+				const arrived = event?.state ?? history?.state;
+				if (arrived?.ma === "trap") {
+					armed = true;
+					return;
+				}
 				armed = false;
 				performBack(ctx, view, decideBack({ env, ...readGestureState(view) }));
 			};

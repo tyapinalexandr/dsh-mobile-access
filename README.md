@@ -364,7 +364,8 @@ saving the bot token or the account list cannot change them.
 
 - **Swipe from the left edge** is the gesture described above. With the wider
   swipe turned off, it behaves exactly as it did before: a shut drawer opens
-  only from the left strip, an open one closes from anywhere on its mask.
+  only from the left strip, an open one closes from anywhere on its mask. While
+  Settings is open it does not run, so the list cannot open under the dialog.
 - **Swipe anywhere** opens the chat list with a right swipe that starts in the
   middle of the screen, and closes it with a left swipe. The same thresholds
   apply. A code block, a table, or any other horizontal scroller that still has
@@ -383,7 +384,8 @@ saving the bot token or the account list cannot change them.
   icon, a standalone window) and in a phone browser narrower than 768px. The
   Desktop window and a wide browser tab keep the ordinary Back. The page holds
   at most one history entry, at the current URL, and only pushes it after a
-  real user activation — a tap, a click, or a key. Back then closes Settings if
+  real user activation — a tap, a click, or a key. Forward back onto that entry
+  does not run Back and does not push a second one. Back then closes Settings if
   they are open, otherwise closes an open drawer, otherwise opens the chat list
   from a chat, otherwise returns from another panel to the conversation.
   Opening Settings' sections is not what Back does; Back closes the dialog.

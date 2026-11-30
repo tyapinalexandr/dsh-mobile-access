@@ -334,6 +334,11 @@ function createHistory (initial) {
       index -= 1
       return { exited: false, state: stack[index].state }
     },
+    forward () {
+      if (index >= stack.length - 1) return { exited: false, state: stack[index].state }
+      index += 1
+      return { exited: false, state: stack[index].state }
+    },
   }
   return history
 }
@@ -507,6 +512,47 @@ for (const key of FLAGS) {
   assert.deepEqual(log, [], 'and a vertical drag from the edge is still a scroll')
   handle.stop()
   assert.equal(host.count(), 0)
+}
+
+// The edge-only listener used to ignore an open Settings dialog, so one touch
+// both moved a section and toggled the drawer underneath it.
+{
+  const buttons = [0, 1].map((i) => ({
+    clicks: 0,
+    getAttribute: (name) => (name === 'aria-current' ? (i === 0 ? 'true' : null) : null),
+    click () { this.clicks += 1 },
+  }))
+  const nav = { querySelectorAll: (sel) => (sel === 'button[type="button"]' ? buttons : []) }
+  const dialog = { querySelector: (sel) => (sel === 'nav' ? nav : null), click () {} }
+  const frame = drawer(true)
+  let settingsOpen = true
+  const log = []
+  const host = createHost({
+    query (sel) {
+      if (String(sel).includes('settings')) return settingsOpen ? dialog : null
+      if (sel === '[data-sidebar-drawer]') return frame
+      return undefined
+    },
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), {
+    edgeSwipe: true, swipeAnywhere: false, trackpadSwipe: false, backInApp: false, settingsSwipe: true,
+  }, host)
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(90, 42))
+  assert.deepEqual(log, [], 'a right swipe from the edge does not open the drawer under Settings')
+  frame.collapsed = false
+  host.dispatch('touchstart', touch(200, 40))
+  host.dispatch('touchmove', touch(80, 42))
+  assert.deepEqual(log, [], 'a left swipe does not close an open drawer under Settings')
+  assert.equal(buttons[1].clicks, 1, 'that left swipe still moves to the next section')
+  assert.equal(buttons[0].clicks, 0)
+  settingsOpen = false
+  frame.collapsed = true
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(90, 44))
+  assert.deepEqual(log, ['toggle'], 'with Settings closed the edge swipe works as before')
+  handle.stop()
 }
 
 // swipeAnywhere opens from the middle, leaves the iOS system strip alone, and
@@ -736,6 +782,33 @@ for (const key of FLAGS) {
   assert.equal(history.pushes, 1, 'popstate does not push another trap')
   const second = history.back()
   assert.equal(second.exited, true, 'Back again, with no new activation, leaves the app')
+  assert.equal(history.pushes, 1)
+  handle.stop()
+}
+
+// Forward returns to the trap. That arrival is not another Back, and the trap
+// stays armed so the next tap does not stack a second same-URL entry.
+{
+  const state = { settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'chat' }
+  const log = []
+  const history = createHistory()
+  const host = createHost({ history, backState: () => state, userActivation: { isActive: true } })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
+  assert.equal(history.pushes, 1)
+  history.back()
+  host.dispatch('popstate', { type: 'popstate', state: history.state })
+  assert.deepEqual(log, ['toggle'], 'Back from the trap opens the list')
+  history.forward()
+  host.dispatch('popstate', { type: 'popstate', state: history.state })
+  assert.deepEqual(log, ['toggle'], 'Forward onto the trap does not run Back again')
+  assert.equal(history.state.ma, 'trap')
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
+  assert.equal(history.pushes, 1, 'the restored trap stays armed, so a tap does not push another')
+  history.back()
+  host.dispatch('popstate', { type: 'popstate', state: history.state })
+  assert.deepEqual(log, ['toggle', 'toggle'], 'Back from the restored trap still runs')
   assert.equal(history.pushes, 1)
   handle.stop()
 }
