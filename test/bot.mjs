@@ -2749,7 +2749,7 @@ scenario('when setPreset returns another preset, the answer names what stayed in
   await world.bot.handle(readUpdate(message('42', '42', '/access')))
   await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
-  assert.match(answer, /Permission mode is still: Read only \(requested: Workspace write\)/)
+  assert.match(answer, /Permission mode: Read only \(requested: Workspace write, DSH applied a different one\)/)
 })
 
 scenario('a generic gateway/bad-request from setPreset does not run the cold-session wake path', async () => {

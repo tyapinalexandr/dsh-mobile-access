@@ -578,7 +578,8 @@ menu is sent to Telegram again; an update that finds the same set does not call
 `permissions.currentValue` projection. **Full access** asks for confirmation before `setPreset` runs; **Cancel** leaves
 the message as “Cancelled. Permission mode: …” with the current mode and drops
 the buttons. If `setPreset` reports a different `currentValue` than requested,
-the answer says which mode stayed in effect and what was requested. On a cold
+the answer names the mode in effect, what was requested, and that DSH applied a
+different one. On a cold
 Session the bot wakes it with
 `sessionController.selectModel` using the current `modelSelection.next` and
 retries `setPreset` once; if that still fails, the Host's error is shown with a

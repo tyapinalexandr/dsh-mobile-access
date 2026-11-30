@@ -1392,7 +1392,7 @@ export class TelegramBot {
       const requested = presetLabel(preset, undefined, messages)
       return {
         ok: true,
-        text: messages.accessStill.replace('{actual}', label).replace('{requested}', requested),
+        text: messages.accessDiffers.replace('{actual}', label).replace('{requested}', requested),
       }
     } catch (cause) {
       const line = firstLine(cause)
@@ -2913,18 +2913,17 @@ async function within (work, ms) {
 /**
  * Whether a Host error is the permission preset refusal for a cold Session.
  *
- * Thrown from `PermissionPresetService.callSession` as
- * `RemoteError('gateway/bad-request', 'permission: no live session "…", …)`
- * (`packages/interaction/permission-presets/src/index.ts:367`).
+ * Thrown at `packages/interaction/permission-presets/src/index.ts:367`
+ * (tag `dsh-v0.2.3-alpha.2`) as
+ * `RemoteError('gateway/bad-request', 'permission: no live session "…", …)`.
+ * That wire code is shared with many other refusals and this error has no
+ * dedicated code or name, so the bot recognises it by the message text.
  *
  * @param cause - thrown by `permissionPresets.setPreset`.
  * @returns true when the Session must be resumed first.
  */
 function isNoLiveSessionError (cause) {
-  const line = firstLine(cause).toLowerCase()
-  const code = typeof cause?.code === 'string' ? cause.code : ''
-  if (code === 'gateway/bad-request' && line.includes('permission: no live session')) return true
-  return line.includes('no live session')
+  return firstLine(cause).toLowerCase().includes('no live session')
 }
 
 /**
