@@ -56,6 +56,7 @@ let statusRoute
 let oauthRoute
 let telegramRoute
 let pushRoute
+let gesturesRoute
 let webhookRoute
 let miniAppRoute
 let miniAppCheckRoute
@@ -191,6 +192,7 @@ const ctx = {
         else if (definition.path === '/api/mobile-access/google') oauthRoute = definition
         else if (definition.path === '/api/mobile-access/telegram') telegramRoute = definition
         else if (definition.path === '/api/mobile-access/push') pushRoute = definition
+        else if (definition.path === '/api/mobile-access/gestures') gesturesRoute = definition
         else throw new Error(`unexpected route ${definition.path}`)
         return () => {}
       },
@@ -348,6 +350,12 @@ const oauthRequest = (body) => new Request('http://dsh.invalid/api/mobile-access
 // The bot route takes the same buffered Request shape; the Bot API itself is
 // replaced per case by the spy in the scenario below, so no request leaves here.
 const telegramRequest = (body) => new Request('http://dsh.invalid/api/mobile-access/telegram', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+const gesturesRequest = (body) => new Request('http://dsh.invalid/api/mobile-access/gestures', {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify(body),
@@ -1885,6 +1893,43 @@ async function pickerScenarios () {
   const foreign = await (await statusRoute({ method: 'GET' })).json()
   assert.equal(foreign.telegram.echo, false)
   records.delete('mobile-access/telegram-echo')
+
+  // Gesture switches default on and live on their own record, so a bot save
+  // cannot turn a swipe off. Absent is on: the phone's chat list stays reachable.
+  assert.deepEqual(start.gestures, {
+    edgeSwipe: true,
+    swipeAnywhere: true,
+    trackpadSwipe: true,
+    backInApp: true,
+    settingsSwipe: true,
+  }, 'a fresh install leaves every gesture on')
+  const gestured = await (await gesturesRoute.fetch(gesturesRequest({
+    action: 'gestures', flag: 'edgeSwipe', value: false,
+  }))).json()
+  assert.equal(gestured.ok, true)
+  assert.equal(gestured.gestures.edgeSwipe, false)
+  assert.equal(gestured.gestures.swipeAnywhere, true, 'one switch does not reset the others')
+  assert.deepEqual(records.get('mobile-access/ui-gestures').payload, {
+    version: 1,
+    edgeSwipe: false,
+    swipeAnywhere: true,
+    trackpadSwipe: true,
+    backInApp: true,
+    settingsSwipe: true,
+  })
+  const gesturesRead = await (await statusRoute({ method: 'GET' })).json()
+  assert.equal(gesturesRead.gestures.edgeSwipe, false, 'the card reads the switch back from status')
+  const unknownGesture = await (await gesturesRoute.fetch(gesturesRequest({
+    action: 'gestures', flag: 'nope', value: false,
+  }))).json()
+  assert.equal(unknownGesture.ok, false)
+  assert.equal(records.get('mobile-access/ui-gestures').payload.edgeSwipe, false, 'a refused flag is not stored')
+  // A record this plugin did not write stays at the defaults rather than
+  // failing the status read: the links and the bot card must still render.
+  records.set('mobile-access/ui-gestures', { kind: 'note', payload: { edgeSwipe: false } })
+  const foreignGestures = await (await statusRoute({ method: 'GET' })).json()
+  assert.equal(foreignGestures.gestures.edgeSwipe, true)
+  records.delete('mobile-access/ui-gestures')
 
   // The Mini App page is served to anyone, because the fragment carrying the
   // signed launch never reaches the server: the page itself decides nothing, it

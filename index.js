@@ -228,6 +228,15 @@ const OAUTH_ROUTE_PATH = '/api/mobile-access/google'
 const TELEGRAM_ROUTE_PATH = '/api/mobile-access/telegram'
 
 /**
+ * Exact Fetch route that stores the gesture switches.
+ *
+ * Apart from the status route because a POST there republishes the links, and
+ * apart from the bot route because a swipe preference is not a bot setting: a
+ * workspace with no token still has a chat list to open.
+ */
+const GESTURES_ROUTE_PATH = '/api/mobile-access/gestures'
+
+/**
  * Exact Fetch route that stores and drops one browser's push subscription.
  *
  * A route of its own for the same reason the OAuth and Telegram ones are apart:
@@ -674,6 +683,27 @@ const TELEGRAM_USERS_RECORD = 'mobile-access/telegram-users'
  * content leaving the machine, so the switch is opt-in.
  */
 const TELEGRAM_ECHO_RECORD = 'mobile-access/telegram-echo'
+
+/**
+ * Credential record holding the gesture switches.
+ *
+ * A record of its own, like the echo grant, so saving the bot token or the
+ * allowlist cannot turn a swipe off as a side effect. The two are edited in
+ * different places and a save of one must never silently change the other.
+ *
+ * Absent means every switch is on. The gestures are how a phone opens the chat
+ * list; a missing record must not take that away, which is the opposite default
+ * from the echo grant (that one ships chat content off the machine).
+ */
+const GESTURE_RECORD = 'mobile-access/ui-gestures'
+
+/**
+ * The switches, in the order the Settings card renders them.
+ *
+ * The client carries the same list. A key that exists on only one side would
+ * be a switch the page can show and the Host cannot store, or the reverse.
+ */
+const GESTURE_FLAG_KEYS = ['edgeSwipe', 'swipeAnywhere', 'trackpadSwipe', 'backInApp', 'settingsSwipe']
 
 /**
  * Credential record holding the Web Push keypair and the subscribed browsers.
@@ -1226,6 +1256,63 @@ async function writeTelegramEcho (credentials, echo) {
   await credentials.modifyRecord(TELEGRAM_ECHO_RECORD, () => Promise.resolve({
     kind: 'grant',
     payload: { version: 1, echo: echo === true },
+  }))
+}
+
+/**
+ * The five gesture switches, each defaulting on.
+ *
+ * Only an explicit `false` is off. A missing key, a value this plugin did not
+ * write, and a record that is not a grant all read as on: the alternative is a
+ * phone whose chat list can no longer be opened by the gesture it had, because
+ * a record got into a shape we do not recognise.
+ *
+ * @param {object | undefined} payload - the stored payload, if it was a grant.
+ * @returns the five flags.
+ */
+function gestureFlagsFrom (payload) {
+  const flags = {}
+  for (const key of GESTURE_FLAG_KEYS) flags[key] = payload?.[key] !== false
+  return flags
+}
+
+/**
+ * Read the gesture switches.
+ *
+ * A store that throws is reported as the defaults rather than as a failure of
+ * the status route: the card is one block among several, and a broken gesture
+ * record must not take the links and the bot card down with it.
+ *
+ * @param credentials - the persistent credential provider.
+ * @returns the five flags, each a boolean.
+ */
+async function readGestureFlags (credentials) {
+  try {
+    const record = await credentials.readRecord(GESTURE_RECORD)
+    if (record?.kind !== 'grant') return gestureFlagsFrom(undefined)
+    return gestureFlagsFrom(record.payload)
+  } catch {
+    return gestureFlagsFrom(undefined)
+  }
+}
+
+/**
+ * Store the gesture switches.
+ *
+ * The whole set is written every time, so a later read does not mistake a key
+ * this save did not mention for "still the default". `modifyRecord` is the
+ * serialised write, same as the echo grant: two windows saving at once cannot
+ * leave a half-merged record.
+ *
+ * @param credentials - the persistent credential provider.
+ * @param flags - the five booleans to store.
+ */
+async function writeGestureFlags (credentials, flags) {
+  const payload = { version: 1 }
+  for (const key of GESTURE_FLAG_KEYS) payload[key] = flags[key] === true
+  await credentials.modifyRecord(GESTURE_RECORD, () => Promise.resolve({
+    kind: 'grant',
+    payload,
   }))
 }
 
@@ -2902,6 +2989,9 @@ export async function apply (ctx) {
       // Background delivery: whether this Host has a keypair to make
       // subscriptions with, and how many browsers are subscribed.
       push: await pushFacts(),
+      // The gesture switches, so the page can put back what was stored without
+      // a second route for the read. Absent in the store is reported as on.
+      gestures: await readGestureFlags(ctx.credentials),
     }, { headers: { 'cache-control': 'no-store' } })
   }
 
@@ -3228,6 +3318,65 @@ export async function apply (ctx) {
       })
     },
   }), 'mobile-access: telegram bot route')
+
+  /**
+   * Store one gesture switch, or several.
+   *
+   * The body is `{ action: 'gestures', flag, value }` for the card, which flips
+   * exactly one switch, or `{ action: 'gestures', edgeSwipe, ... }` for a caller
+   * that already holds the set. Anything that is not a boolean is ignored, and
+   * a flag this plugin does not know is refused rather than stored under a name
+   * the card will never show.
+   *
+   * The answer carries the stored set and nothing else: there is no secret in
+   * this record, and the card reads the same object back from the status route.
+   */
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: GESTURES_ROUTE_PATH,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const reply = (body, status = 200) => Response.json(body, {
+        status,
+        headers: { 'cache-control': 'no-store' },
+      })
+      let body
+      try {
+        body = await request.json()
+      } catch {
+        return reply({ ok: false, message: 'The request body is not JSON.' }, 400)
+      }
+      if (body === null || typeof body !== 'object') return reply({ ok: false, message: 'Empty request.' }, 400)
+      const action = typeof body.action === 'string' ? body.action : ''
+      if (action !== 'gestures') return reply({ ok: false, message: 'Unknown action.' }, 400)
+      const credentials = ctx.credentials
+      if (typeof credentials.modifyRecord !== 'function') {
+        return reply({ ok: false, message: 'The mounted credential provider cannot store values, so the setting cannot be saved here.' }, 503)
+      }
+      const next = await readGestureFlags(credentials)
+      if (typeof body.flag === 'string') {
+        if (!GESTURE_FLAG_KEYS.includes(body.flag)) {
+          return reply({ ok: false, message: 'Unknown gesture.' }, 400)
+        }
+        next[body.flag] = body.value === true
+      } else {
+        let touched = false
+        for (const key of GESTURE_FLAG_KEYS) {
+          if (typeof body[key] === 'boolean') {
+            next[key] = body[key]
+            touched = true
+          }
+        }
+        if (!touched) return reply({ ok: false, message: 'The gesture is missing.' }, 400)
+      }
+      try {
+        await writeGestureFlags(credentials, next)
+      } catch (cause) {
+        return reply({ ok: false, message: firstLine(cause) }, 500)
+      }
+      return reply({ ok: true, gestures: next })
+    },
+  }), 'mobile-access: gesture flags')
 
   /**
    * Subscribe, unsubscribe and test one browser's push delivery.

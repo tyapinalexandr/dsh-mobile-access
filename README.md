@@ -318,7 +318,8 @@ sessions, workspaces, plugins and the rest of the commands. A swipe from the lef
 edge opens it, a swipe back closes it, and picking a chat closes it too. The
 angle threshold keeps an ordinary vertical scroll from opening it, and the
 fingertip-wide edge zone keeps it from taking horizontal scrolling away from the
-content.
+content. That edge swipe can be turned off; the wider gestures are the next
+section.
 
 The plugin keeps no drawer state of its own: it reads the attributes the shell
 publishes (`data-sidebar-drawer`, `data-sidebar-collapsed`) and calls the shell's
@@ -351,6 +352,50 @@ The button is absent where nothing could serve it: a relative path, a network
 prefix, or a page that is neither HTTP(S) nor the Desktop `dsh-app://app/`
 scheme. On a narrow screen only the glyph remains, and the target stays 32×32 px
 so a thumb finds it.
+
+
+## Gestures and Back
+
+**Settings → Mobile access → Gestures and Back** holds five switches. All of
+them start on, and each one takes effect immediately: turning it off removes
+that gesture's listeners, and turning it back on puts them back, without a
+reload. They are stored on their own record (`mobile-access/ui-gestures`), so
+saving the bot token or the account list cannot change them.
+
+- **Swipe from the left edge** is the gesture described above. With the wider
+  swipe turned off, it behaves exactly as it did before: a shut drawer opens
+  only from the left strip, an open one closes from anywhere on its mask.
+- **Swipe anywhere** opens the chat list with a right swipe that starts in the
+  middle of the screen, and closes it with a left swipe. The same thresholds
+  apply. A code block, a table, or any other horizontal scroller that still has
+  room in that direction keeps the gesture, and so does a text field or a text
+  selection. In an iPhone Safari tab the leftmost 24px is left to the system,
+  whose Back the in-app trap answers. On a wide window the same swipe opens and
+  closes the sidebar, read from the shell's own collapsed attribute.
+- **Trackpad swipe** is two fingers. Fingers moving right open the sidebar,
+  fingers moving left close it. The listener calls `preventDefault` only once
+  that horizontal gesture has been recognised, so an ordinary vertical scroll
+  of the feed is not cancelled. One flick is one gesture: the inertial tail is
+  ignored. While the switch is on, `overscroll-behavior-x: none` is set on the
+  document so the browser does not treat the same flick as its own Back; it is
+  removed when the switch goes off.
+- **Back inside the app** is installed only in an installed app (a home-screen
+  icon, a standalone window) and in a phone browser narrower than 768px. The
+  Desktop window and a wide browser tab keep the ordinary Back. The page holds
+  at most one history entry, at the current URL, and only pushes it after a
+  real user activation — a tap, a click, or a key. Back then closes Settings if
+  they are open, otherwise closes an open drawer, otherwise opens the chat list
+  from a chat, otherwise returns from another panel to the conversation.
+  Opening Settings' sections is not what Back does; Back closes the dialog.
+- **Settings sections**, while Settings is open, moves to the next section on a
+  left swipe and to the previous one on a right swipe, including the trackpad.
+  The first and last sections stop there. The chat list does not open underneath
+  the dialog. The buttons are found by role and attribute (`nav` inside the
+  settings dialog, `aria-current` on the active one). If a future shell changes
+  that markup, the gesture does nothing rather than guessing.
+
+A horizontal gesture never opens the chat list while Settings is open. The
+section gesture and the list gesture do not both run for one flick.
 
 
 ## Answer notifications
@@ -879,3 +924,10 @@ network gets its Wi-Fi link back without pressing **Try again**.
 - The Mini App checks the signed launch and the allowlist, then hands you back
   to the chat: it is a launcher, not a second client, so there is no chat UI to
   keep in sync in two places.
+- In-app Back is armed only by a real user action. If nothing has been activated
+  since the app was opened, or since the previous Back — reading and scrolling
+  do not always count, and that depends on the browser — Back from a chat leaves
+  the app. That is expected. The browser will not keep a Back trap that was
+  pushed without a user activation, and a trap pushed from inside Back itself
+  would be dropped, so the next Back would leave from the chat anyway. The
+  Escape the page sends to close Settings is not an activation either.

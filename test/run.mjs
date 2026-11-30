@@ -2,7 +2,7 @@
 //
 // `gate.mjs` reads its settings from `process.env` when it is imported, so a
 // configuration cannot be changed inside one process: each mode is its own run.
-// `bot.mjs` and `client.mjs` do not depend on the environment, so they run once.
+// `bot.mjs`, `client.mjs` and `gestures.mjs` do not depend on the environment, so they run once.
 //
 //   node test/run.mjs
 
@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 const gate = fileURLToPath(new URL('./gate.mjs', import.meta.url))
 const bot = fileURLToPath(new URL('./bot.mjs', import.meta.url))
 const client = fileURLToPath(new URL('./client.mjs', import.meta.url))
+const gestures = fileURLToPath(new URL('./gestures.mjs', import.meta.url))
 const push = fileURLToPath(new URL('./push.mjs', import.meta.url))
 
 /** One sign-in configuration per run; `null` leaves the variable unset, which is
@@ -47,6 +48,7 @@ function run (label, file, env) {
 for (const mode of modes) run(mode.label, gate, mode.env)
 run('bot runtime', bot, {})
 run('settings card', client, {})
+run('gestures', gestures, {})
 run('push', push, {})
 
 process.exit(failed === 0 ? 0 : 1)

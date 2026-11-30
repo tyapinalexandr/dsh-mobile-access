@@ -38,6 +38,12 @@ window.__ModuleLoader__.load({
 		 * or stops a bot, which a status read must never do.
 		 */
 		const TELEGRAM_ROUTE = "api/mobile-access/telegram";
+		/**
+		 * Route that stores the gesture switches. Its own route for the same reason
+		 * the bot token has one: a POST on the status route republishes the links,
+		 * and a swipe preference must not do that.
+		 */
+		const GESTURES_ROUTE = "api/mobile-access/gestures";
 
 		const en = {
 			nav: "Mobile access",
@@ -173,6 +179,23 @@ window.__ModuleLoader__.load({
 			telegramEchoEnable: "Turn on",
 			telegramEchoDisable: "Turn off",
 			telegramEchoFailed: "Could not change mirroring",
+			gesturesTitle: "Gestures and Back",
+			gesturesIntro: "Swipes and the in-app Back button. Each switch takes effect immediately, without a reload.",
+			gesturesOn: "On",
+			gesturesOff: "Off",
+			gesturesEnable: "Turn on",
+			gesturesDisable: "Turn off",
+			gesturesFailed: "Could not save the gesture setting",
+			gesturesEdgeLabel: "Swipe from the left edge",
+			gesturesEdgeHint: "The gesture this phone already had: from the left edge to the right opens the chat list, and a swipe back closes it.",
+			gesturesAnywhereLabel: "Swipe anywhere",
+			gesturesAnywhereHint: "A right swipe that starts anywhere on the screen opens the chat list. A wide table or a code block keeps its own horizontal scroll, and the leftmost strip in iPhone Safari is left to the system.",
+			gesturesTrackpadLabel: "Trackpad swipe",
+			gesturesTrackpadHint: "Two fingers to the right open the sidebar, two fingers to the left close it. An ordinary vertical scroll of the chat is not cancelled.",
+			gesturesBackLabel: "Back inside the app",
+			gesturesBackHint: "In an installed app, or in a phone browser, Back closes Settings, then the chat list, then returns to the conversation, and only then leaves the app. A wide browser tab and the Desktop window keep the ordinary Back.",
+			gesturesSettingsLabel: "Settings sections",
+			gesturesSettingsHint: "While Settings is open, a horizontal swipe moves to the next or previous section. The first and last sections stop there, and the chat list does not open.",
 			fileDownload: "Download",
 		};
 
@@ -310,6 +333,23 @@ window.__ModuleLoader__.load({
 			telegramEchoEnable: "Включить",
 			telegramEchoDisable: "Выключить",
 			telegramEchoFailed: "Не удалось переключить зеркало",
+			gesturesTitle: "Жесты и «Назад»",
+			gesturesIntro: "Свайпы и кнопка «Назад» внутри приложения. Каждый переключатель действует сразу, без перезагрузки.",
+			gesturesOn: "Включено",
+			gesturesOff: "Выключено",
+			gesturesEnable: "Включить",
+			gesturesDisable: "Выключить",
+			gesturesFailed: "Не удалось сохранить настройку жеста",
+			gesturesEdgeLabel: "Свайп от левого края",
+			gesturesEdgeHint: "Жест, который на телефоне уже был: от левого края вправо открывает список чатов, свайп обратно его закрывает.",
+			gesturesAnywhereLabel: "Свайп в любом месте",
+			gesturesAnywhereHint: "Свайп вправо из любого места экрана открывает список чатов. Широкая таблица и блок кода сохраняют свою горизонтальную прокрутку, а узкая полоса у левого края в Safari на iPhone остаётся системе.",
+			gesturesTrackpadLabel: "Свайп на тачпаде",
+			gesturesTrackpadHint: "Два пальца вправо открывают боковую панель, два пальца влево закрывают её. Обычная вертикальная прокрутка чата не отменяется.",
+			gesturesBackLabel: "«Назад» внутри приложения",
+			gesturesBackHint: "В установленном приложении и в браузере телефона «Назад» закрывает настройки, затем список чатов, затем возвращает к беседе, и только потом выходит из приложения. Широкая вкладка и окно Desktop оставляют обычный «Назад».",
+			gesturesSettingsLabel: "Разделы настроек",
+			gesturesSettingsHint: "Пока открыты настройки, горизонтальный свайп переходит к следующему или предыдущему разделу. На первом и последнем разделе жест останавливается и не открывает список чатов.",
 			fileDownload: "Скачать",
 		};
 
@@ -997,6 +1037,957 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				return false;
 			}
 		}
+
+		/* gestures:pure */
+		/**
+		 * The five switches, in the order the card and the Host both store them.
+		 *
+		 * Absent means on: these gestures are how a phone reaches the chat list,
+		 * and a missing record must not take that away. Only an explicit `false`
+		 * turns one off.
+		 */
+		const GESTURE_FLAG_KEYS = ["edgeSwipe", "swipeAnywhere", "trackpadSwipe", "backInApp", "settingsSwipe"];
+
+		/** Copy for each switch: the label key, then the hint key. */
+		const GESTURE_TEXT = {
+			edgeSwipe: ["gesturesEdgeLabel", "gesturesEdgeHint"],
+			swipeAnywhere: ["gesturesAnywhereLabel", "gesturesAnywhereHint"],
+			trackpadSwipe: ["gesturesTrackpadLabel", "gesturesTrackpadHint"],
+			backInApp: ["gesturesBackLabel", "gesturesBackHint"],
+			settingsSwipe: ["gesturesSettingsLabel", "gesturesSettingsHint"],
+		};
+
+		/**
+		 * The live controller, so the Settings card can drop a listener the moment
+		 * its switch lands, without waiting for the page to reload.
+		 */
+		let gestureControls = null;
+
+		/**
+		 * Bumped when the card applies a save. A status read that was already in
+		 * flight must not put the old flags back on top of that save.
+		 */
+		let gestureEpoch = 0;
+
+		/**
+		 * How far from the left edge an iPhone Safari tab owns the swipe.
+		 *
+		 * That strip is the system's Back. Taking it would swallow the gesture
+		 * the trap in {@link installBackInApp} is meant to answer, so a touch
+		 * that starts there is left completely alone.
+		 */
+		const IOS_SYSTEM_EDGE_PX = 24;
+
+		/** Horizontal run and lead over the vertical one, shared with the edge swipe. */
+		const TOUCH_MIN_RUN_PX = 56;
+		const TOUCH_DIRECTION_RATIO = 1.6;
+
+		/**
+		 * Trackpad: pixel deltas only, summed for a quarter second. 80px of
+		 * horizontal travel, and at least twice the vertical, is one gesture;
+		 * the following 300ms of horizontal tail is inertia and must not become
+		 * a second one.
+		 */
+		const WHEEL_WINDOW_MS = 250;
+		const WHEEL_MIN_X = 80;
+		const WHEEL_AXIS_RATIO = 2;
+		const WHEEL_QUIET_MS = 300;
+
+		/**
+		 * Fill every switch, defaulting each one on.
+		 *
+		 * @param {object | null | undefined} input - a stored payload or a partial update.
+		 * @returns the five flags, each a boolean.
+		 */
+		function normalizeGestureFlags(input) {
+			const source = input != null && typeof input === "object" ? input : {};
+			const flags = {};
+			for (const key of GESTURE_FLAG_KEYS) flags[key] = source[key] !== false;
+			return flags;
+		}
+
+		/** @param {object} left @param {object} right */
+		function sameGestureFlags(left, right) {
+			return GESTURE_FLAG_KEYS.every((key) => left[key] === right[key]);
+		}
+
+		/**
+		 * Where one touch or wheel sample has got to.
+		 *
+		 * `pending` is still too short to judge — a tap that drifts a pixel is
+		 * not a gesture. `scroll` is a mostly vertical drag, which has to keep
+		 * scrolling the feed. A swipe leads the vertical run by {@link TOUCH_DIRECTION_RATIO}.
+		 * `right` is a finger moving right.
+		 *
+		 * @param {{ dx?: number, dy?: number, minRun?: number, ratio?: number }} sample
+		 * @returns {{ kind: "pending" | "scroll" | "swipe", direction?: "left" | "right" }}
+		 */
+		function classifyTouch(sample) {
+			const dx = Number(sample?.dx ?? 0);
+			const dy = Number(sample?.dy ?? 0);
+			const minRun = Number(sample?.minRun ?? TOUCH_MIN_RUN_PX);
+			const ratio = Number(sample?.ratio ?? TOUCH_DIRECTION_RATIO);
+			const adx = Math.abs(dx);
+			const ady = Math.abs(dy);
+			if (adx < minRun && ady < minRun) return { kind: "pending" };
+			// The same comparison the edge swipe uses: equal-to is still a scroll,
+			// so a diagonal flick does not open the list mid-read.
+			if (!(adx > ady * ratio)) return { kind: "scroll" };
+			return { kind: "swipe", direction: dx > 0 ? "right" : "left" };
+		}
+
+		/**
+		 * Fold one wheel sample into the trackpad gesture.
+		 *
+		 * Two fingers moving right under natural scrolling report a negative
+		 * `deltaX`; that direction opens the sidebar. `prevent` is true only
+		 * once the sample is part of a gesture that has already crossed the
+		 * line, so a vertical scroll of the feed is never cancelled and is not
+		 * held back waiting for a decision.
+		 *
+		 * @param {object | null} state - the accumulator returned last time.
+		 * @param {{ deltaX?: number, deltaY?: number, deltaMode?: number, ctrlKey?: boolean, time?: number }} sample
+		 * @returns {{ state: object | null, fire: { direction: "left" | "right" } | null, prevent: boolean }}
+		 */
+		function classifyWheel(state, sample) {
+			const time = Number(sample?.time ?? 0);
+			const deltaX = Number(sample?.deltaX ?? 0);
+			const deltaY = Number(sample?.deltaY ?? 0);
+			// Line and page modes are a mouse wheel, and ctrl is a pinch. Neither
+			// is a two-finger pan, and neither may cancel the scroll it belongs to.
+			if (Number(sample?.deltaMode) !== 0 || sample?.ctrlKey === true) {
+				if (state?.quietUntil && time < state.quietUntil) return { state, fire: null, prevent: false };
+				return { state: null, fire: null, prevent: false };
+			}
+			if (state?.quietUntil && time < state.quietUntil) {
+				const horizontal = deltaX !== 0 && Math.abs(deltaX) >= Math.abs(deltaY);
+				if (!horizontal) return { state, fire: null, prevent: false };
+				return {
+					state: { quietUntil: time + WHEEL_QUIET_MS, sumX: 0, sumY: 0, startedAt: time },
+					fire: null,
+					prevent: true,
+				};
+			}
+			let startedAt = state?.startedAt ?? time;
+			let sumX = state?.sumX ?? 0;
+			let sumY = state?.sumY ?? 0;
+			if (state == null || time - startedAt > WHEEL_WINDOW_MS) {
+				startedAt = time;
+				sumX = 0;
+				sumY = 0;
+			}
+			sumX += deltaX;
+			sumY += deltaY;
+			const absX = Math.abs(sumX);
+			const absY = Math.abs(sumY);
+			if (absX >= WHEEL_MIN_X && absX >= WHEEL_AXIS_RATIO * absY) {
+				return {
+					state: { quietUntil: time + WHEEL_QUIET_MS, sumX: 0, sumY: 0, startedAt: time },
+					fire: { direction: sumX < 0 ? "right" : "left" },
+					prevent: true,
+				};
+			}
+			return { state: { startedAt, sumX, sumY, quietUntil: 0 }, fire: null, prevent: false };
+		}
+
+		/** @param {object | null | undefined} node */
+		function parentOf(node) {
+			if (node == null) return null;
+			if (Object.prototype.hasOwnProperty.call(node, "parent")) return node.parent;
+			return node.parentElement ?? node.parentNode ?? null;
+		}
+
+		/**
+		 * A control that owns the gesture whatever the direction: typing, a
+		 * slider, an editable region, or an author who opted out with
+		 * `data-no-swipe`.
+		 *
+		 * @param {object | null | undefined} node
+		 */
+		function isGestureField(node) {
+			if (node == null || typeof node !== "object") return false;
+			if (node.noSwipe === true) return true;
+			if (typeof node.getAttribute === "function" && node.getAttribute("data-no-swipe") != null) return true;
+			if (node.isContentEditable === true) return true;
+			if (node.contentEditable === true || node.contentEditable === "true") return true;
+			const tag = String(node.tagName ?? node.tag ?? "").toLowerCase();
+			return tag === "input" || tag === "textarea" || tag === "select";
+		}
+
+		/**
+		 * Whether `node` can still scroll horizontally the way the finger is moving.
+		 *
+		 * A finger moving right reveals what is to the left, which needs a
+		 * `scrollLeft` above zero. A finger moving left needs room the other
+		 * way. At the edge in that direction the gesture is free to open the
+		 * list; in the middle of a code block it is not.
+		 *
+		 * @param {object} node
+		 * @param {"left" | "right" | undefined} direction
+		 */
+		function canScrollToward(node, direction) {
+			if (direction !== "left" && direction !== "right") return false;
+			const scrollWidth = Number(node.scrollWidth ?? 0);
+			const clientWidth = Number(node.clientWidth ?? 0);
+			if (!(scrollWidth > clientWidth + 1)) return false;
+			const overflow = node.overflowX ?? node.style?.overflowX;
+			if (overflow === "hidden" || overflow === "visible") return false;
+			const scrollLeft = Number(node.scrollLeft ?? 0);
+			const max = scrollWidth - clientWidth;
+			if (direction === "right") return scrollLeft > 0;
+			return scrollLeft < max - 1;
+		}
+
+		/**
+		 * The nearest ancestor (including the node itself) that should keep this
+		 * gesture: a field, or a horizontal scroller with room in `direction`.
+		 *
+		 * A missing direction only matches fields, which is what a touchstart
+		 * knows before the finger has moved.
+		 *
+		 * @param {object | null | undefined} node
+		 * @param {"left" | "right" | undefined} direction
+		 * @returns {object | null}
+		 */
+		function scrollableAncestor(node, direction) {
+			const seen = new Set();
+			for (let current = node; current != null; current = parentOf(current)) {
+				if (seen.has(current)) return null;
+				seen.add(current);
+				if (isGestureField(current)) return current;
+				if (canScrollToward(current, direction)) return current;
+			}
+			return null;
+		}
+
+		/**
+		 * Which shell this page is, from facts rather than from globals, so the
+		 * table below can be tested without a browser.
+		 *
+		 * Electron wins even if the window also looks standalone: the Desktop
+		 * window must keep the browser's own Back. Standalone is an installed
+		 * app. A coarse pointer narrower than the shell's 768px drawer breakpoint
+		 * is a phone tab. Everything else is a wide tab, where Back stays the
+		 * browser's.
+		 *
+		 * @param {{ userAgent?: string, directoryPicker?: boolean, displayModeStandalone?: boolean, navigatorStandalone?: boolean, pointerCoarse?: boolean, width?: number }} facts
+		 * @returns {"electron" | "standalone" | "tab-mobile" | "tab-wide"}
+		 */
+		function detectEnv(facts) {
+			const ua = String(facts?.userAgent ?? "");
+			if (/\bElectron\//.test(ua) || facts?.directoryPicker === true) return "electron";
+			if (facts?.displayModeStandalone === true || facts?.navigatorStandalone === true) return "standalone";
+			if (facts?.pointerCoarse === true && Number(facts?.width) < 768) return "tab-mobile";
+			return "tab-wide";
+		}
+
+		/**
+		 * An event the HTML spec treats as a user activation, and that we are
+		 * willing to arm Back from.
+		 *
+		 * `isTrusted` is required: the Escape we dispatch to close Settings is a
+		 * `keydown` too, and where `navigator.userActivation` is missing a mere
+		 * "not false" check would arm the trap on that synthetic key. Escape
+		 * itself is excluded even when trusted, so a real Escape that closed
+		 * Settings does not immediately re-arm. A touch `pointerdown` does not
+		 * activate, and is not treated as if it did; the `pointerup` and
+		 * `touchend` that follow it do.
+		 *
+		 * @param {object | null | undefined} event
+		 */
+		function isActivatingEvent(event) {
+			if (event == null || event.isTrusted !== true) return false;
+			const type = event.type;
+			if (type === "keydown") return event.key !== "Escape";
+			if (type === "mousedown" || type === "touchend" || type === "pointerup") return true;
+			if (type === "pointerdown") return event.pointerType === "mouse";
+			return false;
+		}
+
+		/**
+		 * Whether this event may push the one Back trap.
+		 *
+		 * No event — a `popstate` — never arms: pushing from inside `popstate`
+		 * is the case the browser drops, and the next Back would then leave the
+		 * app straight from the chat. A second arm while one is already up
+		 * would grow the stack. Electron and a wide tab are not our Back at all.
+		 *
+		 * `activationActive` is `navigator.userActivation.isActive` when that
+		 * API exists. `false` refuses the push. `undefined` (no API) falls
+		 * through to the event itself, which is why {@link isActivatingEvent}
+		 * has to be strict on its own.
+		 *
+		 * @param {{ env?: string, flagOn?: boolean, armed?: boolean, event?: object | null, activationActive?: boolean }} input
+		 */
+		function shouldArm(input) {
+			if (input?.flagOn !== true) return false;
+			if (input.env === "electron" || input.env === "tab-wide") return false;
+			if (input.armed === true) return false;
+			if (!isActivatingEvent(input.event)) return false;
+			if (input.activationActive === false) return false;
+			return true;
+		}
+
+		/**
+		 * What one Back does. First match wins, and the rows are written so that
+		 * exactly one of them matches any combination of the inputs.
+		 *
+		 * Row 0 is the environments where this component is not installed; the
+		 * row exists so a caller can ask anyway and be told to leave the browser
+		 * alone. Rows 6 and 7 both do nothing, and they stay distinct so a test
+		 * can see which one fired: 6 is "the wide sidebar is already open, let
+		 * the next Back leave", 7 is everything else (no conversation to return
+		 * to).
+		 *
+		 * @param {{ env?: string, settingsOpen?: boolean, layout?: string, drawerOpen?: boolean, screen?: string }} input
+		 * @returns {{ rule: number, action: string }}
+		 */
+		function decideBack(input) {
+			const env = input?.env;
+			const settings = input?.settingsOpen === true;
+			const layout = input?.layout;
+			const open = input?.drawerOpen === true;
+			const screen = input?.screen;
+			if (env === "electron" || env === "tab-wide") return { rule: 0, action: "browser" };
+			if (settings) return { rule: 1, action: "close-settings" };
+			if (layout === "narrow" && open) return { rule: 2, action: "close-drawer" };
+			if (layout === "narrow" && !open && screen === "chat") return { rule: 3, action: "open-drawer" };
+			if (layout === "narrow" && !open && screen === "other") return { rule: 4, action: "show-chat" };
+			if (layout === "wide" && !open && screen === "chat") return { rule: 5, action: "open-sidebar" };
+			if (layout === "wide" && open) return { rule: 6, action: "none" };
+			return { rule: 7, action: "none" };
+		}
+
+		/**
+		 * The section a horizontal gesture should select.
+		 *
+		 * `left` (a finger moving left) is the next section, `right` the
+		 * previous one. The ends do not wrap. No marked section is treated as
+		 * the first, which is the one a click can establish when the shell did
+		 * not set `aria-current`. An empty list does nothing.
+		 *
+		 * @param {Array<object> | null | undefined} buttons
+		 * @param {number} activeIndex - index of the `aria-current` button, or -1.
+		 * @param {"left" | "right" | "next" | "prev" | 1 | -1} dir
+		 * @returns {number} the index to activate, or -1 to do nothing.
+		 */
+		function nextSettingsSection(buttons, activeIndex, dir) {
+			if (!Array.isArray(buttons) || buttons.length === 0) return -1;
+			const forward = dir === "left" || dir === "next" || dir === 1;
+			const back = dir === "right" || dir === "prev" || dir === -1;
+			if (!forward && !back) return -1;
+			if (typeof activeIndex !== "number" || activeIndex < 0 || activeIndex >= buttons.length) return 0;
+			const next = activeIndex + (forward ? 1 : -1);
+			if (next < 0 || next >= buttons.length) return -1;
+			return next;
+		}
+
+		/**
+		 * Facts {@link detectEnv} needs, read off a view so a test can hand in
+		 * a fake window.
+		 *
+		 * The directory-picker bridge exists only on the Desktop window, which
+		 * is why it counts as Electron even when the user-agent string does not
+		 * say so.
+		 *
+		 * @param {object} view
+		 */
+		function readEnvFacts(view) {
+			const nav = view?.navigator ?? {};
+			const media = (query) => {
+				try {
+					if (typeof view?.matchMedia !== "function") return false;
+					return view.matchMedia(query)?.matches === true;
+				} catch {
+					return false;
+				}
+			};
+			return {
+				userAgent: String(nav.userAgent ?? ""),
+				directoryPicker: view?.window?.__DSH_DIRECTORY_PICKER__ != null,
+				displayModeStandalone: media("(display-mode: standalone)") || nav.standalone === true,
+				navigatorStandalone: nav.standalone === true,
+				pointerCoarse: media("(pointer: coarse)"),
+				width: Number(view?.window?.innerWidth ?? 0),
+				maxTouchPoints: Number(nav.maxTouchPoints ?? 0),
+			};
+		}
+
+		/**
+		 * iPhone/iPad Safari showing a normal tab, not an installed app and not
+		 * the Desktop window. Chrome on iOS carries `CriOS` and is not this.
+		 *
+		 * @param {object} facts - a {@link detectEnv} input, or the result of {@link readEnvFacts}.
+		 */
+		function isIosSafariTab(facts) {
+			const env = facts?.env ?? detectEnv(facts ?? {});
+			if (env === "electron" || env === "standalone") return false;
+			const ua = String(facts?.userAgent ?? "");
+			const iosDevice = /\b(iPhone|iPad|iPod)\b/.test(ua)
+				|| (/Macintosh/.test(ua) && Number(facts?.maxTouchPoints) > 1);
+			if (!iosDevice) return false;
+			if (/CriOS|FxiOS|EdgiOS|OPiOS/.test(ua)) return false;
+			return /Safari/.test(ua);
+		}
+
+		/** @param {object} facts @param {number} startX */
+		function leaveToSystemBack(facts, startX) {
+			if (!isIosSafariTab(facts)) return false;
+			return startX >= 0 && startX <= IOS_SYSTEM_EDGE_PX;
+		}
+
+		/**
+		 * The Settings dialog, found by role and attribute. A CSS-module class
+		 * would silently break on the next shell build; these two are the
+		 * contract the shell publishes for the modal.
+		 *
+		 * @param {Document | object | null | undefined} doc
+		 */
+		function settingsRoot(doc) {
+			if (doc == null || typeof doc.querySelector !== "function") return null;
+			return doc.querySelector('[role="dialog"][data-shortcut-modal="settings"]');
+		}
+
+		/** @param {object | null | undefined} button */
+		function buttonCurrent(button) {
+			if (button == null) return false;
+			if (button.ariaCurrent === true || button.ariaCurrent === "true") return true;
+			if (typeof button.getAttribute === "function") return button.getAttribute("aria-current") === "true";
+			return false;
+		}
+
+		/**
+		 * The section buttons, in DOM order, which is the shell's own order.
+		 * Only `nav button[type="button"]` inside the dialog — never a class.
+		 *
+		 * @param {Document | object | Array<object> | null | undefined} root
+		 */
+		function collectSettingsButtons(root) {
+			if (Array.isArray(root)) return root;
+			if (root == null) return [];
+			const dialog = typeof root.querySelector === "function"
+				? (root.querySelector('[role="dialog"][data-shortcut-modal="settings"]') ?? root)
+				: root;
+			const nav = typeof dialog?.querySelector === "function" ? dialog.querySelector("nav") : null;
+			const scope = nav ?? dialog;
+			if (scope == null || typeof scope.querySelectorAll !== "function") return [];
+			return [...scope.querySelectorAll('button[type="button"]')];
+		}
+
+		/**
+		 * Move one Settings section and click that button exactly once.
+		 *
+		 * The click is the same path a press on the button takes; there is no
+		 * public "select section" service to call instead.
+		 *
+		 * @param {Document | object | Array<object>} root
+		 * @param {"left" | "right"} dir
+		 * @returns {number} the index clicked, or -1.
+		 */
+		function applySettingsSwipe(root, dir) {
+			const buttons = collectSettingsButtons(root);
+			const active = buttons.findIndex((button) => buttonCurrent(button));
+			const index = nextSettingsSection(buttons, active, dir);
+			if (index < 0) return -1;
+			const button = buttons[index];
+			if (button != null && typeof button.click === "function") button.click();
+			return index;
+		}
+
+		/**
+		 * Ask the shell to close Settings.
+		 *
+		 * Escape is what the shell's modal layer listens for. It is dispatched,
+		 * not believed: if the dialog is still mounted afterwards, the mask
+		 * (the dialog element itself) is clicked, which is the shell's other
+		 * close path. The event is untrusted and is an Escape, so it cannot arm
+		 * the Back trap.
+		 *
+		 * @param {Document | object | null | undefined} doc
+		 */
+		function closeSettings(doc) {
+			const dialog = settingsRoot(doc);
+			if (dialog == null) return false;
+			if (typeof doc.dispatchEvent === "function") {
+				const ViewEvent = doc.defaultView?.KeyboardEvent ?? globalThis.KeyboardEvent;
+				const event = typeof ViewEvent === "function"
+					? new ViewEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+					: { type: "keydown", key: "Escape", isTrusted: false, bubbles: true };
+				doc.dispatchEvent(event);
+			}
+			if (settingsRoot(doc) != null && typeof dialog.click === "function") dialog.click();
+			return true;
+		}
+
+		/** @param {object} target @param {string} type @param {Function} fn @param {object | boolean | undefined} options */
+		function listen(target, type, fn, options) {
+			target.addEventListener(type, fn, options);
+			return () => { target.removeEventListener(type, fn, options); };
+		}
+
+		/**
+		 * `overscroll-behavior-x: none` on the document, so a trackpad swipe
+		 * that we recognised does not also navigate the browser backwards.
+		 * Removed with the flag: a switched-off gesture must not leave a style
+		 * behind.
+		 *
+		 * @param {object} view
+		 * @param {boolean} on
+		 */
+		function setOverscroll(view, on) {
+			const doc = view?.document;
+			if (doc == null) return;
+			for (const el of [doc.documentElement, doc.body]) {
+				if (el == null || el.style == null || typeof el.style.setProperty !== "function") continue;
+				if (on) el.style.setProperty("overscroll-behavior-x", "none");
+				else el.style.removeProperty("overscroll-behavior-x");
+			}
+		}
+
+		/** @param {object | undefined} host */
+		function resolveView(host) {
+			if (host != null && host.window != null) {
+				const win = host.window;
+				return {
+					window: win,
+					document: host.document ?? win.document,
+					history: host.history ?? win.history,
+					navigator: host.navigator ?? win.navigator ?? {},
+					location: host.location ?? win.location,
+					matchMedia: host.matchMedia ?? (typeof win.matchMedia === "function" ? win.matchMedia.bind(win) : undefined),
+					getSelection: host.getSelection ?? (typeof win.getSelection === "function" ? win.getSelection.bind(win) : undefined),
+					backState: host.backState,
+				};
+			}
+			return {
+				window,
+				document,
+				history,
+				navigator,
+				location,
+				matchMedia: typeof window.matchMedia === "function" ? window.matchMedia.bind(window) : undefined,
+				getSelection: typeof window.getSelection === "function" ? window.getSelection.bind(window) : undefined,
+				backState: undefined,
+			};
+		}
+
+		/** @param {object} ctx */
+		function toggleSidebar(ctx) {
+			let service;
+			try {
+				service = ctx.get("layout");
+			} catch {
+				return false;
+			}
+			if (service !== undefined && typeof service.toggleSidebar === "function") {
+				service.toggleSidebar();
+				return true;
+			}
+			return false;
+		}
+
+		/** @param {object} ctx */
+		function showConversation(ctx) {
+			let service;
+			try {
+				service = ctx.get("layout");
+			} catch {
+				return;
+			}
+			if (service !== undefined && typeof service.selectPanel === "function") service.selectPanel(null);
+		}
+
+		/**
+		 * Whether the sidebar column is shut, from the attributes the shell
+		 * publishes. `undefined` means this layout did not say — the narrow
+		 * drawer is `[data-sidebar-drawer]`, and a wide column that carries
+		 * `[data-sidebar]` uses the same collapsed flag. Guessing would toggle
+		 * the wrong way, so a missing signal is not a shut column and not an
+		 * open one.
+		 *
+		 * @param {Document | object | null | undefined} doc
+		 * @returns {boolean | undefined}
+		 */
+		function sidebarShut(doc) {
+			if (doc == null || typeof doc.querySelector !== "function") return undefined;
+			const drawer = doc.querySelector("[data-sidebar-drawer]");
+			if (drawer !== null) return drawer.hasAttribute("data-sidebar-collapsed");
+			const column = doc.querySelector("[data-sidebar]");
+			if (column !== null) return column.hasAttribute("data-sidebar-collapsed");
+			return undefined;
+		}
+
+		/**
+		 * A right swipe opens a shut column; a left swipe closes an open one.
+		 * The opposite direction is not a toggle, or one swipe would undo itself
+		 * the moment the finger came back.
+		 *
+		 * @param {Document | object} doc
+		 * @param {"left" | "right"} direction
+		 */
+		function menuSwipeWanted(doc, direction) {
+			const shut = sidebarShut(doc);
+			if (shut === true) return direction === "right";
+			if (shut === false) return direction === "left";
+			return false;
+		}
+
+		/**
+		 * What the center of the window is showing, as {@link decideBack} asks
+		 * for it. The shell does not publish a screen id. A selected panel that
+		 * is not the conversation is `other` (Back returns to the chat). A
+		 * conversation surface, or the phone drawer with nothing else in front
+		 * of it, is `chat` — Back from a chat has to open the list, and calling
+		 * that `none` would swallow the press.
+		 *
+		 * @param {Document | object | null | undefined} doc
+		 * @returns {"chat" | "other" | "none"}
+		 */
+		function readScreen(doc) {
+			if (doc == null || typeof doc.querySelector !== "function") return "none";
+			const panel = doc.querySelector("[data-layout-panel]");
+			if (panel !== null) {
+				const id = String(panel.getAttribute?.("data-layout-panel") ?? "");
+				if (id === "" || id === "chat" || id === "conversation") return "chat";
+				return "other";
+			}
+			if (doc.querySelector("[data-session-view], [data-chat]") !== null) return "chat";
+			if (doc.querySelector("[data-sidebar-drawer]") !== null) return "chat";
+			if (doc.querySelector("main") !== null) return "chat";
+			return "none";
+		}
+
+		/** @param {object} view */
+		function readGestureState(view) {
+			if (typeof view.backState === "function") return view.backState();
+			const width = Number(view.window?.innerWidth ?? 0);
+			const shut = sidebarShut(view.document);
+			return {
+				settingsOpen: settingsRoot(view.document) != null,
+				layout: width < 768 ? "narrow" : "wide",
+				drawerOpen: shut === false,
+				screen: readScreen(view.document),
+			};
+		}
+
+		/** @param {object} ctx @param {object} view @param {{ action?: string }} decision */
+		function performBack(ctx, view, decision) {
+			const action = decision?.action;
+			if (action === "close-settings") closeSettings(view.document);
+			else if (action === "close-drawer" || action === "open-drawer" || action === "open-sidebar") toggleSidebar(ctx);
+			else if (action === "show-chat") showConversation(ctx);
+		}
+
+		/** @param {object} view */
+		function textIsSelected(view) {
+			let selection;
+			try {
+				selection = typeof view.getSelection === "function" ? view.getSelection() : undefined;
+			} catch {
+				return false;
+			}
+			if (selection == null || selection.isCollapsed !== false) return false;
+			if (typeof selection.toString === "function") return selection.toString() !== "";
+			return Number(selection.rangeCount) > 0;
+		}
+
+		/** @param {object} view */
+		function activationOf(view) {
+			const box = view.navigator?.userActivation;
+			if (box == null) return undefined;
+			return box.isActive;
+		}
+
+		/**
+		 * A right swipe anywhere on the screen opens the list; a left swipe
+		 * closes it. The edge-only flag does not use this — it keeps
+		 * {@link installDrawerSwipe} unchanged.
+		 *
+		 * While Settings is open the swipe belongs to the sections, not to the
+		 * list, even if the section flag is off: the list is underneath the
+		 * dialog and opening it would be invisible.
+		 *
+		 * @param {object} ctx
+		 * @param {object} view
+		 */
+		function installMenuTouch(ctx, view) {
+			const win = view.window;
+			let startX = 0;
+			let startY = 0;
+			let tracking = false;
+			let decided = false;
+			let origin = null;
+			const reset = () => {
+				tracking = false;
+				decided = false;
+				origin = null;
+			};
+			const onStart = (event) => {
+				if (event.touches == null || event.touches.length !== 1) return reset();
+				if (settingsRoot(view.document) != null) return reset();
+				const touch = event.touches[0];
+				if (leaveToSystemBack(readEnvFacts(view), touch.clientX)) return reset();
+				if (textIsSelected(view)) return reset();
+				origin = event.target ?? touch.target ?? null;
+				if (scrollableAncestor(origin, undefined) != null) return reset();
+				tracking = true;
+				startX = touch.clientX;
+				startY = touch.clientY;
+			};
+			const onMove = (event) => {
+				if (!tracking || decided) return;
+				const touch = event.touches?.[0];
+				if (touch == null) return reset();
+				const verdict = classifyTouch({ dx: touch.clientX - startX, dy: touch.clientY - startY });
+				if (verdict.kind === "pending") return;
+				decided = true;
+				if (verdict.kind !== "swipe") return reset();
+				if (settingsRoot(view.document) != null) return reset();
+				if (scrollableAncestor(origin, verdict.direction) != null) return reset();
+				if (menuSwipeWanted(view.document, verdict.direction)) toggleSidebar(ctx);
+				reset();
+			};
+			const passive = { passive: true };
+			const stops = [
+				listen(win, "touchstart", onStart, passive),
+				listen(win, "touchmove", onMove, passive),
+				listen(win, "touchcancel", reset, passive),
+				listen(win, "touchend", reset, passive),
+			];
+			return () => { for (const stop of stops) stop(); };
+		}
+
+		/**
+		 * Two-finger trackpad swipe. The listener is non-passive only so a
+		 * recognised gesture can call `preventDefault`; until that moment it
+		 * does not, which is what keeps a vertical scroll of the feed moving.
+		 *
+		 * @param {object} ctx
+		 * @param {object} view
+		 */
+		function installMenuWheel(ctx, view) {
+			const win = view.window;
+			let wheelState = null;
+			const onWheel = (event) => {
+				if (settingsRoot(view.document) != null) {
+					wheelState = null;
+					return;
+				}
+				const deltaX = Number(event.deltaX) || 0;
+				const hint = deltaX < 0 ? "right" : deltaX > 0 ? "left" : undefined;
+				const target = event.target ?? null;
+				if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+					wheelState = null;
+					return;
+				}
+				if (scrollableAncestor(target, undefined) != null) {
+					wheelState = null;
+					return;
+				}
+				const result = classifyWheel(wheelState, {
+					deltaX,
+					deltaY: Number(event.deltaY) || 0,
+					deltaMode: event.deltaMode,
+					ctrlKey: event.ctrlKey === true,
+					time: typeof event.timeStamp === "number" ? event.timeStamp : Date.now(),
+				});
+				wheelState = result.state;
+				if (result.prevent === true && typeof event.preventDefault === "function") event.preventDefault();
+				if (result.fire != null && menuSwipeWanted(view.document, result.fire.direction)) toggleSidebar(ctx);
+			};
+			return listen(win, "wheel", onWheel, { passive: false });
+		}
+
+		/**
+		 * Section swipes inside the open Settings dialog. The same classifiers
+		 * as the list gesture, and the same quiet window, so one flick moves
+		 * one section. An empty button list — the shell changed its markup —
+		 * does nothing rather than guessing.
+		 *
+		 * @param {object} view
+		 */
+		function installSettingsGestures(view) {
+			const win = view.window;
+			let startX = 0;
+			let startY = 0;
+			let tracking = false;
+			let decided = false;
+			let origin = null;
+			let wheelState = null;
+			const reset = () => {
+				tracking = false;
+				decided = false;
+				origin = null;
+			};
+			const onStart = (event) => {
+				if (settingsRoot(view.document) == null) return reset();
+				if (event.touches == null || event.touches.length !== 1) return reset();
+				const touch = event.touches[0];
+				if (leaveToSystemBack(readEnvFacts(view), touch.clientX)) return reset();
+				origin = event.target ?? touch.target ?? null;
+				if (scrollableAncestor(origin, undefined) != null) return reset();
+				tracking = true;
+				startX = touch.clientX;
+				startY = touch.clientY;
+			};
+			const onMove = (event) => {
+				if (!tracking || decided) return;
+				if (settingsRoot(view.document) == null) return reset();
+				const touch = event.touches?.[0];
+				if (touch == null) return reset();
+				const verdict = classifyTouch({ dx: touch.clientX - startX, dy: touch.clientY - startY });
+				if (verdict.kind === "pending") return;
+				decided = true;
+				if (verdict.kind === "swipe" && scrollableAncestor(origin, verdict.direction) == null) {
+					applySettingsSwipe(view.document, verdict.direction);
+				}
+				reset();
+			};
+			const onWheel = (event) => {
+				if (settingsRoot(view.document) == null) {
+					wheelState = null;
+					return;
+				}
+				const deltaX = Number(event.deltaX) || 0;
+				const hint = deltaX < 0 ? "right" : deltaX > 0 ? "left" : undefined;
+				const target = event.target ?? null;
+				if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+					wheelState = null;
+					return;
+				}
+				if (scrollableAncestor(target, undefined) != null) {
+					wheelState = null;
+					return;
+				}
+				const result = classifyWheel(wheelState, {
+					deltaX,
+					deltaY: Number(event.deltaY) || 0,
+					deltaMode: event.deltaMode,
+					ctrlKey: event.ctrlKey === true,
+					time: typeof event.timeStamp === "number" ? event.timeStamp : Date.now(),
+				});
+				wheelState = result.state;
+				if (result.prevent === true && typeof event.preventDefault === "function") event.preventDefault();
+				if (result.fire != null) applySettingsSwipe(view.document, result.fire.direction);
+			};
+			const passive = { passive: true };
+			const stops = [
+				listen(win, "touchstart", onStart, passive),
+				listen(win, "touchmove", onMove, passive),
+				listen(win, "touchcancel", reset, passive),
+				listen(win, "touchend", reset, passive),
+				listen(win, "wheel", onWheel, { passive: false }),
+			];
+			return () => { for (const stop of stops) stop(); };
+		}
+
+		/**
+		 * The in-app Back trap. Installed only for an installed app or a phone
+		 * tab: Electron and a wide tab keep the browser's Back, because taking
+		 * it there would trap a desktop user inside the page.
+		 *
+		 * The stack is `[base]` or `[base, trap]`. The trap is one `pushState`
+		 * of `{ ma: "trap" }` at the current URL, so the address bar and any
+		 * query string do not change. It is armed only from an activating
+		 * event, and `popstate` never pushes — it only runs {@link decideBack}
+		 * and leaves the trap down until the next activation.
+		 *
+		 * A page that loads with the trap already in `history.state` is treated
+		 * as armed: the entry under it is the base, and pushing another would
+		 * stack two traps.
+		 *
+		 * @param {object} ctx
+		 * @param {object} view
+		 */
+		function installBackInApp(ctx, view) {
+			const env = detectEnv(readEnvFacts(view));
+			if (env === "electron" || env === "tab-wide") return () => {};
+			const history = view.history;
+			let armed = history?.state?.ma === "trap";
+			const onActivate = (event) => {
+				if (!shouldArm({ env, flagOn: true, armed, event, activationActive: activationOf(view) })) return;
+				try {
+					history.pushState({ ma: "trap" }, "", view.location?.href ?? "");
+					armed = true;
+				} catch {
+					// The browser refused the entry. Leaving it down is safer
+					// than believing we trapped a Back we did not.
+					armed = false;
+				}
+			};
+			const onPop = () => {
+				armed = false;
+				performBack(ctx, view, decideBack({ env, ...readGestureState(view) }));
+			};
+			const win = view.window;
+			const capture = { capture: true, passive: true };
+			const stops = [
+				listen(win, "keydown", onActivate, capture),
+				listen(win, "mousedown", onActivate, capture),
+				listen(win, "pointerup", onActivate, capture),
+				listen(win, "touchend", onActivate, capture),
+				listen(win, "pointerdown", onActivate, capture),
+				listen(win, "popstate", onPop),
+			];
+			return () => { for (const stop of stops) stop(); };
+		}
+
+		/**
+		 * Install the gesture component and return a handle whose `update`
+		 * swaps listeners when a flag changes and whose `stop` removes every
+		 * one of them.
+		 *
+		 * `edgeSwipe` without `swipeAnywhere` delegates to {@link installDrawerSwipe},
+		 * which is the gesture the phone already had, unchanged. With
+		 * `swipeAnywhere` the wider gesture covers the edge too (except the
+		 * iOS system strip), so the old listener is not added beside it — two
+		 * toggles on one swipe would cancel.
+		 *
+		 * @param {object} ctx - browser plugin context.
+		 * @param {object | undefined} flags - stored switches; omitted means all on.
+		 * @param {object | undefined} host - a fake view for tests. The page omits it.
+		 * @returns {{ update: (flags: object) => void, stop: () => void }}
+		 */
+		function installNavigationGestures(ctx, flags, host) {
+			const view = resolveView(host);
+			let current = normalizeGestureFlags(flags);
+			let stops = [];
+			const apply = () => {
+				for (const stop of stops) stop();
+				stops = [];
+				setOverscroll(view, false);
+				if (current.edgeSwipe === true && current.swipeAnywhere !== true) {
+					const edge = installDrawerSwipe(ctx);
+					if (typeof edge === "function") stops.push(edge);
+				} else if (current.swipeAnywhere === true) {
+					stops.push(installMenuTouch(ctx, view));
+				}
+				if (current.trackpadSwipe === true) {
+					stops.push(installMenuWheel(ctx, view));
+					setOverscroll(view, true);
+				}
+				if (current.backInApp === true) stops.push(installBackInApp(ctx, view));
+				if (current.settingsSwipe === true) stops.push(installSettingsGestures(view));
+			};
+			apply();
+			const handle = {
+				update(next) {
+					const normalized = normalizeGestureFlags(next);
+					if (sameGestureFlags(normalized, current)) return;
+					current = normalized;
+					apply();
+				},
+				stop() {
+					for (const stop of stops) stop();
+					stops = [];
+					setOverscroll(view, false);
+					if (gestureControls === handle) gestureControls = null;
+				},
+			};
+			gestureControls = handle;
+			return handle;
+		}
+		/* gestures:pure-end */
 
 		/** A finished subagent turn is not the answer the user is waiting for. */
 		function isSideTurn(row) {
@@ -1909,6 +2900,82 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			]);
 		}
 
+		/**
+		 * The five gesture switches. Drawn like the mirror row — a dot, the state
+		 * in words, one button that names the next action — because a phone has
+		 * to read both states without remembering what a switch position means.
+		 *
+		 * The card sits beside the mirror rather than inside it: the gestures
+		 * belong to the page, and a workspace with no bot still has a chat list
+		 * to open. A save updates the live listeners itself, so the thumb that
+		 * pressed the button does not have to reload the page to feel the change.
+		 */
+		function GesturesCard({ t, gestures, onSaved }) {
+			const stored = normalizeGestureFlags(gestures);
+			const signature = GESTURE_FLAG_KEYS.map((key) => (stored[key] ? "1" : "0")).join("");
+			const [pending, setPending] = React.useState(null);
+			const [phase, setPhase] = React.useState("idle");
+			const [notice, setNotice] = React.useState(null);
+			const alive = React.useRef(true);
+			React.useEffect(() => () => { alive.current = false; }, []);
+			// A reload that brings the stored value back drops the optimistic copy,
+			// so the card cannot keep showing a flag the Host refused.
+			React.useEffect(() => { setPending(null); }, [signature]);
+			const current = pending ?? stored;
+
+			const toggle = async (key) => {
+				const wanted = current[key] !== true;
+				setPhase(key);
+				setNotice(null);
+				try {
+					const answer = await postJson(GESTURES_ROUTE, { action: "gestures", flag: key, value: wanted });
+					if (!alive.current) return;
+					if (answer.ok === true) {
+						const next = normalizeGestureFlags(answer.gestures ?? { ...current, [key]: wanted });
+						gestureEpoch += 1;
+						setPending(next);
+						gestureControls?.update(next);
+						onSaved?.();
+					} else {
+						const message = typeof answer.message === "string" ? answer.message : "";
+						setNotice(message !== "" ? message : t("gesturesFailed"));
+					}
+				} catch (error) {
+					if (!alive.current) return;
+					setNotice(`${t("gesturesFailed")}: ${error instanceof Error ? error.message : String(error)}`);
+				}
+				setPhase("idle");
+			};
+
+			const rows = GESTURE_FLAG_KEYS.map((key) => {
+				const on = current[key] === true;
+				const [labelKey, hintKey] = GESTURE_TEXT[key];
+				return h("div", { className: "ma_field", key }, [
+					h("span", { className: "ma_label", key: "label" }, t(labelKey)),
+					h("div", { className: "ma_status", key: "status" }, [
+						h("span", { className: "ma_dot", "data-state": on ? "serving" : undefined, key: "dot" }),
+						h("span", { key: "text" }, on ? t("gesturesOn") : t("gesturesOff")),
+					]),
+					h("p", { className: "ma_hint", key: "hint" }, t(hintKey)),
+					h("div", { className: "ma_row", key: "control" }, h("button", {
+						type: "button",
+						className: "ma_button",
+						"data-gesture": key,
+						disabled: phase !== "idle",
+						onClick: () => { void toggle(key); },
+					}, on ? t("gesturesDisable") : t("gesturesEnable"))),
+				]);
+			});
+			if (notice !== null) {
+				rows.push(h("p", { className: "ma_error", key: "notice", role: "status" }, notice));
+			}
+			return h("div", { className: "ma_card" }, [
+				h("p", { className: "ma_label", key: "title" }, t("gesturesTitle")),
+				h("p", { className: "ma_intro", key: "intro" }, t("gesturesIntro")),
+				...rows,
+			]);
+		}
+
 		/** The Settings page itself. */
 		function MobileAccessSection({ t }) {
 			const [status, setStatus] = React.useState({ phase: "loading" });
@@ -2033,6 +3100,12 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				h("h2", { className: "ma_heading", key: "title" }, t("title")),
 				h("p", { className: "ma_intro", key: "intro" }, t("intro")),
 				...cards,
+				h(GesturesCard, {
+					t,
+					key: "gestures",
+					gestures: body?.gestures,
+					onSaved: () => { void load(false); },
+				}),
 				h(NotificationCard, { t, key: "notifications", push: body?.push }),
 			]);
 		}
@@ -2281,8 +3354,26 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 
 			// The phone's drawer is the shell's, but nothing in the shell opens it by
 			// gesture: below 768 px the sidebar is a modal panel behind a mask, and a
-			// thumb finds an edge swipe long before it finds a toolbar button.
-			ctx.effect(() => installDrawerSwipe(ctx), "mobile-access: drawer swipe");
+			// thumb finds an edge swipe long before it finds a toolbar button. The
+			// same effect now owns the wider swipes and the in-app Back; each flag
+			// removes its own listeners, and the edge-only flag keeps the original
+			// swipe. Flags start on — that is the default — and a later status read
+			// corrects them if the Host has stored something else.
+			ctx.effect(() => {
+				const handle = installNavigationGestures(ctx);
+				let stale = false;
+				const epoch = gestureEpoch;
+				void readStatus(false).then((body) => {
+					if (stale || epoch !== gestureEpoch) return;
+					handle.update(body?.gestures);
+				}).catch(() => {
+					// A status read that fails leaves the defaults, which are on.
+				});
+				return () => {
+					stale = true;
+					handle.stop();
+				};
+			}, "mobile-access: drawer swipe");
 
 			// Coming back to a page that was away is when a dead socket has to be
 			// replaced, and going through the normal backoff would keep the app on

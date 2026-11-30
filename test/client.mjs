@@ -756,4 +756,41 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   assert.match(host, /echo: await readTelegramEcho\(ctx\.credentials\)/, 'the status route should report the stored grant')
 }
 
+// The gesture switches are one list on both sides. A key the card can toggle
+// and the Host does not store — or the reverse — would be a switch that lies.
+{
+  const keysOf = (source) => {
+    const match = source.match(/GESTURE_FLAG_KEYS = \[([^\]]+)\]/)
+    assert.ok(match, 'the gesture flags should be one list')
+    return match[1].split(',').map((part) => part.trim().replace(/^['"]|['"]$/g, ''))
+  }
+  const keys = ['edgeSwipe', 'swipeAnywhere', 'trackpadSwipe', 'backInApp', 'settingsSwipe']
+  assert.deepEqual(keysOf(client), keys, 'the card lists every gesture switch')
+  assert.deepEqual(keysOf(host), keys, 'the Host stores the same switches, in the same order')
+  assert.match(host, /mobile-access\/ui-gestures/, 'the switches live on their own record')
+  assert.match(host, /gestures: await readGestureFlags\(ctx\.credentials\)/, 'the status route reports them')
+  assert.match(host, /action !== 'gestures'/, 'the save route answers only this action')
+  assert.match(client, /action: "gestures"/, 'the card posts that action')
+  assert.match(client, /installNavigationGestures\(ctx\)/, 'the page installs the gesture component')
+  assert.match(client, /"mobile-access: drawer swipe"/, 'and keeps it on the effect the edge swipe already had')
+  // Settings sections are found by role and attribute. A CSS-module class would
+  // go stale on the next shell build and the gesture would silently do nothing.
+  assert.match(client, /\[role="dialog"\]\[data-shortcut-modal="settings"\]/)
+  assert.match(client, /button\[type="button"\]/)
+  assert.match(client, /aria-current/)
+  for (const table of [
+    client.slice(client.indexOf('const en = {'), client.indexOf('const ru = {')),
+    client.slice(client.indexOf('const ru = {')),
+  ]) {
+    for (const key of [
+      'gesturesTitle', 'gesturesIntro', 'gesturesOn', 'gesturesOff', 'gesturesEnable', 'gesturesDisable', 'gesturesFailed',
+      'gesturesEdgeLabel', 'gesturesEdgeHint', 'gesturesAnywhereLabel', 'gesturesAnywhereHint',
+      'gesturesTrackpadLabel', 'gesturesTrackpadHint', 'gesturesBackLabel', 'gesturesBackHint',
+      'gesturesSettingsLabel', 'gesturesSettingsHint',
+    ]) {
+      assert.equal((table.match(new RegExp(`\\b${key}:`, 'g')) ?? []).length, 1, `each dictionary names ${key} once`)
+    }
+  }
+}
+
 console.log(`client: ${states.length} host states, ${verdicts.length} check verdicts — OK`)
