@@ -1318,6 +1318,20 @@ export class TelegramBot {
   }
 
   /**
+   * The permission mode of one Session, in the sender's words.
+   *
+   * @param sessionId - Session to read.
+   * @param messages - the sender's table.
+   * @returns one line for a confirmation or status reply.
+   */
+  async accessModeLine (sessionId, messages) {
+    const currentValue = await this.currentPermission(sessionId)
+    if (currentValue === undefined) return messages.headerUnknown
+    if (currentValue === 'custom') return messages.accessCustom
+    return presetLabel(currentValue, undefined, messages)
+  }
+
+  /**
    * Switch one Session to a named preset, waking a cold Session when needed.
    *
    * The write is {@link PermissionPresetService.setPreset} on
@@ -1374,7 +1388,12 @@ export class TelegramBot {
       const label = actual === 'custom'
         ? messages.accessCustom
         : presetLabel(actual, undefined, messages)
-      return { ok: true, text: `${messages.accessSet}: ${label}` }
+      if (actual === preset) return { ok: true, text: `${messages.accessSet}: ${label}` }
+      const requested = presetLabel(preset, undefined, messages)
+      return {
+        ok: true,
+        text: messages.accessStill.replace('{actual}', label).replace('{requested}', requested),
+      }
     } catch (cause) {
       const line = firstLine(cause)
       return {
@@ -1420,8 +1439,13 @@ export class TelegramBot {
       return
     }
     if (index === '1') {
+      const sessionId = this.bindings.get(update.chatId)
+      const mode = sessionId === undefined
+        ? messages.headerUnknown
+        : await this.accessModeLine(sessionId, messages)
+      const text = messages.accessCancelled.replace('{mode}', mode)
       await this.answerCall(update.callbackId, undefined)
-      await this.editPlain(update.chatId, update.messageId, messages.accessConfirmAsk, null)
+      await this.editPlain(update.chatId, update.messageId, text, null)
       return
     }
     if (index !== '0' || typeof menu.preset !== 'string') {
@@ -2889,11 +2913,18 @@ async function within (work, ms) {
 /**
  * Whether a Host error is the permission preset refusal for a cold Session.
  *
+ * Thrown from `PermissionPresetService.callSession` as
+ * `RemoteError('gateway/bad-request', 'permission: no live session "…", …)`
+ * (`packages/interaction/permission-presets/src/index.ts:367`).
+ *
  * @param cause - thrown by `permissionPresets.setPreset`.
  * @returns true when the Session must be resumed first.
  */
 function isNoLiveSessionError (cause) {
-  return firstLine(cause).toLowerCase().includes('no live session')
+  const line = firstLine(cause).toLowerCase()
+  const code = typeof cause?.code === 'string' ? cause.code : ''
+  if (code === 'gateway/bad-request' && line.includes('permission: no live session')) return true
+  return line.includes('no live session')
 }
 
 /**

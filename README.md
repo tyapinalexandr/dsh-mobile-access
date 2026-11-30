@@ -575,8 +575,11 @@ menu is sent to Telegram again; an update that finds the same set does not call
 `/access` and the **Access** row at the bottom of `/model` appear only while
 `permissionPresets` is composed. The bot looks it up with `ctx.get` and reads
 `catalog().options` in catalog order; the tick follows the bound Session's
-`permissions.currentValue` projection. **Full access** asks for confirmation
-before `setPreset` runs. On a cold Session the bot wakes it with
+`permissions.currentValue` projection. **Full access** asks for confirmation before `setPreset` runs; **Cancel** leaves
+the message as “Cancelled. Permission mode: …” with the current mode and drops
+the buttons. If `setPreset` reports a different `currentValue` than requested,
+the answer says which mode stayed in effect and what was requested. On a cold
+Session the bot wakes it with
 `sessionController.selectModel` using the current `modelSelection.next` and
 retries `setPreset` once; if that still fails, the Host's error is shown with a
 hint that the chat must be active. Host refusals (for example when `auto` is not
