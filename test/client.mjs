@@ -771,6 +771,8 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   assert.match(host, /gestures: await readGestureFlags\(ctx\.credentials\)/, 'the status route reports them')
   assert.match(host, /action !== 'gestures'/, 'the save route answers only this action')
   assert.match(client, /action: "gestures"/, 'the card posts that action')
+  assert.match(client, /function readStoredGestures\(/, 'startup reads the switches on their own route')
+  assert.match(host, /methods: \['GET', 'POST'\]/, 'that route answers a GET of the flags as well as the save')
   assert.match(client, /installNavigationGestures\(ctx\)/, 'the page installs the gesture component')
   assert.match(client, /"mobile-access: drawer swipe"/, 'and keeps it on the effect the edge swipe already had')
   // Settings sections are found by role and attribute. A CSS-module class would

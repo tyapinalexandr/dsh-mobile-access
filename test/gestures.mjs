@@ -21,13 +21,13 @@ const api = new Function(`${client.slice(drawerStart, drawerEnd)}\n${client.slic
 return {
   classifyTouch, classifyWheel, scrollableAncestor, detectEnv, decideBack, shouldArm,
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
-  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS,
+  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut, readScreen,
 };`)()
 
 const {
   classifyTouch, classifyWheel, scrollableAncestor, detectEnv, decideBack, shouldArm,
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
-  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS,
+  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut, readScreen,
 } = api
 
 const FLAGS = ['edgeSwipe', 'swipeAnywhere', 'trackpadSwipe', 'backInApp', 'settingsSwipe']
@@ -124,6 +124,16 @@ assert.deepEqual(classifyTouch({ dx: 80, dy: 0 }), { kind: 'swipe', direction: '
   assert.equal(scrollableAncestor(atRightEdge, 'left'), null, 'a left swipe at the right edge is free')
   const hidden = { scrollWidth: 800, clientWidth: 200, scrollLeft: 40, overflowX: 'hidden', parent: null }
   assert.equal(scrollableAncestor(hidden, 'right'), null, 'overflow hidden is not a scroller')
+  const visible = {
+    scrollWidth: 800, clientWidth: 200, scrollLeft: 40, parent: null,
+    ownerDocument: { defaultView: { getComputedStyle: () => ({ overflowX: 'visible' }) } },
+  }
+  assert.equal(scrollableAncestor(visible, 'left'), null, 'an overflowing overflow:visible ancestor is not a veto')
+  const computed = {
+    scrollWidth: 800, clientWidth: 200, scrollLeft: 40, parent: null, style: { overflowX: '' },
+    ownerDocument: { defaultView: { getComputedStyle: () => ({ overflowX: 'auto' }) } },
+  }
+  assert.equal(scrollableAncestor(computed, 'left'), computed, 'computed overflow-x:auto is a scroller even with no inline style')
   const child = { parent: block }
   assert.equal(scrollableAncestor(child, 'right'), block, 'a child of a scroller counts as the scroller')
   const plain = { parent: { parent: null } }
@@ -426,11 +436,33 @@ function flagsWith (key) {
   return Object.fromEntries(FLAGS.map((name) => [name, name === key]))
 }
 
-function drawer (collapsed) {
-  return {
-    collapsed,
-    hasAttribute (name) { return name === 'data-sidebar-collapsed' && this.collapsed === true },
+/**
+ * The AppFrame markup from DSH 0.2.3-alpha.2: one frame, `data-sidebar-collapsed`
+ * only while shut, `data-sidebar-drawer` only on a phone, `data-rightbar-col`
+ * always, `data-global-panel` only for a non-conversation panel. There is no
+ * `data-sidebar` attribute.
+ */
+function makeShell (options = {}) {
+  const frame = {
+    collapsed: options.collapsed === true,
+    drawer: options.drawer !== false,
+    globalPanel: options.globalPanel === true,
+    hasAttribute (name) {
+      if (name === 'data-sidebar-collapsed') return this.collapsed === true
+      if (name === 'data-sidebar-drawer') return this.drawer === true
+      return false
+    },
   }
+  const rightbar = { parent: frame }
+  frame.query = (sel) => {
+    if (sel === '[data-sidebar-collapsed]') return frame.collapsed ? frame : null
+    if (sel === '[data-sidebar-drawer]') return frame.drawer ? frame : null
+    if (sel === '[data-rightbar-col]') return rightbar
+    if (sel === '[data-global-panel]') return frame.globalPanel ? { parent: frame } : null
+    if (sel === '[data-sidebar]') return null
+    return null
+  }
+  return frame
 }
 
 function touch (x, y, target) {
@@ -492,11 +524,11 @@ for (const key of FLAGS) {
 // had: only the left strip opens a shut drawer, and a scroller under that
 // strip does not get a veto it never had.
 {
-  const frame = drawer(true)
+  const frame = makeShell({ collapsed: true, drawer: true })
   const block = { scrollWidth: 900, clientWidth: 100, scrollLeft: 50, overflowX: 'auto', parent: null }
   const log = []
   const host = createHost({
-    query: (sel) => (sel === '[data-sidebar-drawer]' ? frame : undefined),
+    query: (sel) => frame.query(sel),
   })
   bind(host)
   const handle = installNavigationGestures(layoutCtx(log), flagsWith('edgeSwipe'), host)
@@ -524,14 +556,13 @@ for (const key of FLAGS) {
   }))
   const nav = { querySelectorAll: (sel) => (sel === 'button[type="button"]' ? buttons : []) }
   const dialog = { querySelector: (sel) => (sel === 'nav' ? nav : null), click () {} }
-  const frame = drawer(true)
+  const frame = makeShell({ collapsed: true, drawer: true })
   let settingsOpen = true
   const log = []
   const host = createHost({
     query (sel) {
       if (String(sel).includes('settings')) return settingsOpen ? dialog : null
-      if (sel === '[data-sidebar-drawer]') return frame
-      return undefined
+      return frame.query(sel)
     },
   })
   bind(host)
@@ -558,10 +589,10 @@ for (const key of FLAGS) {
 // swipeAnywhere opens from the middle, leaves the iOS system strip alone, and
 // does not steal a horizontal scroll or a text selection.
 {
-  const frame = drawer(true)
+  const frame = makeShell({ collapsed: true, drawer: true })
   const log = []
   const host = createHost({
-    query: (sel) => (sel === '[data-sidebar-drawer]' ? frame : undefined),
+    query: (sel) => frame.query(sel),
   })
   bind(host)
   const handle = installNavigationGestures(layoutCtx(log), flagsWith('swipeAnywhere'), host)
@@ -581,11 +612,11 @@ for (const key of FLAGS) {
 }
 
 {
-  const frame = drawer(true)
+  const frame = makeShell({ collapsed: true, drawer: true })
   const log = []
   const host = createHost({
     userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Version/17.5 Mobile/15E148 Safari/604.1',
-    query: (sel) => (sel === '[data-sidebar-drawer]' ? frame : undefined),
+    query: (sel) => frame.query(sel),
   })
   bind(host)
   const handle = installNavigationGestures(layoutCtx(log), {
@@ -601,11 +632,11 @@ for (const key of FLAGS) {
 }
 
 {
-  const frame = drawer(true)
+  const frame = makeShell({ collapsed: true, drawer: true })
   const block = { scrollWidth: 900, clientWidth: 120, scrollLeft: 40, overflowX: 'auto', parent: null }
   const log = []
   const host = createHost({
-    query: (sel) => (sel === '[data-sidebar-drawer]' ? frame : undefined),
+    query: (sel) => frame.query(sel),
   })
   bind(host)
   const handle = installNavigationGestures(layoutCtx(log), flagsWith('swipeAnywhere'), host)
@@ -625,10 +656,10 @@ for (const key of FLAGS) {
 }
 
 {
-  const frame = drawer(true)
+  const frame = makeShell({ collapsed: true, drawer: true })
   const log = []
   const host = createHost({
-    query: (sel) => (sel === '[data-sidebar-drawer]' ? frame : undefined),
+    query: (sel) => frame.query(sel),
     getSelection: () => ({ isCollapsed: false, toString () { return 'selected' } }),
   })
   bind(host)
@@ -642,14 +673,16 @@ for (const key of FLAGS) {
 // Trackpad: preventDefault only after the gesture is recognised, and not at
 // all for a vertical scroll or a horizontal scroller.
 {
-  const column = { hasAttribute: (name) => name === 'data-sidebar-collapsed' }
+  const frame = makeShell({ collapsed: true, drawer: false })
   const prevented = []
   const log = []
   const host = createHost({
     width: 1200,
     coarse: false,
-    query: (sel) => (sel === '[data-sidebar]' ? column : undefined),
+    query: (sel) => frame.query(sel),
   })
+  assert.equal(frame.query('[data-sidebar]'), null, 'the wide frame has no data-sidebar attribute')
+  assert.equal(sidebarShut(host.document), true, 'a wide shut sidebar is the collapsed flag, not a fake column')
   bind(host)
   const handle = installNavigationGestures(layoutCtx(log), flagsWith('trackpadSwipe'), host)
   const wheel = (partial) => {
@@ -705,13 +738,12 @@ for (const key of FLAGS) {
     querySelectorAll: () => [],
     click () {},
   }
-  const frame = drawer(true)
+  const frame = makeShell({ collapsed: true, drawer: true })
   const log = []
   const host = createHost({
     query (sel) {
       if (String(sel).includes('settings')) return dialog
-      if (sel === '[data-sidebar-drawer]') return frame
-      return undefined
+      return frame.query(sel)
     },
   })
   bind(host)
@@ -925,6 +957,82 @@ for (const key of FLAGS) {
   })
   assert.equal(normalizeGestureFlags({ edgeSwipe: false }).swipeAnywhere, true)
   assert.equal(normalizeGestureFlags({ edgeSwipe: false }).edgeSwipe, false)
+}
+
+// edgeSwipe off still owns the left strip when swipe-anywhere is on.
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const log = []
+  const host = createHost({ query: (sel) => frame.query(sel) })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), {
+    edgeSwipe: false, swipeAnywhere: true, trackpadSwipe: false, backInApp: false, settingsSwipe: false,
+  }, host)
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(90, 42))
+  assert.deepEqual(log, [], 'the left 28px strip does not open the drawer when the edge switch is off')
+  host.dispatch('touchstart', touch(28, 40))
+  host.dispatch('touchmove', touch(100, 42))
+  assert.deepEqual(log, [], 'the strip is the same 28px the old edge swipe used')
+  host.dispatch('touchstart', touch(40, 40))
+  host.dispatch('touchmove', touch(120, 42))
+  assert.deepEqual(log, ['toggle'], 'past that strip, swipe-anywhere still opens the drawer')
+  handle.stop()
+}
+
+function armAndBack (host) {
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
+  host.history.back()
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+}
+
+// Rule 4: a phone with another panel open returns to the conversation.
+{
+  const frame = makeShell({ collapsed: true, drawer: true, globalPanel: true })
+  const log = []
+  const history = createHistory()
+  const host = createHost({
+    history,
+    width: 390,
+    displayMode: 'standalone',
+    userActivation: { isActive: true },
+    query: (sel) => frame.query(sel),
+  })
+  bind(host)
+  assert.equal(readScreen(host.document), 'other')
+  assert.equal(sidebarShut(host.document), true)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
+  armAndBack(host)
+  assert.deepEqual(log, [['panel', null]], 'Back from another panel selects the conversation')
+  handle.stop()
+}
+
+// Rules 5 and 6 on a wide installed app: the frame has no data-sidebar.
+{
+  const frame = makeShell({ collapsed: true, drawer: false })
+  const log = []
+  const history = createHistory()
+  const host = createHost({
+    history,
+    width: 1200,
+    coarse: false,
+    displayMode: 'standalone',
+    userAgent: 'Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
+    userActivation: { isActive: true },
+    query: (sel) => frame.query(sel),
+  })
+  bind(host)
+  assert.equal(frame.query('[data-sidebar]'), null)
+  assert.equal(readScreen(host.document), 'chat')
+  assert.equal(sidebarShut(host.document), true)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
+  armAndBack(host)
+  assert.deepEqual(log, ['toggle'], 'Back on a wide shut sidebar opens it')
+  frame.collapsed = false
+  armAndBack(host)
+  assert.deepEqual(log, ['toggle'], 'Back on a wide open sidebar does nothing')
+  assert.equal(sidebarShut(host.document), false)
+  handle.stop()
 }
 
 console.log('gestures: decisions, history and listeners — OK')

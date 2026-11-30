@@ -1917,6 +1917,11 @@ async function pickerScenarios () {
     backInApp: true,
     settingsSwipe: true,
   })
+  const gesturesOnly = await (await gesturesRoute.fetch(new Request('http://dsh.invalid/api/mobile-access/gestures', {
+    method: 'GET',
+  }))).json()
+  assert.deepEqual(gesturesOnly.gestures, gestured.gestures, 'GET returns the switches and nothing the status page carries')
+  assert.equal(gesturesOnly.authority, undefined)
   const gesturesRead = await (await statusRoute({ method: 'GET' })).json()
   assert.equal(gesturesRead.gestures.edgeSwipe, false, 'the card reads the switch back from status')
   const unknownGesture = await (await gesturesRoute.fetch(gesturesRequest({

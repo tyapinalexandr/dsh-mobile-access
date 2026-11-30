@@ -366,13 +366,17 @@ saving the bot token or the account list cannot change them.
   swipe turned off, it behaves exactly as it did before: a shut drawer opens
   only from the left strip, an open one closes from anywhere on its mask. While
   Settings is open it does not run, so the list cannot open under the dialog.
+  Turning this switch off leaves the leftmost 28px alone even when swipe-anywhere
+  stays on.
 - **Swipe anywhere** opens the chat list with a right swipe that starts in the
   middle of the screen, and closes it with a left swipe. The same thresholds
   apply. A code block, a table, or any other horizontal scroller that still has
   room in that direction keeps the gesture, and so does a text field or a text
   selection. In an iPhone Safari tab the leftmost 24px is left to the system,
   whose Back the in-app trap answers. On a wide window the same swipe opens and
-  closes the sidebar, read from the shell's own collapsed attribute.
+  closes the sidebar. The frame carries `data-sidebar-collapsed` only while that
+  column is shut; an open column is the frame around `data-rightbar-col`. The
+  shell has no `data-sidebar` attribute.
 - **Trackpad swipe** is two fingers. Fingers moving right open the sidebar,
   fingers moving left close it. The listener calls `preventDefault` only once
   that horizontal gesture has been recognised, so an ordinary vertical scroll
@@ -387,7 +391,9 @@ saving the bot token or the account list cannot change them.
   real user activation — a tap, a click, or a key. Forward back onto that entry
   does not run Back and does not push a second one. Back then closes Settings if
   they are open, otherwise closes an open drawer, otherwise opens the chat list
-  from a chat, otherwise returns from another panel to the conversation.
+  from a chat, otherwise returns from another panel to the conversation. Another
+  panel is the main column's `data-global-panel`, which the shell sets only
+  while that panel is open.
   Opening Settings' sections is not what Back does; Back closes the dialog.
 - **Settings sections**, while Settings is open, moves to the next section on a
   left swipe and to the previous one on a right swipe, including the trackpad.

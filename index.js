@@ -3343,13 +3343,16 @@ export async function apply (ctx) {
    */
   ctx.effect(() => ctx.connection.fetch.register({
     path: GESTURES_ROUTE_PATH,
-    methods: ['POST'],
+    methods: ['GET', 'POST'],
     requestBody: 'buffered',
     fetch: async (request) => {
       const reply = (body, status = 200) => Response.json(body, {
         status,
         headers: { 'cache-control': 'no-store' },
       })
+      if (request.method === 'GET') {
+        return reply({ ok: true, gestures: await readGestureFlags(ctx.credentials) })
+      }
       let body
       try {
         body = await request.json()

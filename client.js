@@ -187,7 +187,7 @@ window.__ModuleLoader__.load({
 			gesturesDisable: "Turn off",
 			gesturesFailed: "Could not save the gesture setting",
 			gesturesEdgeLabel: "Swipe from the left edge",
-			gesturesEdgeHint: "The gesture this phone already had: from the left edge to the right opens the chat list, and a swipe back closes it.",
+			gesturesEdgeHint: "From the left edge to the right opens the chat list, and a swipe back closes it. Off, that left strip stays still even when swipe-anywhere is on.",
 			gesturesAnywhereLabel: "Swipe anywhere",
 			gesturesAnywhereHint: "A right swipe that starts anywhere on the screen opens the chat list. A wide table or a code block keeps its own horizontal scroll, and the leftmost strip in iPhone Safari is left to the system.",
 			gesturesTrackpadLabel: "Trackpad swipe",
@@ -341,7 +341,7 @@ window.__ModuleLoader__.load({
 			gesturesDisable: "Выключить",
 			gesturesFailed: "Не удалось сохранить настройку жеста",
 			gesturesEdgeLabel: "Свайп от левого края",
-			gesturesEdgeHint: "Жест, который на телефоне уже был: от левого края вправо открывает список чатов, свайп обратно его закрывает.",
+			gesturesEdgeHint: "От левого края вправо открывает список чатов, свайп обратно его закрывает. Выключенный, эта левая полоса молчит, даже если свайп в любом месте включён.",
 			gesturesAnywhereLabel: "Свайп в любом месте",
 			gesturesAnywhereHint: "Свайп вправо из любого места экрана открывает список чатов. Широкая таблица и блок кода сохраняют свою горизонтальную прокрутку, а узкая полоса у левого края в Safari на iPhone остаётся системе.",
 			gesturesTrackpadLabel: "Свайп на тачпаде",
@@ -430,6 +430,27 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 */
 		async function postOauth(body) {
 			return postJson(OAUTH_ROUTE, body);
+		}
+
+		/**
+		 * The five gesture switches, and nothing else.
+		 *
+		 * The status route also carries them, but that answer is the links, the
+		 * QR and the bot. The page asks for the switches on their own route so
+		 * a gesture refresh is not a full publication read.
+		 *
+		 * @returns the stored flags, or undefined when the answer has none.
+		 */
+		async function readStoredGestures() {
+			const response = await fetch(new URL(GESTURES_ROUTE, document.baseURI).href, {
+				method: "GET",
+				headers: { accept: "application/json" },
+				cache: "no-store",
+			});
+			if (!response.ok) throw new Error(`HTTP ${response.status}`);
+			const body = await response.json();
+			if (body === null || typeof body !== "object") throw new Error("malformed gestures");
+			return body.gestures;
 		}
 
 		/**
@@ -1230,13 +1251,45 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * @param {object} node
 		 * @param {"left" | "right" | undefined} direction
 		 */
+		/**
+		 * The overflow that actually applies, not the inline style.
+		 *
+		 * A code block's `overflow-x` comes from a class. The inline style is
+		 * empty, and treating "no inline value" as scrollable would swallow a
+		 * swipe into any ancestor that happens to be wider than its box.
+		 * `auto`, `scroll` and the legacy `overlay` are the values that still
+		 * have somewhere for the finger to go. A fake node with no view falls
+		 * back to `overflowX`, which is how the tests name the same fact.
+		 *
+		 * @param {object} node
+		 * @returns {string}
+		 */
+		function computedOverflowX(node) {
+			const views = [];
+			if (node?.ownerDocument?.defaultView != null) views.push(node.ownerDocument.defaultView);
+			if (typeof globalThis !== "undefined") views.push(globalThis);
+			for (const view of views) {
+				if (typeof view?.getComputedStyle !== "function") continue;
+				try {
+					const value = view.getComputedStyle(node)?.overflowX;
+					if (typeof value === "string" && value !== "") return value;
+				} catch {
+					// Not an Element. The property below is the stand-in.
+				}
+			}
+			if (typeof node?.overflowX === "string" && node.overflowX !== "") return node.overflowX;
+			const inline = node?.style?.overflowX;
+			if (typeof inline === "string" && inline !== "") return inline;
+			return "";
+		}
+
 		function canScrollToward(node, direction) {
 			if (direction !== "left" && direction !== "right") return false;
 			const scrollWidth = Number(node.scrollWidth ?? 0);
 			const clientWidth = Number(node.clientWidth ?? 0);
 			if (!(scrollWidth > clientWidth + 1)) return false;
-			const overflow = node.overflowX ?? node.style?.overflowX;
-			if (overflow === "hidden" || overflow === "visible") return false;
+			const overflow = computedOverflowX(node);
+			if (overflow !== "auto" && overflow !== "scroll" && overflow !== "overlay") return false;
 			const scrollLeft = Number(node.scrollLeft ?? 0);
 			const max = scrollWidth - clientWidth;
 			if (direction === "right") return scrollLeft > 0;
@@ -1410,7 +1463,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return {
 				userAgent: String(nav.userAgent ?? ""),
 				directoryPicker: view?.window?.__DSH_DIRECTORY_PICKER__ != null,
-				displayModeStandalone: media("(display-mode: standalone)") || nav.standalone === true,
+				displayModeStandalone: media("(display-mode: standalone)"),
 				navigatorStandalone: nav.standalone === true,
 				pointerCoarse: media("(pointer: coarse)"),
 				width: Number(view?.window?.innerWidth ?? 0),
@@ -1603,22 +1656,38 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		}
 
 		/**
-		 * Whether the sidebar column is shut, from the attributes the shell
-		 * publishes. `undefined` means this layout did not say — the narrow
-		 * drawer is `[data-sidebar-drawer]`, and a wide column that carries
-		 * `[data-sidebar]` uses the same collapsed flag. Guessing would toggle
-		 * the wrong way, so a missing signal is not a shut column and not an
-		 * open one.
+		 * Whether the sidebar column is shut.
+		 *
+		 * AppFrame in DSH 0.2.3-alpha.2 (`packages/client/ui-layout/src/client/AppFrame.tsx`)
+		 * sets `data-sidebar-collapsed` on the frame only while the column is
+		 * shut, and `data-sidebar-drawer` on that same frame only below 768px.
+		 * There is no `data-sidebar` attribute. An open column is the frame
+		 * that owns `[data-rightbar-col]` and does not carry the collapsed
+		 * flag. No frame at all is `undefined`: guessing would toggle the
+		 * wrong way.
 		 *
 		 * @param {Document | object | null | undefined} doc
 		 * @returns {boolean | undefined}
 		 */
 		function sidebarShut(doc) {
 			if (doc == null || typeof doc.querySelector !== "function") return undefined;
+			// Present only while shut, on the frame itself.
+			if (doc.querySelector("[data-sidebar-collapsed]") !== null) return true;
+			// Always in the frame. Its parent is the frame, open when the
+			// collapsed flag is absent.
+			const column = doc.querySelector("[data-rightbar-col]");
+			if (column != null) {
+				const frame = parentOf(column);
+				if (frame != null && typeof frame.hasAttribute === "function") {
+					return frame.hasAttribute("data-sidebar-collapsed");
+				}
+			}
+			// The phone frame carries this instead of a separate column flag.
+			// It is the frame, so the collapsed flag is read on the same node.
 			const drawer = doc.querySelector("[data-sidebar-drawer]");
-			if (drawer !== null) return drawer.hasAttribute("data-sidebar-collapsed");
-			const column = doc.querySelector("[data-sidebar]");
-			if (column !== null) return column.hasAttribute("data-sidebar-collapsed");
+			if (drawer != null && typeof drawer.hasAttribute === "function") {
+				return drawer.hasAttribute("data-sidebar-collapsed");
+			}
 			return undefined;
 		}
 
@@ -1639,26 +1708,24 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 
 		/**
 		 * What the center of the window is showing, as {@link decideBack} asks
-		 * for it. The shell does not publish a screen id. A selected panel that
-		 * is not the conversation is `other` (Back returns to the chat). A
-		 * conversation surface, or the phone drawer with nothing else in front
-		 * of it, is `chat` — Back from a chat has to open the list, and calling
-		 * that `none` would swallow the press.
+		 * for it.
+		 *
+		 * MainPanel (`AppFrame.tsx`) sets `data-global-panel` only when
+		 * `activePanelId !== null`, which is a panel other than the
+		 * conversation. The conversation leaves the attribute off. The shell
+		 * frame (`data-rightbar-col`, or the drawer flag on a phone) is what
+		 * tells a chat apart from a page that has no shell yet. Calling that
+		 * `none` would swallow Back.
 		 *
 		 * @param {Document | object | null | undefined} doc
 		 * @returns {"chat" | "other" | "none"}
 		 */
 		function readScreen(doc) {
 			if (doc == null || typeof doc.querySelector !== "function") return "none";
-			const panel = doc.querySelector("[data-layout-panel]");
-			if (panel !== null) {
-				const id = String(panel.getAttribute?.("data-layout-panel") ?? "");
-				if (id === "" || id === "chat" || id === "conversation") return "chat";
-				return "other";
-			}
-			if (doc.querySelector("[data-session-view], [data-chat]") !== null) return "chat";
+			if (doc.querySelector("[data-global-panel]") !== null) return "other";
+			if (doc.querySelector("[data-rightbar-col]") !== null) return "chat";
 			if (doc.querySelector("[data-sidebar-drawer]") !== null) return "chat";
-			if (doc.querySelector("main") !== null) return "chat";
+			if (doc.querySelector("[data-sidebar-collapsed]") !== null) return "chat";
 			return "none";
 		}
 
@@ -1715,8 +1782,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * @param {object} ctx
 		 * @param {object} view
+		 * @param {boolean} edge - whether a touch in the left 28px strip may start this gesture.
 		 */
-		function installMenuTouch(ctx, view) {
+		function installMenuTouch(ctx, view, edge) {
 			const win = view.window;
 			let startX = 0;
 			let startY = 0;
@@ -1733,6 +1801,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (settingsRoot(view.document) != null) return reset();
 				const touch = event.touches[0];
 				if (leaveToSystemBack(readEnvFacts(view), touch.clientX)) return reset();
+				// The edge switch is its own behaviour. With swipe-anywhere on,
+				// this handler covers the screen, and turning the edge switch
+				// off has to leave the left strip alone or the switch would do
+				// nothing.
+				if (edge === false && Number(touch.clientX) <= DRAWER_EDGE_PX) return reset();
 				if (textIsSelected(view)) return reset();
 				origin = event.target ?? touch.target ?? null;
 				if (scrollableAncestor(origin, undefined) != null) return reset();
@@ -1953,9 +2026,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * `edgeSwipe` without `swipeAnywhere` delegates to {@link installDrawerSwipe},
 		 * which is the gesture the phone already had, unchanged. With
-		 * `swipeAnywhere` the wider gesture covers the edge too (except the
-		 * iOS system strip), so the old listener is not added beside it — two
-		 * toggles on one swipe would cancel.
+		 * `swipeAnywhere` the wider gesture covers the rest of the screen, and
+		 * the left 28px strip only when `edgeSwipe` is also on, so the old
+		 * listener is not added beside it — two toggles on one swipe would cancel.
 		 *
 		 * @param {object} ctx - browser plugin context.
 		 * @param {object | undefined} flags - stored switches; omitted means all on.
@@ -1974,7 +2047,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					const edge = installDrawerSwipe(ctx);
 					if (typeof edge === "function") stops.push(edge);
 				} else if (current.swipeAnywhere === true) {
-					stops.push(installMenuTouch(ctx, view));
+					stops.push(installMenuTouch(ctx, view, current.edgeSwipe === true));
 				}
 				if (current.trackpadSwipe === true) {
 					stops.push(installMenuWheel(ctx, view));
@@ -3371,17 +3444,17 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			// thumb finds an edge swipe long before it finds a toolbar button. The
 			// same effect now owns the wider swipes and the in-app Back; each flag
 			// removes its own listeners, and the edge-only flag keeps the original
-			// swipe. Flags start on — that is the default — and a later status read
-			// corrects them if the Host has stored something else.
+			// swipe. Flags start on — that is the default — and a later read of the
+			// gesture route corrects them if the Host has stored something else.
 			ctx.effect(() => {
 				const handle = installNavigationGestures(ctx);
 				let stale = false;
 				const epoch = gestureEpoch;
-				void readStatus(false).then((body) => {
+				void readStoredGestures().then((flags) => {
 					if (stale || epoch !== gestureEpoch) return;
-					handle.update(body?.gestures);
+					handle.update(flags);
 				}).catch(() => {
-					// A status read that fails leaves the defaults, which are on.
+					// A read that fails leaves the defaults, which are on.
 				});
 				return () => {
 					stale = true;
