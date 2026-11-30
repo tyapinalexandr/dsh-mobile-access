@@ -575,11 +575,15 @@ menu is sent to Telegram again; an update that finds the same set does not call
 `/access` and the **Access** row at the bottom of `/model` appear only while
 `permissionPresets` is composed. The bot looks it up with `ctx.get` and reads
 `catalog().options` in catalog order; the tick follows the bound Session's
-`permissions.currentValue` projection. **Full access** asks for confirmation before `setPreset` runs; **Cancel** leaves
-the message as “Cancelled. Permission mode: …” with the current mode and drops
-the buttons. If `setPreset` reports a different `currentValue` than requested,
+`permissions.currentValue` projection. Only **Read only** and **Workspace write**
+apply at once; every other catalog preset — **Full access**, **Auto review EXP**,
+and anything profile-specific — asks for confirmation with the mode named in the
+question. **Cancel** leaves the message as “Cancelled. Permission mode: …” with
+the current mode and drops the buttons. If `setPreset` reports a different `currentValue` than requested,
 the answer names the mode in effect, what was requested, and that DSH applied a
-different one. On a cold
+different one. A failed `setPreset` puts the full Host text (and the cold-session
+hint when it applies) on the message; the callback popup stays within Telegram's
+200-character limit. On a cold
 Session the bot wakes it with
 `sessionController.selectModel` using the current `modelSelection.next` and
 retries `setPreset` once; if that still fails, the Host's error is shown with a

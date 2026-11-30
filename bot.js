@@ -169,9 +169,10 @@ const EN = {
   accessFailed: 'Could not change permission mode',
   accessCustom: 'Current: custom preset',
   accessColdHint: 'Permission mode can be changed when the chat is active — send a message or open the chat in DSH.',
-  accessConfirmAsk: 'Enable full access? The agent can change files and run commands without confirmations.',
+  accessConfirmAsk: 'Enable «{mode}»? The agent may change files and run commands beyond the workspace.',
   accessConfirmYes: 'Yes, enable',
   accessCancel: 'Cancel',
+  accessNotChanged: 'Permission mode not changed',
   accessCancelled: 'Cancelled. Permission mode: {mode}',
   accessDiffers: 'Permission mode: {actual} (requested: {requested}, DSH applied a different one)',
   accessReadOnly: 'Read only',
@@ -288,9 +289,10 @@ const RU = {
   accessFailed: 'Не удалось сменить режим доступа',
   accessCustom: 'Текущий: свой набор',
   accessColdHint: 'Режим доступа можно сменить, когда чат активен — отправьте сообщение или откройте чат в DSH.',
-  accessConfirmAsk: 'Включить полный доступ? Агент сможет менять файлы и запускать команды без подтверждений.',
+  accessConfirmAsk: 'Включить режим «{mode}»? Агент сможет менять файлы и запускать команды шире рабочей области.',
   accessConfirmYes: 'Да, включить',
   accessCancel: 'Отмена',
+  accessNotChanged: 'Режим доступа не изменён',
   accessCancelled: 'Отменено. Режим доступа: {mode}',
   accessDiffers: 'Режим доступа: {actual} (запрошен: {requested}, DSH применил другой)',
   accessReadOnly: 'Только чтение',
@@ -621,6 +623,19 @@ const PRESET_VALUE_TO_KEY = new Map([
   ['auto', 'accessAuto'],
 ])
 
+/** Presets that may be written from the access menu without a confirmation step. */
+const ACCESS_IMMEDIATE = new Set(['read-only', 'workspace-write'])
+
+/**
+ * Whether one catalog value needs the access confirmation menu before `setPreset`.
+ *
+ * @param value - `catalog().options[].value`.
+ * @returns false only for {@link ACCESS_IMMEDIATE}.
+ */
+export function accessNeedsConfirm (value) {
+  return !ACCESS_IMMEDIATE.has(value)
+}
+
 /**
  * The label of one permission preset in the sender's language.
  *
@@ -671,7 +686,7 @@ export function renderAccessMenu ({ options, currentValue, menuId, messages }) {
 }
 
 /**
- * The confirmation shown before `danger-full-access` is written.
+ * The confirmation shown before a raised preset is written.
  *
  * `d:<menuId>:0` confirms; `d:<menuId>:1` cancels. The runtime stores the
  * menu as `kind: 'access-confirm'`. The letter `x` belongs to restart
@@ -679,11 +694,13 @@ export function renderAccessMenu ({ options, currentValue, menuId, messages }) {
  *
  * @param options.menuId - id of the menu being rendered.
  * @param options.messages - the sender's table.
+ * @param options.mode - display name of the preset being confirmed.
  * @returns `{ text, markup }`.
  */
-export function renderAccessConfirm ({ menuId, messages }) {
+export function renderAccessConfirm ({ menuId, messages, mode }) {
+  const label = typeof mode === 'string' && mode !== '' ? mode : messages.headerUnknown
   return {
-    text: messages.accessConfirmAsk,
+    text: messages.accessConfirmAsk.replace('{mode}', label),
     markup: keyboard([
       button(messages.accessConfirmYes, `d:${menuId}:0`),
       button(messages.accessCancel, `d:${menuId}:1`),

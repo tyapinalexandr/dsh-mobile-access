@@ -42,6 +42,7 @@ import {
   renderEffortMenu,
   renderGreeting,
   renderModelMenu,
+  accessNeedsConfirm,
   presetLabel,
   renderQuestion,
   renderRestartConfirm,
@@ -1417,16 +1418,15 @@ export class TelegramBot {
       await this.answerCall(update.callbackId, messages.menuStale)
       return
     }
-    if (option.value === 'danger-full-access') {
+    if (accessNeedsConfirm(option.value)) {
       await this.answerCall(update.callbackId, undefined)
+      const label = presetLabel(option.value, option.name, messages)
       const confirmId = this.menus.put(update.chatId, { kind: 'access-confirm', preset: option.value })
-      const view = renderAccessConfirm({ menuId: confirmId, messages })
+      const view = renderAccessConfirm({ menuId: confirmId, messages, mode: label })
       await this.deliver(update.chatId, view.text, view.markup, update.messageId)
       return
     }
-    const outcome = await this.writeAccess(update.chatId, option.value, messages)
-    await this.answerCall(update.callbackId, outcome.text)
-    if (outcome.ok) await this.replace(update, outcome.text)
+    await this.reportAccessOutcome(update, await this.writeAccess(update.chatId, option.value, messages), messages)
   }
 
   /**
@@ -1452,9 +1452,25 @@ export class TelegramBot {
       await this.answerCall(update.callbackId, messages.menuStale)
       return
     }
-    const outcome = await this.writeAccess(update.chatId, menu.preset, messages)
-    await this.answerCall(update.callbackId, outcome.text)
-    if (outcome.ok) await this.replace(update, outcome.text)
+    await this.reportAccessOutcome(update, await this.writeAccess(update.chatId, menu.preset, messages), messages)
+  }
+
+  /**
+   * Answer a callback and either replace the message on success or edit it with
+   * the full error while the popup stays within Telegram's limit.
+   *
+   * @param update - the callback update.
+   * @param outcome - `{ ok, text }` from {@link TelegramBot.writeAccess}.
+   * @param messages - the sender's table.
+   */
+  async reportAccessOutcome (update, outcome, messages) {
+    if (outcome.ok) {
+      await this.answerCall(update.callbackId, outcome.text)
+      await this.replace(update, outcome.text)
+      return
+    }
+    await this.answerCall(update.callbackId, accessPopupText(outcome.text, messages))
+    await this.editPlain(update.chatId, update.messageId, outcome.text, null)
   }
 
   /**
@@ -2924,6 +2940,18 @@ async function within (work, ms) {
  */
 function isNoLiveSessionError (cause) {
   return firstLine(cause).toLowerCase().includes('no live session')
+}
+
+/**
+ * Text for a failed access write in the callback popup (200 characters max).
+ *
+ * @param full - body written onto the message by {@link TelegramBot.reportAccessOutcome}.
+ * @param messages - the sender's table.
+ * @returns a line that fits the Bot API callback limit.
+ */
+function accessPopupText (full, messages) {
+  const value = typeof full === 'string' ? full : ''
+  return [...value].length <= 200 ? value : messages.accessNotChanged
 }
 
 /**

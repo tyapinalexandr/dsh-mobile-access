@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
-import { MENU_TTL_MS, commandPayload, botCommands, botMessages, presetLabel, renderAccessMenu } from '../bot.js'
+import { MENU_TTL_MS, commandPayload, botCommands, botMessages, accessNeedsConfirm, presetLabel, renderAccessMenu } from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { readUpdate } from '../webhook.js'
 
@@ -2484,6 +2484,16 @@ const CATALOG_TWO = {
 
 const CATALOG_EMPTY = { options: [] }
 
+const CATALOG_WITH_YOLO = {
+  options: [
+    { value: 'read-only', name: 'read-only' },
+    { value: 'workspace-write', name: 'workspace-write' },
+    { value: 'danger-full-access', name: 'danger-full-access' },
+    { value: 'auto', name: 'auto' },
+    { value: 'yolo', name: 'YOLO' },
+  ],
+}
+
 /**
  * @param options.catalog - `permissionPresets.catalog()` answer.
  * @param options.fail - error every `setPreset` throws.
@@ -2644,9 +2654,14 @@ scenario('setPreset errors surface the Host text; auto admission refusal has no 
   await world.bot.handle(readUpdate(message('42', '42', '/access')))
   const auto = accessPresetButton(world.api, 3)
   await world.bot.handle(readUpdate(press('42', '42', auto.callback_data)))
+  assert.equal(presets.calls.length, 0, 'auto needs confirmation before setPreset')
+  assert.match(lastEditedText(world.api), /Auto review EXP/)
+  const yes = lastKeyboard(world.api).flat().find((entry) => entry.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', yes.callback_data)))
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
-  assert.match(answer, /auto review is not running/)
-  assert.doesNotMatch(answer, /when the chat is active/)
+  assert.ok([...String(answer)].length <= 200)
+  assert.match(lastEditedText(world.api), /auto review is not running/)
+  assert.doesNotMatch(lastEditedText(world.api), /when the chat is active/)
 })
 
 scenario('a cold session is woken with selectModel, then setPreset runs once more', async () => {
@@ -2687,8 +2702,9 @@ scenario('when the cold-session path still fails, the answer carries the cold hi
   await world.bot.handle(readUpdate(message('42', '42', '/access')))
   await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
-  assert.match(answer, /no live session/)
-  assert.match(answer, /when the chat is active/)
+  assert.ok([...String(answer)].length <= 200)
+  assert.match(lastEditedText(world.api), /no live session/)
+  assert.match(lastEditedText(world.api), /when the chat is active/)
 })
 
 scenario('stale, foreign, or disallowed access presses do not call setPreset', async () => {
@@ -2768,6 +2784,66 @@ scenario('a generic gateway/bad-request from setPreset does not run the cold-ses
   await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
   assert.equal(presets.calls.length, 1)
   assert.equal(world.controller.selections.length, 0, 'selectModel is not called')
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
+  assert.ok([...String(answer)].length <= 200)
+  assert.match(lastEditedText(world.api), /gateway refused the call/)
+})
+
+scenario('read-only and workspace-write apply without confirmation', async () => {
+  const presets = fakePermissionPresets({ catalog: CATALOG_FOUR })
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  assert.equal(presets.calls.length, 1)
+  assert.equal(presets.calls[0].preset, 'read-only')
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 1).callback_data)))
+  assert.equal(presets.calls.length, 2)
+  assert.equal(presets.calls[1].preset, 'workspace-write')
+})
+
+scenario('auto and custom catalog presets ask for confirmation and name the mode', async () => {
+  const presets = fakePermissionPresets({ catalog: CATALOG_WITH_YOLO })
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  const auto = accessPresetButton(world.api, 3)
+  await world.bot.handle(readUpdate(press('42', '42', auto.callback_data)))
+  assert.equal(presets.calls.length, 0)
+  assert.match(lastEditedText(world.api), /Auto review EXP/)
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  const yolo = accessPresetButton(world.api, 4)
+  await world.bot.handle(readUpdate(press('42', '42', yolo.callback_data)))
+  assert.equal(presets.calls.length, 0)
+  assert.match(lastEditedText(world.api), /YOLO/)
+  assert.equal(accessNeedsConfirm('read-only'), false)
+  assert.equal(accessNeedsConfirm('workspace-write'), false)
+  assert.equal(accessNeedsConfirm('yolo'), true)
+})
+
+scenario('a long setPreset error is edited onto the message and shortened in the popup', async () => {
+  const long = `${'permission denied: '.repeat(40)}end`
+  const presets = fakePermissionPresets({
+    catalog: CATALOG_TWO,
+    throwsOn: 'workspace-write',
+    throwMessage: long,
+  })
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  const popup = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
+  assert.ok([...String(popup)].length <= 200)
+  assert.equal(popup, 'Permission mode not changed')
+  assert.match(lastEditedText(world.api), /^permission denied:/)
+  assert.ok(lastEditedText(world.api).length > 200)
 })
 
 scenario('without permissionPresets the model menu has no access shortcut', async () => {
