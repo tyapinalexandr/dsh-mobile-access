@@ -1280,6 +1280,10 @@ export class TelegramBot {
 
   /**
    * Forget the restart note. An absent record is not an error.
+   *
+   * This is `CredentialProvider.deleteRecord`: removing a missing record is a
+   * no-op, and a `modifyRecord` that returns undefined leaves the entry where
+   * it is, so it cannot remove the note.
    */
   async clearPendingNotice () {
     try {

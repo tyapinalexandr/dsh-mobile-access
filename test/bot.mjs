@@ -190,10 +190,12 @@ function makeWorld (options = {}) {
     async modifyRecord (key, mutate) {
       const current = records.get(key)
       const next = await mutate(current)
+      // The real seam leaves the entry when `mutate` returns undefined.
       if (next === undefined) return current
       records.set(key, next)
       return next
     },
+    // `CredentialProvider.deleteRecord`: removing an absent record is a no-op.
     async deleteRecord (key) {
       records.delete(key)
     },
@@ -1921,6 +1923,12 @@ scenario('a restart confirmation that is stale, foreign, or the wrong menu does 
 
 scenario('a pending restart notice is delivered once on start and then forgotten', async () => {
   const world = makeWorld()
+  let deleted = 0
+  const remove = world.bot.ctx.credentials.deleteRecord.bind(world.bot.ctx.credentials)
+  world.bot.ctx.credentials.deleteRecord = async (key) => {
+    deleted += 1
+    await remove(key)
+  }
   world.records.set(RESTART_NOTICE_RECORD, {
     kind: 'grant',
     payload: { version: 1, chatId: '42', at: Date.now() },
@@ -1931,6 +1939,7 @@ scenario('a pending restart notice is delivered once on start and then forgotten
     && call.params.text === 'DSH is back online')
   assert.equal(online.length, 1)
   assert.equal(String(online[0].params.chat_id), '42')
+  assert.equal(deleted, 1, 'the note is removed with deleteRecord')
   assert.equal(world.records.has(RESTART_NOTICE_RECORD), false, 'the note is deleted after it is sent')
 
   stop()
