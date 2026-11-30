@@ -1274,7 +1274,7 @@ export class TelegramBot {
     const at = Date.now()
     await this.ctx.credentials.modifyRecord(RESTART_NOTICE_RECORD, () => Promise.resolve({
       kind: 'grant',
-      payload: { version: 1, chatId: String(chatId), at },
+      payload: { version: 1, chatId: String(chatId), at, pid: process.pid },
     }))
   }
 
@@ -1334,6 +1334,10 @@ export class TelegramBot {
         await this.clearPendingNotice()
         return
       }
+      // The bot can be started again inside the process that wrote the note,
+      // for instance when a setting changes. That is not the app coming back,
+      // so the note stays until a process with a different id reads it.
+      if (notice.pid === process.pid) return
       const messages = botMessages(this.locales.get(notice.chatId) ?? '')
       const sent = await this.say(notice.chatId, messages.restartOnline)
       // A chat that could not be reached keeps the note, so the next start
@@ -2398,7 +2402,7 @@ function knownOf (record) {
  * The restart note in a stored record, or undefined when the record is not one.
  *
  * @param record - the credential record.
- * @returns `{ chatId, at }`.
+ * @returns `{ chatId, at, pid }`. `pid` is absent when the record did not store one.
  */
 function noticeOf (record) {
   if (record?.kind !== 'grant') return undefined
@@ -2407,7 +2411,12 @@ function noticeOf (record) {
   const chatId = typeof payload.chatId === 'string' ? payload.chatId : ''
   const at = payload.at
   if (chatId === '' || typeof at !== 'number' || !Number.isFinite(at)) return undefined
-  return { chatId, at }
+  const pid = payload.pid
+  return {
+    chatId,
+    at,
+    pid: Number.isInteger(pid) && pid > 0 ? pid : undefined,
+  }
 }
 
 /**

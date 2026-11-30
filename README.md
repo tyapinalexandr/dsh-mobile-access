@@ -574,10 +574,11 @@ menu is sent to Telegram again; an update that finds the same set does not call
 Sending `/restart` while it is available asks "Restart DSH? Running turns will
 be interrupted." with one button, **Yes, restart**. The press answers the
 button, says **Restarting…**, remembers the chat (`mobile-access/telegram-restart`,
-the chat id and the time), and only then calls `restart({ via: 'telegram' })`.
+the chat id, the time and the process id), and only then calls `restart({ via: 'telegram' })`.
 After the app is back, the next start of the bot tells that chat "DSH is back
-online" and deletes the note. A note older than ten minutes is deleted with
-nothing sent. A restart that returns a refusal, or throws, deletes the note too
+online" and deletes the note. A note that still names this process is left in
+place and not announced: the app has not restarted yet. A note older than ten
+minutes is deleted with nothing sent. A restart that returns a refusal, or throws, deletes the note too
 and sends the reason, so the next start does not claim the app just came back.
 Typing `/restart` when the service is missing or reports itself unavailable
 answers "Restart is unavailable:" plus the reason, and does not restart anything.

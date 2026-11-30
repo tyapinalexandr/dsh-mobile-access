@@ -2057,6 +2057,36 @@ scenario('a second confirmation does not restart again or erase the note of the 
   assert.equal(sentTexts(second.api).some((text) => text.includes('already')), false)
 })
 
+scenario('a restart note from this process is not announced as a return', async () => {
+  const restart = fakeRestart()
+  const world = makeWorld({ services: { appRestart: restart } })
+  const stop = world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  await world.bot.handle(readUpdate(press('42', '42', restartButton(world.api))))
+  assert.equal(world.records.get(RESTART_NOTICE_RECORD)?.payload?.pid, process.pid)
+  assert.equal(sentTexts(world.api).some((text) => text.includes('back online')), false)
+
+  stop()
+  const mark = world.api.length
+  const mid = world.bot.start()
+  await flush()
+  const during = world.api.slice(mark).filter((call) => call.method === 'sendMessage')
+  assert.equal(during.some((call) => String(call.params.text).includes('back online')), false,
+    'starting the bot again in this process does not announce a return')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), true, 'the note stays for the process that actually restarts')
+
+  world.records.get(RESTART_NOTICE_RECORD).payload.pid = process.pid + 1
+  mid()
+  const again = world.bot.start()
+  await flush()
+  const online = world.api.filter((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH is back online')
+  assert.equal(online.length, 1, 'a different process id is the app coming back')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
+  again()
+})
+
 scenario('a restart notice older than ten minutes is deleted and not sent', async () => {
   const world = makeWorld()
   world.records.set(RESTART_NOTICE_RECORD, {
