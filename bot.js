@@ -15,6 +15,41 @@
 import { MAX_CALLBACK_BYTES } from './telegram.js'
 
 /**
+ * A restart-plugin reason in the sender's language, when this bot knows that sentence.
+ *
+ * The plugin writes a fixed English sentence for the two ordinary refusals and
+ * one sentence that names the executable it could not find. A Russian chat
+ * would otherwise read that English inside «Перезапуск недоступен:». Anything
+ * else — a helper error, a pid, a path the bot has not seen — stays as the
+ * plugin wrote it.
+ *
+ * @param messages - a table from {@link botMessages}.
+ * @param reason - `status().reason`, or the text of a thrown error.
+ * @returns the reason to put after the colon.
+ */
+export function localizeRestartReason (messages, reason) {
+  if (typeof reason !== 'string' || messages?.restartUnavailable !== RU.restartUnavailable) return reason
+  const known = RESTART_REASONS_RU.get(reason)
+  if (known !== undefined) return known
+  const prefix = 'The restart plugin could not locate the app executable from '
+  if (reason.startsWith(prefix) && reason.endsWith('.')) {
+    return `плагин перезапуска не нашёл исполняемый файл приложения: ${reason.slice(prefix.length, -1)}`
+  }
+  return reason
+}
+
+const RESTART_REASONS_RU = new Map([
+  [
+    'Restarting the app is supported in the macOS and Windows desktop apps only.',
+    'перезапуск есть только в настольных приложениях для macOS и Windows',
+  ],
+  [
+    'Restarting works only inside the DeepSeek Harness desktop app, because it restarts that app.',
+    'перезапуск работает только внутри настольного приложения DeepSeek Harness, потому что перезапускает именно его',
+  ],
+])
+
+/**
  * Commands published with `setMyCommands`; the Bot API allows at most 100.
  *
  * The order here is the order the menu shows, so it is the order of use: the two
@@ -22,8 +57,20 @@ import { MAX_CALLBACK_BYTES } from './telegram.js'
  * and the help. `/start` is deliberately absent — Telegram sends it when a chat
  * is opened, but it prints the same greeting `/help` does, and an entry that adds
  * nothing to `/help` is one tap of noise.
+ *
+ * `/restart` is not one of those everyday commands. It is inserted in front of
+ * `/help` only while the caller says a restart can run, so help stays last and a
+ * Host without the restart plugin keeps the menu it has always had.
+ *
+ * @param options.restart - include `/restart`.
+ * @returns a fresh list; callers may reorder it without touching the next call.
  */
-export const BOT_COMMANDS = ['new', 'stop', 'model', 'status', 'chats', 'archive', 'help']
+export function botCommands ({ restart = false } = {}) {
+  const commands = ['new', 'stop', 'model', 'status', 'chats', 'archive']
+  if (restart === true) commands.push('restart')
+  commands.push('help')
+  return commands
+}
 
 /** How long a rendered menu stays addressable by its callback buttons. */
 export const MENU_TTL_MS = 30 * 60 * 1000
@@ -47,11 +94,19 @@ export const CHAT_PAGE_SIZE = 10
  * is not Russian falls back to English.
  *
  * @param locale - a Telegram `language_code`, such as `ru`.
+ * @param options.restart - mention `/restart` in the help text. The command is
+ *   absent from the menu unless a restart can run, and a help line for a command
+ *   the menu does not list would advertise something the chat cannot do.
  * @returns the table of strings for that sender.
  */
-export function botMessages (locale) {
+export function botMessages (locale, { restart = false } = {}) {
   const russian = typeof locale === 'string' && locale.toLowerCase().startsWith('ru')
-  return russian ? RU : EN
+  const table = russian ? RU : EN
+  if (restart !== true) return table
+  const lines = table.help.split('\n')
+  const at = lines.findIndex((line) => line.startsWith('/help '))
+  if (at !== -1) lines.splice(at, 0, table.restartCommand)
+  return { ...table, help: lines.join('\n') }
 }
 
 const EN = {
@@ -146,6 +201,14 @@ const EN = {
   menuModelButton: 'Model',
   menuStatusButton: 'Status',
   menuStopButton: 'Stop',
+  restartCommand: '/restart — restart DSH; running turns will be interrupted',
+  restartAsk: 'Restart DSH? Running turns will be interrupted.',
+  restartYes: 'Yes, restart',
+  restarting: 'Restarting…',
+  restartOnline: 'DSH is back online',
+  restartUnavailable: 'Restart is unavailable: {reason}',
+  restartNoService: 'the restart service is not installed',
+  restartFailed: 'Could not restart DSH',
 }
 
 const RU = {
@@ -240,6 +303,14 @@ const RU = {
   menuModelButton: 'Модель',
   menuStatusButton: 'Состояние',
   menuStopButton: 'Стоп',
+  restartCommand: '/restart — перезапустить DSH; идущие ходы прервутся',
+  restartAsk: 'Перезапустить DSH? Идущие ходы прервутся',
+  restartYes: 'Да, перезапустить',
+  restarting: 'Перезапускаю…',
+  restartOnline: 'DSH снова в сети',
+  restartUnavailable: 'Перезапуск недоступен: {reason}',
+  restartNoService: 'служба перезапуска не установлена',
+  restartFailed: 'Не удалось перезапустить DSH',
 }
 
 /**
@@ -249,10 +320,12 @@ const RU = {
  * description follows the locale, which is why this is derived from the same
  * table the bot answers with.
  *
- * @param messages - a table from {@link botMessages}.
+ * @param messages - a table from {@link botMessages}, built with the same
+ *   `restart` flag so `/restart` has a description instead of its bare name.
+ * @param options.restart - include `/restart`. Must match the help text.
  * @returns `{ command, description }` pairs within the platform limits.
  */
-export function commandPayload (messages) {
+export function commandPayload (messages, { restart = false } = {}) {
   const describe = (command) => {
     const line = messages.help.split('\n').find((line) => line.startsWith(`/${command} `))
     // A command with no help line still needs a description: the Bot API refuses
@@ -263,7 +336,7 @@ export function commandPayload (messages) {
     // every menu entry read "— pick the chat".
     return line.slice(command.length + 1).replace(/^\s*[\u2014\u2013-]+\s*/, '').trim() || command
   }
-  return BOT_COMMANDS.map((command) => ({ command, description: describe(command).slice(0, 256) }))
+  return botCommands({ restart }).map((command) => ({ command, description: describe(command).slice(0, 256) }))
 }
 
 /**
@@ -698,6 +771,26 @@ export function renderGreeting ({ hasChat, messages }) {
 }
 
 /**
+ * The confirmation a `/restart` shows before anything is restarted.
+ *
+ * One button, and its payload is `x:<menuId>:0`. The letter is unused by the
+ * other menus (`a`, `c`, `m`, `r`, `y`, `q`); `d`, `p`, `f`, `g` and `n` are
+ * reserved for other commands and must not be taken here. The runtime stores
+ * the menu as `kind: 'restart-confirm'`, and a press whose record is anything
+ * else is stale rather than a restart.
+ *
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup }`.
+ */
+export function renderRestartConfirm ({ menuId, messages }) {
+  return {
+    text: messages.restartAsk,
+    markup: keyboard([button(messages.restartYes, `x:${menuId}:0`)]),
+  }
+}
+
+/**
  * What `/status` prints.
  *
  * @param options.session - the bound Session summary, when there is one.
@@ -1071,6 +1164,24 @@ export class MenuStore {
     }
     if (entry.chatId !== chatId) return undefined
     return entry.value
+  }
+
+  /**
+   * Read one menu and forget it.
+   *
+   * `get` leaves the record, which is what a list wants: the same menu is
+   * pressed again to pick a different row. A confirmation must not stay
+   * pressable, and the forget has to happen before the caller awaits anything,
+   * because the next update is handled only after the first await.
+   *
+   * @param id - menu id from a callback payload.
+   * @param chatId - chat that pressed the button.
+   * @returns the value, or undefined when the menu is gone or belongs elsewhere.
+   */
+  take (id, chatId) {
+    const value = this.get(id, chatId)
+    if (value !== undefined) this.byId.delete(id)
+    return value
   }
 
   /** Drop expired menus, then the oldest ones above the cap, for one chat. */

@@ -556,11 +556,36 @@ Telegram redeliver the same update; the secret Telegram must present in
 | `/status` | the chat in effect, its model and what it is doing |
 | `/chats` | list this machine's chats and switch to one |
 | `/archive` | list the archived chats; picking one restores it and switches to it |
+| `/restart` | restart the desktop app; only while a restart is available |
 | `/help` | the command list |
 
 The order is the order of the command menu and of the buttons under the help
 text: what a turn needs first, then what describes it, then the lists and the
-help.
+help. `/restart` sits just before `/help` when it is present, and it is not one
+of those buttons.
+
+`/restart` is published only while another plugin's `appRestart` service reports
+that a restart can run (`status().available === true`). The bot reads that
+service with `ctx.get` and does not require it: without the plugin the menu,
+`/help` and every other command stay as they are. When the answer changes, the
+menu is sent to Telegram again; an update that finds the same set does not call
+`setMyCommands` a second time.
+
+Sending `/restart` while it is available asks "Restart DSH? Running turns will
+be interrupted." with one button, **Yes, restart**. The press answers the
+button, says **Restarting…**, remembers the chat (`mobile-access/telegram-restart`,
+the chat id, the time and the process id), and only then calls `restart({ via: 'telegram' })`.
+After the app is back, the next start of the bot tells that chat "DSH is back
+online" and deletes the note. If that send does not get through, the next
+update the bot handles tries again. A note that still names this process is left in
+place and not announced: the app has not restarted yet. A note older than ten
+minutes is deleted with nothing sent. A restart that returns a refusal, or throws, deletes the note too
+and sends the reason, so the next start does not claim the app just came back.
+Typing `/restart` when the service is missing or reports itself unavailable
+answers "Restart is unavailable:" plus the reason, and does not restart anything.
+The two fixed reasons the restart plugin reports, and the sentence that names
+an executable it could not find, are shown in Russian when the chat is Russian.
+Any other reason is passed through as the plugin wrote it.
 
 A plain message becomes a prompt, and the answer arrives as a rich message —
 Markdown, tables and formulas — which holds 32 768 characters against the 4 096
@@ -685,8 +710,8 @@ The page is served at `/mobile/app` by this Host. The **Open** button in the bot
 row in the chat list reaches it only when the bot's Main Web App points at that
 path: the button takes its address from the Main Web App, which is a @BotFather
 setting the Bot API cannot write. The button beside the input field is a
-different one — it belongs to this plugin and opens the command list, because the
-bot has seven commands and without it they are reachable only through `/help`.
+different one — it belongs to this plugin and opens the command list, because
+without it the commands are reachable only through `/help`.
 
 The page is not a second client: it checks that the launch was signed by this bot
 and that the sender is on the allowed list, and then points you back to the chat,
@@ -709,9 +734,11 @@ trusted — not even a field that would only change the wording.
 
 The input-row button is written together with the webhook: the token is already
 checked by then, and nothing else is a reason to spend a Bot API call on it. The
-list it opens is `setMyCommands`: seven commands in English and the same seven in
-Russian, in the order they are used — `/new`, `/stop`, `/model`, `/status`,
-`/chats`, `/archive`, `/help`. `/start` is not in the list: Telegram sends it when
+list it opens is `setMyCommands`: `/new`, `/stop`, `/model`, `/status`,
+`/chats`, `/archive` and `/help`, in English and the same list in Russian, in
+the order they are used. `/restart` is inserted before `/help` in both languages
+while a restart is available, and removed again when it is not; the same set is
+not published twice. `/start` is not in the list: Telegram sends it when
 someone opens the chat, but it prints the same help text `/help` does, so the only
 thing it would add is an extra entry. If Telegram refuses the button, the delivery
 still counts as working and the registration is retried on the next health beat.

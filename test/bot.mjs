@@ -11,8 +11,8 @@
 import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 
-import { CHAT_RECORD, createTelegramBot } from '../bot-runtime.js'
-import { MENU_TTL_MS, commandPayload, botMessages } from '../bot.js'
+import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
+import { MENU_TTL_MS, commandPayload, botCommands, botMessages } from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { readUpdate } from '../webhook.js'
 
@@ -190,9 +190,14 @@ function makeWorld (options = {}) {
     async modifyRecord (key, mutate) {
       const current = records.get(key)
       const next = await mutate(current)
+      // The real seam leaves the entry when `mutate` returns undefined.
       if (next === undefined) return current
       records.set(key, next)
       return next
+    },
+    // `CredentialProvider.deleteRecord`: removing an absent record is a no-op.
+    async deleteRecord (key) {
+      records.delete(key)
     },
   }
   const ctx = {
@@ -1953,6 +1958,512 @@ scenario('a record written before languages were stored is still readable', asyn
   await flush()
   assert.equal(world.bot.bindings.get('42'), 's1', 'the binding survives the upgrade')
   assert.equal(world.warnings.some((line) => line.includes('chat bindings')), false, 'and is not reported as corrupt')
+})
+
+/**
+ * A stand-in for the `appRestart` service. It never restarts a process: it
+ * records the request and returns whatever the scenario asked for.
+ *
+ * @param options.available - what `status().available` reports.
+ * @param options.reason - what `status().reason` reports when a restart cannot run.
+ * @param options.result - the `{ ok, text }` `restart` resolves, when it does not throw.
+ * @param options.fail - an error `restart` throws.
+ * @returns the service, with `calls` in the order `restart` was awaited.
+ */
+function fakeRestart ({ available = true, reason = null, result, fail } = {}) {
+  const calls = []
+  return {
+    calls,
+    status () {
+      return { available, reason }
+    },
+    async restart (request) {
+      calls.push(request)
+      if (fail !== undefined) throw fail
+      return result ?? { ok: true, text: 'Restarting the desktop app.' }
+    },
+  }
+}
+
+/**
+ * One shared journal of the fakes a restart press talks to.
+ *
+ * The Bot API stub, the credential write and the restart service append here
+ * in the order the runtime awaits them, which is the order the scenario asserts.
+ *
+ * @param world - a `makeWorld` result.
+ * @param restart - the service `fakeRestart` built; it is wrapped, not replaced.
+ * @returns `{ order, service }`. `service` is what `ctx.get('appRestart')` should return.
+ */
+function watchRestart (world, restart) {
+  const order = []
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const method = String(url).slice(String(url).lastIndexOf('/') + 1)
+    let text = ''
+    if (init?.body !== undefined) {
+      try {
+        text = JSON.parse(String(init.body)).text ?? ''
+      } catch {
+        text = ''
+      }
+    }
+    if (method === 'answerCallbackQuery' || method === 'sendMessage') {
+      order.push(text === '' ? method : `${method}:${text}`)
+    }
+    return previousFetch(url, init)
+  }
+  const credentials = world.bot.ctx.credentials
+  const modify = credentials.modifyRecord.bind(credentials)
+  credentials.modifyRecord = async (key, mutate) => {
+    const written = await modify(key, mutate)
+    if (key === RESTART_NOTICE_RECORD) order.push('pendingNotice')
+    return written
+  }
+  return {
+    order,
+    service: {
+      status () {
+        return restart.status()
+      },
+      async restart (request) {
+        order.push('restart')
+        return restart.restart(request)
+      },
+    },
+  }
+}
+
+/** The callback payload of the restart button on the latest menu. */
+function restartButton (api) {
+  const rows = lastKeyboard(api)
+  const button = rows?.flat().find((entry) => String(entry.callback_data).startsWith('x:'))
+  return button?.callback_data
+}
+
+scenario('the command menu omits /restart until a restart can run, and an unchanged set is not published again', async () => {
+  const absent = makeWorld()
+  absent.bot.start()
+  await flush()
+  const without = absent.api.filter((call) => call.method === 'setMyCommands')
+  assert.equal(without.length, 2)
+  for (const call of without) {
+    assert.equal(call.params.commands.some((entry) => entry.command === 'restart'), false)
+  }
+  await absent.bot.handle(readUpdate(message('42', '42', '/help')))
+  assert.equal(absent.api.filter((call) => call.method === 'setMyCommands').length, 2,
+    'the same set is not published again')
+  assert.equal(sentTexts(absent.api).at(-1).includes('/restart'), false, '/help does not advertise a missing command')
+
+  const service = fakeRestart()
+  const services = { appRestart: service }
+  const present = makeWorld({ services })
+  present.bot.start()
+  await flush()
+  const withRestart = present.api.filter((call) => call.method === 'setMyCommands')
+  assert.equal(withRestart.length, 2)
+  assert.deepEqual(withRestart[0].params.commands.map((entry) => entry.command),
+    ['new', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
+  assert.equal(withRestart[0].params.commands.find((entry) => entry.command === 'restart').description,
+    'restart DSH; running turns will be interrupted')
+  assert.equal(withRestart[1].params.language_code, 'ru')
+  assert.equal(withRestart[1].params.commands.find((entry) => entry.command === 'restart').description,
+    'перезапустить DSH; идущие ходы прервутся')
+  await present.bot.handle(readUpdate(message('42', '42', '/help')))
+  assert.equal(present.api.filter((call) => call.method === 'setMyCommands').length, 2,
+    'publishing the same set again is skipped')
+  assert.match(sentTexts(present.api).at(-1), /\/restart — restart DSH/)
+
+  // The set changed under a running bot: the next update publishes, and the one
+  // after that does not.
+  services.appRestart = undefined
+  await present.bot.handle(readUpdate(message('42', '42', '/status')))
+  const after = present.api.filter((call) => call.method === 'setMyCommands')
+  assert.equal(after.length, 4, 'a changed set is published again, in both languages')
+  assert.equal(after[2].params.commands.some((entry) => entry.command === 'restart'), false)
+  assert.equal(after[3].params.commands.some((entry) => entry.command === 'restart'), false)
+  await present.bot.handle(readUpdate(message('42', '42', '/help')))
+  assert.equal(present.api.filter((call) => call.method === 'setMyCommands').length, 4)
+})
+
+scenario('commandPayload keeps the everyday menu unless a restart is offered', async () => {
+  assert.deepEqual(botCommands(), ['new', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
+  assert.deepEqual(botCommands({ restart: true }),
+    ['new', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
+  for (const locale of ['en', 'ru']) {
+    const commands = commandPayload(botMessages(locale, { restart: true }), { restart: true })
+    const restart = commands.find((entry) => entry.command === 'restart')
+    assert.ok(restart !== undefined)
+    assert.doesNotMatch(restart.description, /^[\s\u2014\u2013-]/)
+    assert.ok(restart.description.length > 'restart'.length)
+  }
+  assert.equal(botMessages('en').restartOnline, 'DSH is back online')
+  assert.equal(botMessages('ru').restartOnline, 'DSH снова в сети')
+  assert.equal(botMessages('ru').restartAsk, 'Перезапустить DSH? Идущие ходы прервутся')
+  assert.equal(botMessages('ru').restarting, 'Перезапускаю…')
+  assert.equal(botMessages('ru').restartYes, 'Да, перезапустить')
+})
+
+scenario('/restart without a usable service explains and does nothing', async () => {
+  const missing = makeWorld()
+  missing.bot.start()
+  await flush()
+  await missing.bot.handle(readUpdate(message('42', '42', '/restart')))
+  assert.match(sentTexts(missing.api).at(-1), /Restart is unavailable: the restart service is not installed/)
+  assert.equal(restartButton(missing.api), undefined, 'no confirmation is offered')
+
+  const refused = fakeRestart({
+    available: false,
+    reason: 'Restarting works only inside the desktop app.',
+  })
+  const world = makeWorld({ services: { appRestart: refused } })
+  world.bot.start()
+  await flush()
+  assert.equal(world.api.filter((call) => call.method === 'setMyCommands')
+    .every((call) => call.params.commands.some((entry) => entry.command === 'restart') === false), true)
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  assert.match(sentTexts(world.api).at(-1), /Restart is unavailable: Restarting works only inside the desktop app\./)
+  assert.equal(refused.calls.length, 0, 'available: false does not call restart')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
+
+  const russian = message('42', '42', '/restart')
+  russian.message.from.language_code = 'ru'
+  await world.bot.handle(readUpdate(russian))
+  assert.match(sentTexts(world.api).at(-1), /Перезапуск недоступен: Restarting works only inside the desktop app\./)
+})
+
+scenario('a Russian chat hears the restart plugin\'s fixed reasons in Russian', async () => {
+  const reasons = [
+    [
+      'Restarting the app is supported in the macOS and Windows desktop apps only.',
+      'Перезапуск недоступен: перезапуск есть только в настольных приложениях для macOS и Windows',
+    ],
+    [
+      'Restarting works only inside the DeepSeek Harness desktop app, because it restarts that app.',
+      'Перезапуск недоступен: перезапуск работает только внутри настольного приложения DeepSeek Harness, потому что перезапускает именно его',
+    ],
+    [
+      'The restart plugin could not locate the app executable from app.exe.',
+      'Перезапуск недоступен: плагин перезапуска не нашёл исполняемый файл приложения: app.exe',
+    ],
+  ]
+  for (const [reason, expected] of reasons) {
+    const service = fakeRestart({ available: false, reason })
+    const world = makeWorld({ services: { appRestart: service } })
+    world.bot.start()
+    await flush()
+    const update = message('42', '42', '/restart')
+    update.message.from.language_code = 'ru'
+    await world.bot.handle(readUpdate(update))
+    assert.equal(sentTexts(world.api).at(-1), expected)
+    assert.equal(service.calls.length, 0)
+  }
+  const english = fakeRestart({ available: false, reason: reasons[0][0] })
+  const world = makeWorld({ services: { appRestart: english } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  assert.equal(sentTexts(world.api).at(-1), `Restart is unavailable: ${reasons[0][0]}`)
+})
+
+scenario('confirming a restart answers, announces, records the chat, then restarts once', async () => {
+  const restart = fakeRestart()
+  const services = {}
+  const world = makeWorld({ services })
+  const watched = watchRestart(world, restart)
+  services.appRestart = watched.service
+  world.bot.start()
+  await flush()
+
+  const russian = message('42', '42', '/restart')
+  russian.message.from.language_code = 'ru'
+  await world.bot.handle(readUpdate(russian))
+  assert.match(sentTexts(world.api).at(-1), /Перезапустить DSH\? Идущие ходы прервутся/)
+  const data = restartButton(world.api)
+  assert.ok(data !== undefined, 'the confirmation has one button')
+  assert.match(data, /^x:[^:]+:0$/)
+  const menuId = data.split(':')[1]
+  assert.equal(world.bot.menus.get(menuId, '42')?.kind, 'restart-confirm')
+
+  const mark = watched.order.length
+  const pressUpdate = press('42', '42', data)
+  pressUpdate.callback_query.from.language_code = 'ru'
+  await world.bot.handle(readUpdate(pressUpdate))
+  assert.deepEqual(watched.order.slice(mark), [
+    'answerCallbackQuery',
+    'sendMessage:Перезапускаю…',
+    'pendingNotice',
+    'restart',
+  ])
+  assert.equal(restart.calls.length, 1, 'restart is called once')
+  assert.deepEqual(restart.calls[0], { via: 'telegram' })
+  const note = world.records.get(RESTART_NOTICE_RECORD)
+  assert.equal(note?.payload?.chatId, '42')
+  assert.equal(typeof note?.payload?.at, 'number')
+  // The process did not actually exit, so the note stays until the next start.
+  assert.equal(sentTexts(world.api).some((text) => text.includes('DSH снова в сети')), false)
+})
+
+scenario('a restart confirmation that is stale, foreign, or the wrong menu does not restart', async () => {
+  const restart = fakeRestart()
+  const world = makeWorld({ users: ['42', '99'], services: { appRestart: restart } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const data = restartButton(world.api)
+  const menuId = data.split(':')[1]
+
+  // The menu store's own lifetime, not the restart note's: thirty minutes.
+  world.bot.menus.byId.get(menuId).at = Date.now() - (31 * 60 * 1000)
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    /out of date/)
+  assert.equal(restart.calls.length, 0, 'an expired menu does not restart')
+
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const fresh = restartButton(world.api)
+  await world.bot.handle(readUpdate(press('99', '99', fresh)))
+  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    /out of date/)
+  assert.equal(restart.calls.length, 0, 'another chat\'s menu does not restart')
+
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const chatButton = lastKeyboard(world.api).flat().find((entry) => entry.callback_data.startsWith('c:'))
+  const otherId = chatButton.callback_data.split(':')[1]
+  assert.equal(world.bot.menus.get(otherId, '42')?.kind, 'chats')
+  await world.bot.handle(readUpdate(press('42', '42', `x:${otherId}:0`)))
+  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    /out of date/)
+  assert.equal(restart.calls.length, 0, 'a menu of another kind does not restart')
+
+  await world.bot.handle(readUpdate(press('42', '7', fresh)))
+  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    /only answers its owner/)
+  assert.equal(restart.calls.length, 0, 'an account outside the allowlist does not restart')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
+})
+
+scenario('a pending restart notice is delivered once on start and then forgotten', async () => {
+  const world = makeWorld()
+  let deleted = 0
+  const remove = world.bot.ctx.credentials.deleteRecord.bind(world.bot.ctx.credentials)
+  world.bot.ctx.credentials.deleteRecord = async (key) => {
+    deleted += 1
+    await remove(key)
+  }
+  world.records.set(RESTART_NOTICE_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chatId: '42', at: Date.now() },
+  })
+  const stop = world.bot.start()
+  await flush()
+  const online = world.api.filter((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH is back online')
+  assert.equal(online.length, 1)
+  assert.equal(String(online[0].params.chat_id), '42')
+  assert.equal(deleted, 1, 'the note is removed with deleteRecord')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), false, 'the note is deleted after it is sent')
+
+  stop()
+  world.bot.start()
+  await flush()
+  assert.equal(world.api.filter((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH is back online').length, 1, 'a second start does not send it again')
+
+  const russian = makeWorld()
+  russian.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: {}, locales: { 42: 'ru' } },
+  })
+  russian.records.set(RESTART_NOTICE_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chatId: '42', at: Date.now() },
+  })
+  russian.bot.start()
+  await flush()
+  const ru = russian.api.filter((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH снова в сети')
+  assert.equal(ru.length, 1, 'the note speaks the language stored for that chat')
+  assert.equal(russian.records.has(RESTART_NOTICE_RECORD), false)
+})
+
+scenario('a failed restart drops the notice, so the next start does not say the app is back', async () => {
+  for (const failure of [
+    { result: { ok: false, text: 'Restarting works only inside the desktop app.' } },
+    { fail: new Error('the helper did not start') },
+  ]) {
+    const restart = fakeRestart(failure)
+    const world = makeWorld({ services: { appRestart: restart } })
+    const stop = world.bot.start()
+    await flush()
+    await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+    await world.bot.handle(readUpdate(press('42', '42', restartButton(world.api))))
+    assert.equal(restart.calls.length, 1)
+    assert.equal(world.records.has(RESTART_NOTICE_RECORD), false, 'the note does not survive a failure')
+    const texts = sentTexts(world.api)
+    assert.equal(texts.some((text) => text.includes('DSH is back online')), false)
+    assert.equal(texts.some((text) => text.includes('DSH снова в сети')), false)
+    if (failure.result !== undefined) {
+      assert.match(texts.at(-1), /Restarting works only inside the desktop app\./)
+    } else {
+      assert.match(texts.at(-1), /Could not restart DSH: the helper did not start/)
+    }
+
+    stop()
+    const mark = world.api.length
+    world.bot.start()
+    await flush()
+    const later = world.api.slice(mark).filter((call) => call.method === 'sendMessage').map((call) => call.params.text)
+    assert.equal(later.some((text) => String(text).includes('back online')), false,
+      'the next start does not announce a restart that failed')
+    assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
+  }
+})
+
+scenario('a second confirmation does not restart again or erase the note of the first', async () => {
+  const restart = fakeRestart()
+  const world = makeWorld({ services: { appRestart: restart } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const data = restartButton(world.api)
+  const menuId = data.split(':')[1]
+  const modify = world.bot.ctx.credentials.modifyRecord.bind(world.bot.ctx.credentials)
+  let menuGoneBeforeNotice = false
+  world.bot.ctx.credentials.modifyRecord = async (key, mutate) => {
+    if (key === RESTART_NOTICE_RECORD) {
+      menuGoneBeforeNotice = world.bot.menus.get(menuId, '42') === undefined
+    }
+    return modify(key, mutate)
+  }
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(menuGoneBeforeNotice, true, 'the confirmation is gone before the note is written')
+  assert.equal(restart.calls.length, 1)
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), true)
+  assert.equal(world.bot.menus.get(menuId, '42'), undefined, 'the confirmation is consumed')
+
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(restart.calls.length, 1, 'the same button does not restart again')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), true, 'the note of the accepted restart stays')
+  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text, /out of date/)
+
+  // A second menu, pressed while the first restart is still in flight. The
+  // service would refuse it ("already underway") and that refusal must not
+  // delete the note the first request stored.
+  const again = fakeRestart()
+  const second = makeWorld({ services: { appRestart: again } })
+  const original = again.restart
+  let nested = false
+  again.restart = async (request) => {
+    if (nested === false) {
+      nested = true
+      const outcome = await original(request)
+      // The first request is still in flight from the handler's point of view.
+      // A second confirmation here is what used to start another restart and,
+      // when that one was refused, delete the note the first one had stored.
+      await second.bot.handle(readUpdate(press('42', '42', other)))
+      return outcome
+    }
+    return { ok: false, text: 'A restart is already in progress.' }
+  }
+  second.bot.start()
+  await flush()
+  await second.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const first = restartButton(second.api)
+  await second.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const other = restartButton(second.api)
+  assert.notEqual(first, other)
+  await second.bot.handle(readUpdate(press('42', '42', first)))
+  assert.equal(again.calls.length, 1, 'the in-flight restart is the only call')
+  assert.equal(second.records.has(RESTART_NOTICE_RECORD), true)
+  assert.equal(sentTexts(second.api).some((text) => text.includes('already')), false)
+})
+
+scenario('a restart notice the start could not send is delivered on the next update', async () => {
+  const world = makeWorld({ fail: { sendMessage: { description: 'network down' } } })
+  world.records.set(RESTART_NOTICE_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chatId: '42', at: Date.now(), pid: process.pid + 1 },
+  })
+  world.bot.start()
+  await flush()
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), true, 'a failed send keeps the note')
+  assert.equal(world.api.some((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH is back online'), true, 'the start did try')
+
+  world.api.refuse.delete('sendMessage')
+  const mark = world.api.length
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  const later = world.api.slice(mark).filter((call) => call.method === 'sendMessage')
+  assert.equal(later.some((call) => call.params.text === 'DSH is back online'), true,
+    'the next update delivers the note')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
+  const after = world.api.length
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.equal(world.api.slice(after).some((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH is back online'), false, 'a delivered note is not sent again')
+})
+
+scenario('a restart note from this process is not announced as a return', async () => {
+  const restart = fakeRestart()
+  const world = makeWorld({ services: { appRestart: restart } })
+  const stop = world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  await world.bot.handle(readUpdate(press('42', '42', restartButton(world.api))))
+  assert.equal(world.records.get(RESTART_NOTICE_RECORD)?.payload?.pid, process.pid)
+  assert.equal(sentTexts(world.api).some((text) => text.includes('back online')), false)
+
+  stop()
+  const mark = world.api.length
+  const mid = world.bot.start()
+  await flush()
+  const during = world.api.slice(mark).filter((call) => call.method === 'sendMessage')
+  assert.equal(during.some((call) => String(call.params.text).includes('back online')), false,
+    'starting the bot again in this process does not announce a return')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), true, 'the note stays for the process that actually restarts')
+
+  world.records.get(RESTART_NOTICE_RECORD).payload.pid = process.pid + 1
+  mid()
+  const again = world.bot.start()
+  await flush()
+  const online = world.api.filter((call) => call.method === 'sendMessage'
+    && call.params.text === 'DSH is back online')
+  assert.equal(online.length, 1, 'a different process id is the app coming back')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
+  again()
+})
+
+scenario('an accepted restart can be asked again once its note has expired', async () => {
+  const restart = fakeRestart()
+  const world = makeWorld({ services: { appRestart: restart } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  await world.bot.handle(readUpdate(press('42', '42', restartButton(world.api))))
+  assert.equal(restart.calls.length, 1)
+  assert.equal(world.bot.restartInFlight, true, 'an accepted restart stays in flight while its note is fresh')
+
+  // The helper did not exit this process. The note is now older than the ten
+  // minutes the bot keeps it; the clock itself is not waited on.
+  world.records.get(RESTART_NOTICE_RECORD).payload.at = Date.now() - RESTART_NOTICE_TTL_MS - 1
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const again = restartButton(world.api)
+  assert.ok(again !== undefined, 'a fresh confirmation is offered')
+  await world.bot.handle(readUpdate(press('42', '42', again)))
+  assert.equal(restart.calls.length, 2, 'the expired note lets another restart run')
+})
+
+scenario('a restart notice older than ten minutes is deleted and not sent', async () => {
+  const world = makeWorld()
+  world.records.set(RESTART_NOTICE_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chatId: '42', at: Date.now() - RESTART_NOTICE_TTL_MS - 1 },
+  })
+  world.bot.start()
+  await flush()
+  assert.equal(world.api.some((call) => call.method === 'sendMessage'), false, 'an old note sends nothing')
+  assert.equal(world.records.has(RESTART_NOTICE_RECORD), false, 'an old note is deleted')
 })
 
 let failed = 0
