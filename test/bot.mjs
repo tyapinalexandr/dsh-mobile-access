@@ -1167,6 +1167,21 @@ scenario('a stale menu says so instead of selecting anything', async () => {
 })
 
 /**
+ * A thrown value shaped like the Host `SettingsConflictError` on `dsh-v0.2.3-alpha.2`.
+ *
+ * @param message - diagnostic text; defaults to the service's usual wording.
+ */
+function fakeSettingsConflictError (message) {
+  const text = message ?? 'settings namespace "llm-deepseek" changed since it was read (expected revision 4, now 5)'
+  const err = new Error(text)
+  err.name = 'SettingsConflictError'
+  err.code = 'SETTINGS_CONFLICT'
+  err.expected = 4
+  err.actual = 5
+  return err
+}
+
+/**
  * Settings and LLM stubs for fast-mode scenarios.
  *
  * @param options - overrides for catalog, stored options and mutate behaviour.
@@ -1195,11 +1210,7 @@ function fastProviderWorld (options = {}) {
       mutateCalls.push({ ns, ops, expectedRevision })
       const hook = options.onMutate?.(mutateCalls.length, ops, expectedRevision)
       if (hook instanceof Error) throw hook
-      if (hook === 'conflict') {
-        const err = new Error('settings revision conflict')
-        err.name = 'SettingsConflictError'
-        throw err
-      }
+      if (hook === 'conflict') throw fakeSettingsConflictError()
       const op = ops[0]
       if (op.op === 'set' && op.path.at(-1) === 'modelOptions') modelOptions = structuredClone(op.value)
       if (op.op === 'unset' && op.path.at(-1) === 'modelOptions') modelOptions = {}
@@ -1286,11 +1297,7 @@ scenario('turning fast off removes an empty model record and can unset the whole
 scenario('a revision conflict is retried once and can succeed on the second attempt', async () => {
   const { world, mutateCalls } = fastProviderWorld({
     onMutate (attempt) {
-      if (attempt === 1) {
-        const err = new Error('settings revision conflict')
-        err.name = 'SettingsConflictError'
-        throw err
-      }
+      if (attempt === 1) return fakeSettingsConflictError()
     },
   })
   world.bot.start()
@@ -1309,11 +1316,7 @@ scenario('a revision conflict is retried once and can succeed on the second atte
 scenario('a revision conflict retries once, then writes nothing after a second failure', async () => {
   const { world, mutateCalls } = fastProviderWorld({
     onMutate (attempt) {
-      if (attempt <= 2) {
-        const err = new Error('settings revision conflict')
-        err.name = 'SettingsConflictError'
-        throw err
-      }
+      if (attempt <= 2) return fakeSettingsConflictError()
     },
   })
   world.bot.start()
@@ -1327,7 +1330,45 @@ scenario('a revision conflict retries once, then writes nothing after a second f
   assert.equal(mutateCalls.length, 2)
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
   assert.match(String(answer.params.text), /provider settings changed or are busy/)
-  assert.match(String(answer.params.text), /settings revision conflict/)
+  assert.match(String(answer.params.text), /changed since it was read \(expected revision/)
+})
+
+scenario('a settings conflict is retried by code even when the message names no revision', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    onMutate (attempt) {
+      if (attempt === 1) return fakeSettingsConflictError('stale writer')
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls.length, 2)
+})
+
+scenario('an unrelated error whose message mentions conflict is not retried', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    onMutate () {
+      return new Error('deployment conflict: two bots claimed the same name')
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer.params.text), /Could not change fast mode/)
+  assert.match(String(answer.params.text), /deployment conflict/)
+  assert.doesNotMatch(String(answer.params.text), /provider settings changed or are busy/)
 })
 
 scenario('a model without fast skips the extra step', async () => {

@@ -2752,13 +2752,17 @@ function sparseModelOptions (current, modelId, on) {
 /**
  * Whether a settings write failed because the expected revision was stale.
  *
+ * This bot calls `settings.mutate` in-process through `lookup('settings')`, so
+ * the service throws `SettingsConflictError` with `code: 'SETTINGS_CONFLICT'`
+ * intact. Across `@Remote`, the controller rewrites that to `RemoteError` code
+ * `settings/conflict` instead; this function does not see that shape here.
+ *
  * @param cause - the thrown value.
  * @returns true when one re-read and retry is appropriate.
  */
 function settingsConflict (cause) {
-  if (cause !== null && typeof cause === 'object' && (cause).name === 'SettingsConflictError') return true
-  const message = cause instanceof Error ? cause.message : String(cause)
-  return /revision|conflict/i.test(message)
+  if (cause === null || typeof cause !== 'object') return false
+  return cause.code === 'SETTINGS_CONFLICT' || cause.name === 'SettingsConflictError'
 }
 
 /**
