@@ -28,6 +28,7 @@ import {
   botCommands,
   botMessages,
   commandPayload,
+  localizeRestartReason,
   describeStreamFrame,
   flattenReason,
   headerBlock,
@@ -1183,9 +1184,9 @@ export class TelegramBot {
       const reason = typeof status?.reason === 'string' && status.reason.trim() !== ''
         ? status.reason.trim()
         : messages.restartNoService
-      return messages.restartUnavailable.replace('{reason}', reason)
+      return messages.restartUnavailable.replace('{reason}', localizeRestartReason(messages, reason))
     } catch (cause) {
-      return messages.restartUnavailable.replace('{reason}', firstLine(cause))
+      return messages.restartUnavailable.replace('{reason}', localizeRestartReason(messages, firstLine(cause)))
     }
   }
 

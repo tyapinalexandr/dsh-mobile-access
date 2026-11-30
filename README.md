@@ -583,6 +583,9 @@ minutes is deleted with nothing sent. A restart that returns a refusal, or throw
 and sends the reason, so the next start does not claim the app just came back.
 Typing `/restart` when the service is missing or reports itself unavailable
 answers "Restart is unavailable:" plus the reason, and does not restart anything.
+The two fixed reasons the restart plugin reports, and the sentence that names
+an executable it could not find, are shown in Russian when the chat is Russian.
+Any other reason is passed through as the plugin wrote it.
 
 A plain message becomes a prompt, and the answer arrives as a rich message —
 Markdown, tables and formulas — which holds 32 768 characters against the 4 096

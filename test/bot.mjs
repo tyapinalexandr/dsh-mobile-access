@@ -1844,6 +1844,40 @@ scenario('/restart without a usable service explains and does nothing', async ()
   assert.match(sentTexts(world.api).at(-1), /Перезапуск недоступен: Restarting works only inside the desktop app\./)
 })
 
+scenario('a Russian chat hears the restart plugin\'s fixed reasons in Russian', async () => {
+  const reasons = [
+    [
+      'Restarting the app is supported in the macOS and Windows desktop apps only.',
+      'Перезапуск недоступен: перезапуск есть только в настольных приложениях для macOS и Windows',
+    ],
+    [
+      'Restarting works only inside the DeepSeek Harness desktop app, because it restarts that app.',
+      'Перезапуск недоступен: перезапуск работает только внутри настольного приложения DeepSeek Harness, потому что перезапускает именно его',
+    ],
+    [
+      'The restart plugin could not locate the app executable from app.exe.',
+      'Перезапуск недоступен: плагин перезапуска не нашёл исполняемый файл приложения: app.exe',
+    ],
+  ]
+  for (const [reason, expected] of reasons) {
+    const service = fakeRestart({ available: false, reason })
+    const world = makeWorld({ services: { appRestart: service } })
+    world.bot.start()
+    await flush()
+    const update = message('42', '42', '/restart')
+    update.message.from.language_code = 'ru'
+    await world.bot.handle(readUpdate(update))
+    assert.equal(sentTexts(world.api).at(-1), expected)
+    assert.equal(service.calls.length, 0)
+  }
+  const english = fakeRestart({ available: false, reason: reasons[0][0] })
+  const world = makeWorld({ services: { appRestart: english } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  assert.equal(sentTexts(world.api).at(-1), `Restart is unavailable: ${reasons[0][0]}`)
+})
+
 scenario('confirming a restart answers, announces, records the chat, then restarts once', async () => {
   const restart = fakeRestart()
   const services = {}

@@ -15,6 +15,41 @@
 import { MAX_CALLBACK_BYTES } from './telegram.js'
 
 /**
+ * A restart-plugin reason in the sender's language, when this bot knows that sentence.
+ *
+ * The plugin writes a fixed English sentence for the two ordinary refusals and
+ * one sentence that names the executable it could not find. A Russian chat
+ * would otherwise read that English inside «Перезапуск недоступен:». Anything
+ * else — a helper error, a pid, a path the bot has not seen — stays as the
+ * plugin wrote it.
+ *
+ * @param messages - a table from {@link botMessages}.
+ * @param reason - `status().reason`, or the text of a thrown error.
+ * @returns the reason to put after the colon.
+ */
+export function localizeRestartReason (messages, reason) {
+  if (typeof reason !== 'string' || messages?.restartUnavailable !== RU.restartUnavailable) return reason
+  const known = RESTART_REASONS_RU.get(reason)
+  if (known !== undefined) return known
+  const prefix = 'The restart plugin could not locate the app executable from '
+  if (reason.startsWith(prefix) && reason.endsWith('.')) {
+    return `плагин перезапуска не нашёл исполняемый файл приложения: ${reason.slice(prefix.length, -1)}`
+  }
+  return reason
+}
+
+const RESTART_REASONS_RU = new Map([
+  [
+    'Restarting the app is supported in the macOS and Windows desktop apps only.',
+    'перезапуск есть только в настольных приложениях для macOS и Windows',
+  ],
+  [
+    'Restarting works only inside the DeepSeek Harness desktop app, because it restarts that app.',
+    'перезапуск работает только внутри настольного приложения DeepSeek Harness, потому что перезапускает именно его',
+  ],
+])
+
+/**
  * Commands published with `setMyCommands`; the Bot API allows at most 100.
  *
  * The order here is the order the menu shows, so it is the order of use: the two
