@@ -26,8 +26,10 @@ import {
   MenuStore,
   asRichMarkdown,
   assistantText,
+  botCommands,
   botMessages,
   commandPayload,
+  localizeRestartReason,
   describeStreamFrame,
   flattenReason,
   headerBlock,
@@ -39,6 +41,7 @@ import {
   renderGreeting,
   renderModelMenu,
   renderQuestion,
+  renderRestartConfirm,
   renderStatus,
   shortPath,
   shortTitle,
@@ -63,6 +66,22 @@ import {
 
 /** Where the chat-to-Session binding lives; a grant record of this plugin. */
 export const CHAT_RECORD = 'mobile-access/telegram-chats'
+
+/**
+ * Where a confirmed `/restart` remembers the chat that should be told the app
+ * is back. A record of its own, so a chat binding written a moment later cannot
+ * erase it and a binding read cannot mistake it for a Session id.
+ */
+export const RESTART_NOTICE_RECORD = 'mobile-access/telegram-restart'
+
+/**
+ * How long a restart note stays worth sending, in milliseconds.
+ *
+ * The app is back within seconds when the restart worked. A note older than
+ * this was left behind by a restart that never returned, and announcing it when
+ * the operator starts the app by hand would claim a restart that did not happen.
+ */
+export const RESTART_NOTICE_TTL_MS = 10 * 60 * 1000
 
 /** How often a growing draft may be replaced, in milliseconds. */
 const DRAFT_INTERVAL_MS = 1_200
@@ -184,6 +203,10 @@ export class TelegramBot {
     this.bindingAttempts = 0
     this.announcedFor = ''
     this.started = false
+    // Set synchronously when a confirmation is accepted, and left set when the
+    // service accepts the restart. A second press must not call `restart` again
+    // and must not delete the note the accepted request stored.
+    this.restartInFlight = false
     // The last model catalog read for a header, with the moment it was read: a
     // turn draws two headers, and the second must not interrogate the provider again.
     this.headerCatalog = { at: 0, groups: [] }
@@ -224,6 +247,10 @@ export class TelegramBot {
     // `queued` and replayed as soon as the map is known.
     void this.loadBindings()
     void this.announce()
+    // A restart confirmed before this process exited left the chat id here.
+    // Delivering it is part of starting, not of the first update: the operator
+    // may not write to the bot, and the message is how they learn the app is back.
+    void this.deliverPendingNotice()
     return () => {
       this.started = false
       for (const off of offs) {
@@ -236,29 +263,39 @@ export class TelegramBot {
    * Publish the command menu for both languages Telegram can pick.
    *
    * Best effort: a refused publish costs only the menu above the input field,
-   * and the commands themselves keep working.
+   * and the commands themselves keep working. The cache key is the token plus
+   * the command set, so a restart service that appears or disappears publishes
+   * again and a second call with the same set does not.
    */
   async announce () {
     const token = await this.token()
-    if (token === '' || this.announcedFor === token) return
+    const restart = this.restartOffered()
+    const commands = botCommands({ restart })
+    // The token is part of the key and nowhere else: a log of the key would
+    // reprint the bot token, which this process is not allowed to do.
+    const key = token === '' ? '' : `${token}\u0000${commands.join(',')}`
+    if (token === '' || this.announcedFor === key) return
     try {
       // The list without `language_code` is the fallback every client shows, so a
       // failure here leaves the menu unset and is worth retrying next start.
-      const plain = await setMyCommands({ token, commands: commandPayload(botMessages('en')) })
+      const plain = await setMyCommands({
+        token,
+        commands: commandPayload(botMessages('en', { restart }), { restart }),
+      })
       if (!plain.ok) {
         this.warn(`could not publish the command menu: ${plain.description}`)
         return
       }
       const russian = await setMyCommands({
         token,
-        commands: commandPayload(botMessages('ru')),
+        commands: commandPayload(botMessages('ru', { restart }), { restart }),
         languageCode: 'ru',
       })
       // Russian is an extra, not the fallback: English stays the menu a client
       // with no Russian preference sees, so a refusal here is reported and the
       // cache still records the publish rather than re-spending both calls.
       if (!russian.ok) this.warn(`could not publish the Russian command menu: ${russian.description}`)
-      this.announcedFor = token
+      this.announcedFor = key
     } catch (cause) {
       this.warn(`could not publish the command menu: ${firstLine(cause)}`)
     }
@@ -270,6 +307,13 @@ export class TelegramBot {
    * @param update - a classified update from `readUpdate`.
    */
   async handle (update) {
+    // A start that could not reach Telegram leaves the note. The next update
+    // is the retry: waiting for another process start would usually outlive
+    // the ten-minute note.
+    await this.deliverPendingNotice()
+    // Before the update is acted on, so a service that just became available
+    // is already in the menu the client shows for this chat.
+    await this.announce()
     await this.loadBindings()
     if (update.kind === 'callback') return this.onCallback(update)
     if (update.kind === 'message') return this.onMessage(update)
@@ -399,7 +443,9 @@ export class TelegramBot {
   async onMessage (update) {
     const chatId = update.chatId
     if (chatId === '') return
-    const messages = botMessages(update.locale)
+    // `/help` is this table's `help` string, so the restart line is added here
+    // and only here: a callback does not print the command list.
+    const messages = botMessages(update.locale, { restart: this.restartOffered() })
     const known = this.locales.get(chatId)
     this.locales.set(chatId, update.locale)
     // Written once per chat, not on every message: a language rarely changes, and
@@ -447,6 +493,7 @@ export class TelegramBot {
       case 'model': return this.showModels(chatId, messages)
       case 'status': return this.showStatus(chatId, messages)
       case 'stop': return this.stopTurn(chatId, messages)
+      case 'restart': return this.askRestart(chatId, messages)
       default: return this.greeting(chatId, messages)
     }
   }
@@ -1122,7 +1169,256 @@ export class TelegramBot {
       await this.pickEffort(update.callbackId, update, id, rest[0], messages)
       return
     }
+    if (kind === 'x') {
+      await this.onRestartChoice(update, id, rest[0], messages)
+      return
+    }
     await this.answerCall(update.callbackId, messages.menuStale)
+  }
+
+  /**
+   * Ask whether to restart, or say why it cannot be done.
+   *
+   * A direct `/restart` with no service, or with one that reports itself
+   * unavailable, answers with the reason and does not offer the button: a
+   * button that can only fail is worse than the sentence.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   */
+  async askRestart (chatId, messages) {
+    const refusal = this.restartRefusal(messages)
+    if (refusal !== undefined) {
+      await this.say(chatId, refusal)
+      return
+    }
+    const menuId = this.menus.put(chatId, { kind: 'restart-confirm' })
+    const view = renderRestartConfirm({ menuId, messages })
+    await this.say(chatId, view.text, view.markup)
+  }
+
+  /**
+   * Whether `appRestart` currently says a restart can run.
+   *
+   * The service is optional. A Host without the restart plugin, a disposed
+   * plugin, or a `status` that throws all read as "not offered": the menu then
+   * omits `/restart` and the bot keeps answering everything else.
+   *
+   * @returns true only for `status().available === true`.
+   */
+  restartOffered () {
+    const service = this.lookup('appRestart')
+    if (service === undefined || typeof service.status !== 'function') return false
+    try {
+      return service.status()?.available === true
+    } catch (cause) {
+      this.warn(`could not read whether a restart is available: ${firstLine(cause)}`)
+      return false
+    }
+  }
+
+  /**
+   * The sentence a `/restart` shows when a restart must not run, or undefined
+   * when the button should be offered.
+   *
+   * @param messages - the sender's table.
+   * @returns the refusal, in the sender's language, or undefined.
+   */
+  restartRefusal (messages) {
+    const service = this.lookup('appRestart')
+    const fallback = messages.restartUnavailable.replace('{reason}', messages.restartNoService)
+    if (service === undefined || typeof service.status !== 'function') return fallback
+    try {
+      const status = service.status()
+      if (status?.available === true) return undefined
+      const reason = typeof status?.reason === 'string' && status.reason.trim() !== ''
+        ? status.reason.trim()
+        : messages.restartNoService
+      return messages.restartUnavailable.replace('{reason}', localizeRestartReason(messages, reason))
+    } catch (cause) {
+      return messages.restartUnavailable.replace('{reason}', localizeRestartReason(messages, firstLine(cause)))
+    }
+  }
+
+  /**
+   * Act on the restart confirmation, or refuse it.
+   *
+   * The menu record has to exist, belong to this chat and be a restart
+   * confirmation. Anything else — a stale id, another chat's menu, or the id
+   * of a chat list — is `menuStale`, and the restart service is not called.
+   * `menus.get` already drops an expired record and a record stored for a
+   * different chat, so those arrive here as a missing menu.
+   *
+   * A press that does confirm runs in one order and each step is awaited: the
+   * callback is answered, the chat is told the restart is underway, the chat id
+   * is stored, and only then is the service asked. The service's `restart` is
+   * asynchronous; not awaiting it would race the process exit against the write.
+   *
+   * @param update - the callback update.
+   * @param menuId - menu id from the payload.
+   * @param index - button index; the only button is `0`.
+   * @param messages - the sender's table.
+   */
+  async onRestartChoice (update, menuId, index, messages) {
+    const menu = this.menus.get(menuId, update.chatId)
+    if (menu?.kind !== 'restart-confirm' || index !== '0') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    // Consume before the first await. A second tap of this button is handled
+    // only once this function yields, and by then the record is gone, so it
+    // cannot start another restart or delete the note this one is about to store.
+    this.menus.take(menuId, update.chatId)
+    if (this.restartInFlight === true) {
+      await this.answerCall(update.callbackId, messages.restarting)
+      return
+    }
+    this.restartInFlight = true
+    await this.answerCall(update.callbackId, undefined)
+    // The button stays on the message until the keyboard is dropped. The record
+    // is already gone, so a tap that lands before this edit still cannot restart.
+    await this.editPlain(update.chatId, update.messageId, messages.restartAsk, null)
+    await this.say(update.chatId, messages.restarting)
+    try {
+      await this.writePendingNotice(update.chatId)
+    } catch (cause) {
+      // No note was stored, so there is nothing to delete. Restarting anyway
+      // would quit the app with no way to say it came back.
+      this.restartInFlight = false
+      this.warn(`could not remember the restart notice: ${firstLine(cause)}`)
+      await this.say(update.chatId, `${messages.restartFailed}: ${firstLine(cause)}`)
+      return
+    }
+    const service = this.lookup('appRestart')
+    if (service === undefined || typeof service.restart !== 'function') {
+      this.restartInFlight = false
+      await this.clearPendingNotice()
+      await this.say(update.chatId, messages.restartUnavailable.replace('{reason}', messages.restartNoService))
+      return
+    }
+    let result
+    try {
+      result = await service.restart({ via: 'telegram' })
+    } catch (cause) {
+      // The process is still up. Leaving the note would make the next start
+      // say the app came back, which it did not.
+      this.restartInFlight = false
+      await this.clearPendingNotice()
+      await this.say(update.chatId, `${messages.restartFailed}: ${firstLine(cause)}`)
+      return
+    }
+    if (result?.ok !== true) {
+      this.restartInFlight = false
+      await this.clearPendingNotice()
+      const text = typeof result?.text === 'string' && result.text.trim() !== ''
+        ? result.text
+        : messages.restartFailed
+      await this.say(update.chatId, text)
+      return
+    }
+    // Accepted. The flag stays set and the note stays stored: the process is
+    // about to exit, and a later refusal must not erase this note. If this
+    // process is still here when the note expires, dropping the note also
+    // drops the flag, so another /restart can run.
+  }
+
+  /**
+   * Remember which chat confirmed a restart, and when.
+   *
+   * @param chatId - Telegram chat to tell once the app is back.
+   */
+  async writePendingNotice (chatId) {
+    const at = Date.now()
+    await this.ctx.credentials.modifyRecord(RESTART_NOTICE_RECORD, () => Promise.resolve({
+      kind: 'grant',
+      payload: { version: 1, chatId: String(chatId), at, pid: process.pid },
+    }))
+  }
+
+  /**
+   * Forget the restart note. An absent record is not an error.
+   *
+   * This is `CredentialProvider.deleteRecord`: removing a missing record is a
+   * no-op, and a `modifyRecord` that returns undefined leaves the entry where
+   * it is, so it cannot remove the note.
+   */
+  async clearPendingNotice () {
+    try {
+      await this.ctx.credentials.deleteRecord(RESTART_NOTICE_RECORD)
+    } catch (cause) {
+      this.warn(`could not drop the restart notice: ${firstLine(cause)}`)
+    }
+  }
+
+  /**
+   * The stored restart note, when it is one this bot wrote.
+   *
+   * A record in some other shape is deleted: this key belongs to the note, and
+   * a foreign payload would otherwise be re-read on every start.
+   *
+   * @returns `{ chatId, at }`, or undefined when there is nothing to send.
+   */
+  async readPendingNotice () {
+    let record
+    try {
+      record = await this.ctx.credentials.readRecord(RESTART_NOTICE_RECORD)
+    } catch (cause) {
+      this.warn(`could not read the restart notice: ${firstLine(cause)}`)
+      return undefined
+    }
+    if (record === undefined) return undefined
+    const notice = noticeOf(record)
+    if (notice === undefined) {
+      await this.clearPendingNotice()
+      return undefined
+    }
+    return notice
+  }
+
+  /**
+   * Tell the chat that confirmed a restart that the app is back, then forget it.
+   *
+   * A note older than {@link RESTART_NOTICE_TTL_MS} is deleted with nothing
+   * sent. The bindings are read first so the message uses the language that
+   * chat last wrote in, which lives in the same store.
+   */
+  deliverPendingNotice () {
+    // start() does not await this, and the first update can arrive while that
+    // attempt is still in flight. One run at a time, so the chat is not told
+    // twice that the app is back.
+    if (this.deliveringNotice !== undefined) return this.deliveringNotice
+    const run = this.deliverPendingNoticeOnce().finally(() => {
+      if (this.deliveringNotice === run) this.deliveringNotice = undefined
+    })
+    this.deliveringNotice = run
+    return run
+  }
+
+  async deliverPendingNoticeOnce () {
+    try {
+      await this.loadBindings()
+      const notice = await this.readPendingNotice()
+      if (notice === undefined) return
+      if (Date.now() - notice.at > RESTART_NOTICE_TTL_MS) {
+        await this.clearPendingNotice()
+        // The helper did not leave this process. The note was the only record
+        // that a restart was underway, and it has expired, so /restart may be
+        // asked again instead of answering "Перезапускаю…" forever.
+        this.restartInFlight = false
+        return
+      }
+      // The bot can be started again inside the process that wrote the note,
+      // for instance when a setting changes. That is not the app coming back,
+      // so the note stays until a process with a different id reads it.
+      if (notice.pid === process.pid) return
+      const messages = botMessages(this.locales.get(notice.chatId) ?? '')
+      const sent = await this.say(notice.chatId, messages.restartOnline)
+      // A chat that could not be reached keeps the note, so the next attempt
+      // tries again. Deleting it here would lose the only copy.
+      if (sent?.ok === true) await this.clearPendingNotice()
+    } catch (cause) {
+      this.warn(`could not deliver the restart notice: ${firstLine(cause)}`)
+    }
   }
 
   /**
@@ -2173,6 +2469,27 @@ function knownOf (record) {
     }
   }
   return { chats: valid, locales }
+}
+
+/**
+ * The restart note in a stored record, or undefined when the record is not one.
+ *
+ * @param record - the credential record.
+ * @returns `{ chatId, at, pid }`. `pid` is absent when the record did not store one.
+ */
+function noticeOf (record) {
+  if (record?.kind !== 'grant') return undefined
+  const payload = record.payload
+  if (payload === null || typeof payload !== 'object') return undefined
+  const chatId = typeof payload.chatId === 'string' ? payload.chatId : ''
+  const at = payload.at
+  if (chatId === '' || typeof at !== 'number' || !Number.isFinite(at)) return undefined
+  const pid = payload.pid
+  return {
+    chatId,
+    at,
+    pid: Number.isInteger(pid) && pid > 0 ? pid : undefined,
+  }
 }
 
 /**
