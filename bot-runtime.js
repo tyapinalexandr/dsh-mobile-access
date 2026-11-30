@@ -1539,11 +1539,11 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    const on = index === '1'
-    const outcome = await this.setFast(menu.selection, on, messages)
+    const requestedOn = index === '1'
+    const outcome = await this.setFast(menu.selection, requestedOn, messages, menu.entry.model.name)
     await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
     if (!outcome.ok) return
-    const label = on ? messages.fastSetOn : messages.fastSetOff
+    const label = outcome.on === true ? messages.fastSetOn : messages.fastSetOff
     await this.replace(update, `${label}: ${menu.entry.model.name}`)
   }
 
@@ -1592,9 +1592,10 @@ export class TelegramBot {
    * @param selection - `{ provider, model }`.
    * @param on - whether fast mode should be on.
    * @param messages - the sender's table.
-   * @returns `{ ok, text? }`.
+   * @param modelName - display name for replies.
+   * @returns `{ ok, text?, on? }` where `on` is the merged fast state after a successful write.
    */
-  async setFast (selection, on, messages) {
+  async setFast (selection, on, messages, modelName) {
     const settings = this.lookup('settings')
     const llm = this.lookup('llm')
     if (settings === undefined || llm === undefined
@@ -1604,6 +1605,8 @@ export class TelegramBot {
     }
     const entry = llm.listConfigurableProviders().find((candidate) => candidate?.provider === selection.provider)
     if (entry === undefined) return { ok: false, text: messages.fastFailed }
+    const displayName = typeof modelName === 'string' && modelName !== '' ? modelName : selection.model
+    const wantedOn = on === true
     const writeOnce = async () => {
       const rows = settings.describe({ redactSecrets: true })
       const row = (Array.isArray(rows) ? rows : []).find((candidate) => candidate?.ns === entry.settingsNs)
@@ -1611,20 +1614,33 @@ export class TelegramBot {
       const config = pathOf(row?.value, entry.settingsPath)
       if (config === null || typeof config !== 'object') throw new Error('provider settings are unreadable')
       const userRoot = pathOf(row?.user, entry.settingsPath)
-      const userOptions = userRoot !== null && typeof userRoot === 'object'
-        ? userRoot.modelOptions
-        : undefined
+      const baseRoot = pathOf(row?.base, entry.settingsPath)
+      const userOptions = userRoot !== null && typeof userRoot === 'object' ? userRoot.modelOptions : undefined
+      const baseOptions = baseRoot !== null && typeof baseRoot === 'object' ? baseRoot.modelOptions : undefined
       const sparse = sparseModelOptions(
         userOptions !== null && typeof userOptions === 'object' ? userOptions : {},
+        baseOptions !== null && typeof baseOptions === 'object' ? baseOptions : {},
         selection.model,
-        on,
+        wantedOn,
       )
       const modelOptionsPath = [...entry.settingsPath, 'modelOptions']
       const op = Object.keys(sparse).length === 0
         ? { op: 'unset', path: modelOptionsPath }
         : { op: 'set', path: modelOptionsPath, value: sparse }
       await settings.mutate(entry.settingsNs, [op], row.revision)
-      return { ok: true }
+      const after = settings.describe({ redactSecrets: true })
+      const afterRow = (Array.isArray(after) ? after : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      const merged = pathOf(afterRow?.value, entry.settingsPath)
+      const mergedOptions = merged !== null && typeof merged === 'object' ? merged.modelOptions : undefined
+      const entryOpts = mergedOptions !== null && typeof mergedOptions === 'object'
+        ? mergedOptions[selection.model]
+        : undefined
+      const actualOn = entryOpts !== null && typeof entryOpts === 'object' && entryOpts.fast === true
+      if (actualOn !== wantedOn) {
+        const label = actualOn === true ? messages.fastUnchangedOn : messages.fastUnchangedOff
+        return { ok: false, text: `${label}: ${displayName}` }
+      }
+      return { ok: true, on: actualOn }
     }
     try {
       return await writeOnce()
@@ -2728,36 +2744,43 @@ function reasoningOf (reasoning, selection) {
   }
 }
 
+/** Whether `modelOptions[modelId].fast` is on in one layer (absent counts as off). */
+function modelFastOn (modelOptions, modelId) {
+  const layer = modelOptions !== null && typeof modelOptions === 'object' ? modelOptions : {}
+  const entry = layer[modelId]
+  return entry !== null && typeof entry === 'object' && entry.fast === true
+}
+
 /**
- * Build a sparse `modelOptions` object after toggling fast mode on one model.
+ * Build the user-layer `modelOptions` patch for a fast toggle.
  *
- * Other models and non-fast fields on the chosen model are left unchanged; an
- * empty per-model record is removed, and an empty map is returned for unset.
- * The Models settings card builds mutate ops from the user layer only
- * (`ProviderEditor` `draftAt` / `pathOps` on dsh-v0.2.3-alpha.2:
- * packages/client/ui-settings-models/src/client/ProviderEditor.tsx#L115-L124,
- * #L308-L349, #L142-L158), not from the merged `describe().value`.
+ * Merged fast must become `wantedOn`. When the base layer already yields that
+ * value, drop `fast` from the user record (pathOps skips unchanged fields and
+ * uses unset when a draft key disappears — ProviderEditor.tsx #L149-L157,
+ * #L308-L349 on dsh-v0.2.3-alpha.2). Otherwise set explicit `fast: true|false`.
  *
- * @param current - user-layer `modelOptions`, when present.
- * @param modelId - model whose fast flag changes.
- * @param on - whether fast mode should be on.
- * @returns the next sparse object.
+ * @param userOptions - user-layer `modelOptions`.
+ * @param baseOptions - base-layer `modelOptions`.
+ * @param modelId - model being edited.
+ * @param wantedOn - merged fast state the user chose.
+ * @returns the next user-layer sparse map (empty means unset `modelOptions`).
  */
-function sparseModelOptions (current, modelId, on) {
+function sparseModelOptions (userOptions, baseOptions, modelId, wantedOn) {
   const next = {}
-  for (const [id, options] of Object.entries(current)) {
+  for (const [id, options] of Object.entries(userOptions)) {
     if (options !== null && typeof options === 'object') next[id] = { ...options }
   }
-  if (on === true) {
-    next[modelId] = { ...(next[modelId] ?? {}), fast: true }
+  const baseFast = modelFastOn(baseOptions, modelId)
+  if (baseFast === wantedOn) {
+    const prior = next[modelId]
+    if (prior === undefined) return next
+    const { fast, ...rest } = prior
+    void fast
+    if (Object.keys(rest).length === 0) delete next[modelId]
+    else next[modelId] = rest
     return next
   }
-  const prior = next[modelId]
-  if (prior === undefined) return next
-  const { fast, ...rest } = prior
-  void fast
-  if (Object.keys(rest).length === 0) delete next[modelId]
-  else next[modelId] = rest
+  next[modelId] = { ...(next[modelId] ?? {}), fast: wantedOn }
   return next
 }
 

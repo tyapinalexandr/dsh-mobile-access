@@ -1195,6 +1195,13 @@ function mergeModelOptions (base, user) {
   return merged
 }
 
+async function openFastMenuForFlash (world) {
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+}
+
 function fastProviderWorld (options = {}) {
   let revision = options.revision ?? 4
   let baseModelOptions = structuredClone(options.baseModelOptions ?? {
@@ -1203,7 +1210,9 @@ function fastProviderWorld (options = {}) {
   let userModelOptions = structuredClone(options.userModelOptions ?? options.modelOptions ?? {
     'deepseek-flash': { fast: false, context: '256k' },
   })
+  let pinnedMergedModelOptions = null
   const mergedModelOptions = () => mergeModelOptions(baseModelOptions, userModelOptions)
+  const valueModelOptions = () => pinnedMergedModelOptions ?? mergedModelOptions()
   const mutateCalls = []
   const settings = {
     describe: () => [{
@@ -1214,7 +1223,7 @@ function fastProviderWorld (options = {}) {
           { id: 'deepseek-flash', hasFast: true },
           { id: 'deepseek-pro', hasFast: false },
         ],
-        modelOptions: mergedModelOptions(),
+        modelOptions: valueModelOptions(),
         apiKey: 'must-not-appear-in-replies',
       },
       user: { modelOptions: structuredClone(userModelOptions) },
@@ -1229,6 +1238,9 @@ function fastProviderWorld (options = {}) {
       if (op.op === 'set' && op.path.at(-1) === 'modelOptions') userModelOptions = structuredClone(op.value)
       if (op.op === 'unset' && op.path.at(-1) === 'modelOptions') userModelOptions = {}
       revision += 1
+      if (options.pinMergedAfterMutate !== undefined) {
+        pinnedMergedModelOptions = structuredClone(options.pinMergedAfterMutate)
+      }
     },
   }
   const llm = {
@@ -1314,13 +1326,111 @@ scenario('fast mode mutate carries only the user-layer modelOptions, not base-on
   })
   world.bot.start()
   await flush()
-  await world.bot.handle(readUpdate(message('42', '42', '/new')))
-  await world.bot.handle(readUpdate(message('42', '42', '/model')))
-  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
-  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await openFastMenuForFlash(world)
   const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
   await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
   assert.deepEqual(mutateCalls[0].ops[0].value, { 'deepseek-flash': { fast: true } })
+})
+
+scenario('base fast on and no user override writes explicit fast off when turned off', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: {},
+    baseModelOptions: {
+      'deepseek-flash': { fast: true },
+      'deepseek-pro': { context: '128k' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  assert.deepEqual(mutateCalls[0].ops[0].value, { 'deepseek-flash': { fast: false } })
+})
+
+scenario('base fast off or absent writes explicit fast on when turned on', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: {},
+    baseModelOptions: { 'deepseek-pro': { context: '128k' } },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.deepEqual(mutateCalls[0].ops[0].value, { 'deepseek-flash': { fast: true } })
+})
+
+scenario('turning fast on when base is on and user had fast off clears the user fast override', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: {
+      'deepseek-flash': { fast: true },
+      'deepseek-pro': { context: '128k' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls[0].ops[0].op, 'unset')
+  assert.deepEqual(mutateCalls[0].ops[0].path, ['modelOptions'])
+})
+
+scenario('fast toggles leave other user fields and models untouched', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: {
+      'deepseek-flash': { fast: false, context: '256k' },
+      'deepseek-pro': { context: '512k' },
+    },
+    baseModelOptions: {
+      'deepseek-flash': { fast: true },
+      'deepseek-pro': { context: '128k' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  assert.deepEqual(mutateCalls[0].ops[0].value, {
+    'deepseek-flash': { fast: false, context: '256k' },
+    'deepseek-pro': { context: '512k' },
+  })
+})
+
+scenario('fast success reply follows the merged value after mutate, not only the button', async () => {
+  const { world } = fastProviderWorld({
+    userModelOptions: {},
+    baseModelOptions: { 'deepseek-flash': { fast: true } },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
+  assert.match(edited, /Fast mode off for: Flash$/)
+})
+
+scenario('fast replies with unchanged when merged value does not match the request', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: {},
+    baseModelOptions: { 'deepseek-flash': { fast: true } },
+    pinMergedAfterMutate: { 'deepseek-flash': { fast: true } },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer.params.text), /Fast mode did not change: currently on for: Flash$/)
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
+  assert.match(edited, /Fast:/)
+  assert.doesNotMatch(edited, /Fast mode (on|off) for: Flash$/)
 })
 
 scenario('a second press on the same fast menu is stale and does not write again', async () => {

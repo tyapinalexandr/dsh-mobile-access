@@ -156,6 +156,8 @@ const EN = {
   fastHint: 'Tap On or Off.',
   fastSetOn: 'Fast mode on for',
   fastSetOff: 'Fast mode off for',
+  fastUnchangedOn: 'Fast mode did not change: currently on for',
+  fastUnchangedOff: 'Fast mode did not change: currently off for',
   fastRefused:
     'Could not change fast mode: provider settings changed or are busy. Nothing was changed, try again',
   fastFailed: 'Could not change fast mode',
@@ -268,6 +270,8 @@ const RU = {
   fastHint: 'Нажмите Вкл или Выкл.',
   fastSetOn: 'Быстрый режим: вкл для',
   fastSetOff: 'Быстрый режим: выкл для',
+  fastUnchangedOn: 'Быстрый режим не изменился: сейчас вкл для',
+  fastUnchangedOff: 'Быстрый режим не изменился: сейчас выкл для',
   fastRefused:
     'Не удалось изменить Быстрый режим: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
   fastFailed: 'Не удалось изменить Быстрый режим',
