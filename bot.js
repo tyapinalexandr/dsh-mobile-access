@@ -179,6 +179,18 @@ const EN = {
   accessWorkspaceWrite: 'Workspace write',
   accessFullAccess: 'Full access',
   accessAuto: 'Auto review EXP',
+  fastTitle: '⚡ Fast: On / Off',
+  fastScope: 'Applies to this model in every chat.',
+  fastOn: 'On',
+  fastOff: 'Off',
+  fastHint: 'Tap On or Off.',
+  fastSetOn: 'Fast mode on for',
+  fastSetOff: 'Fast mode off for',
+  fastUnchangedOn: 'Fast mode did not change: currently on for',
+  fastUnchangedOff: 'Fast mode did not change: currently off for',
+  fastRefused:
+    'Could not change fast mode: provider settings changed or are busy. Nothing was changed, try again',
+  fastFailed: 'Could not change fast mode',
   statusIdle: 'Idle.',
   statusRunning: 'A turn is running.',
   statusQueued: 'Queued messages',
@@ -299,6 +311,18 @@ const RU = {
   accessWorkspaceWrite: 'Запись в рабочей области',
   accessFullAccess: 'Полный доступ',
   accessAuto: 'Auto review EXP',
+  fastTitle: '⚡ Быстрый: Вкл / Выкл',
+  fastScope: 'Действует на эту модель во всех чатах.',
+  fastOn: 'Вкл',
+  fastOff: 'Выкл',
+  fastHint: 'Нажмите Вкл или Выкл.',
+  fastSetOn: 'Быстрый режим: вкл для',
+  fastSetOff: 'Быстрый режим: выкл для',
+  fastUnchangedOn: 'Быстрый режим не изменился: сейчас вкл для',
+  fastUnchangedOff: 'Быстрый режим не изменился: сейчас выкл для',
+  fastRefused:
+    'Не удалось изменить Быстрый режим: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
+  fastFailed: 'Не удалось изменить Быстрый режим',
   statusIdle: 'Свободен.',
   statusRunning: 'Идёт ход.',
   statusQueued: 'Сообщений в очереди',
@@ -729,6 +753,32 @@ export function renderEffortMenu ({ entry, current, menuId, messages }) {
   })
   lines.push('', messages.modelEffortHint)
   return { text: lines.join('\n'), markup: keyboard(rows), efforts }
+}
+
+/**
+ * Whether fast mode is on for one model in the provider menu.
+ *
+ * @param options.entry - the model the earlier steps chose.
+ * @param options.on - whether fast mode is on for that model now.
+ * @param options.modelSetLine - confirmation that the model (and effort) is already chosen.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup }`.
+ */
+export function renderFastMenu ({ entry, on, modelSetLine, menuId, messages }) {
+  const lines = [
+    messages.fastTitle,
+    messages.fastScope,
+    '',
+    modelSetLine ?? `${messages.modelSet}: ${entry.model.name}`,
+    '',
+    messages.fastHint,
+  ]
+  const rows = [[
+    button(`${messages.fastOff}${on === true ? '' : ' ✓'}`, `f:${menuId}:0`),
+    button(`${messages.fastOn}${on === true ? ' ✓' : ''}`, `f:${menuId}:1`),
+  ]]
+  return { text: lines.join('\n'), markup: keyboard(rows) }
 }
 
 /**

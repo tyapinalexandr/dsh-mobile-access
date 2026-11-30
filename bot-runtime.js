@@ -40,6 +40,7 @@ import {
   renderApproval,
   renderChatList,
   renderEffortMenu,
+  renderFastMenu,
   renderGreeting,
   renderModelMenu,
   accessNeedsConfirm,
@@ -1228,6 +1229,10 @@ export class TelegramBot {
       await this.onAccessConfirm(update, id, rest[0], messages)
       return
     }
+    if (kind === 'f') {
+      await this.pickFast(update.callbackId, update, id, rest[0], messages)
+      return
+    }
     if (kind === 'x') {
       await this.onRestartChoice(update, id, rest[0], messages)
       return
@@ -1753,8 +1758,7 @@ export class TelegramBot {
     const efforts = entry.model.reasoning?.efforts ?? []
     if (efforts.length === 0) {
       const outcome = await this.select(chatId, { provider: entry.provider, model: entry.model.id }, messages)
-      await this.answerCall(callbackId, outcome.ok ? messages.modelSet : outcome.text)
-      if (outcome.ok) await this.replace(update, `${messages.modelSet}: ${entry.model.name}`)
+      await this.finishModelPick(callbackId, update, entry, { provider: entry.provider, model: entry.model.id }, outcome, messages)
       return
     }
     await this.answerCall(callbackId, undefined)
@@ -1773,13 +1777,140 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    const outcome = await this.select(
-      chatId,
-      { provider: entry.provider, model: entry.model.id, reasoningEffort: effort.id },
-      messages,
-    )
-    await this.answerCall(callbackId, outcome.ok ? messages.modelSetEffort : outcome.text)
-    if (outcome.ok) await this.replace(update, `${messages.modelSetEffort}: ${entry.model.name} · ${effort.name}`)
+    const selection = { provider: entry.provider, model: entry.model.id, reasoningEffort: effort.id }
+    const outcome = await this.select(chatId, selection, messages)
+    await this.finishModelPick(callbackId, update, entry, selection, outcome, messages, {
+      okLabel: messages.modelSetEffort,
+      okLine: `${messages.modelSetEffort}: ${entry.model.name} · ${effort.name}`,
+    })
+  }
+
+  /** Toggle fast mode for the model chosen in the fast menu. */
+  async pickFast (callbackId, update, menuId, index, messages) {
+    if (index !== '0' && index !== '1') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const menu = this.menus.take(menuId, update.chatId)
+    if (menu?.kind !== 'fast') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const requestedOn = index === '1'
+    const outcome = await this.setFast(menu.selection, requestedOn, messages, menu.entry.model.name)
+    await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
+    if (!outcome.ok) return
+    const label = outcome.on === true ? messages.fastSetOn : messages.fastSetOff
+    await this.replace(update, `${label}: ${menu.entry.model.name}`)
+  }
+
+  /**
+   * After a model is selected, either open fast mode or close the menu.
+   *
+   * @param callbackId - press to acknowledge.
+   * @param update - the callback update.
+   * @param entry - catalog row for the model.
+   * @param selection - what was written on the Session.
+   * @param outcome - result of {@link select}.
+   * @param messages - the sender's table.
+   * @param options.okLabel - short acknowledgment when fast is not offered.
+   * @param options.okLine - message text when fast is not offered.
+   */
+  async finishModelPick (callbackId, update, entry, selection, outcome, messages, options = {}) {
+    const okLabel = options.okLabel ?? messages.modelSet
+    const okLine = options.okLine ?? `${messages.modelSet}: ${entry.model.name}`
+    if (!outcome.ok) {
+      await this.answerCall(callbackId, outcome.text)
+      return
+    }
+    const fast = this.fastOf(selection)
+    if (fast?.offered === true) {
+      await this.answerCall(callbackId, undefined)
+      const menuId = this.menus.put(update.chatId, { kind: 'fast', entry, selection })
+      const view = renderFastMenu({
+        entry,
+        on: fast.on === true,
+        modelSetLine: okLine,
+        menuId,
+        messages,
+      })
+      await this.deliver(update.chatId, view.text, view.markup, update.messageId)
+      return
+    }
+    await this.answerCall(callbackId, okLabel)
+    await this.replace(update, okLine)
+  }
+
+  /**
+   * Write fast mode for one model through the provider settings namespace.
+   *
+   * Only `modelOptions` is touched; on a revision conflict the write is tried once more.
+   *
+   * @param selection - `{ provider, model }`.
+   * @param on - whether fast mode should be on.
+   * @param messages - the sender's table.
+   * @param modelName - display name for replies.
+   * @returns `{ ok, text?, on? }` where `on` is the merged fast state after a successful write.
+   */
+  async setFast (selection, on, messages, modelName) {
+    const settings = this.lookup('settings')
+    const llm = this.lookup('llm')
+    if (settings === undefined || llm === undefined
+      || typeof settings.describe !== 'function' || typeof settings.mutate !== 'function'
+      || typeof llm.listConfigurableProviders !== 'function') {
+      return { ok: false, text: messages.fastFailed }
+    }
+    const entry = llm.listConfigurableProviders().find((candidate) => candidate?.provider === selection.provider)
+    if (entry === undefined) return { ok: false, text: messages.fastFailed }
+    const displayName = typeof modelName === 'string' && modelName !== '' ? modelName : selection.model
+    const wantedOn = on === true
+    const writeOnce = async () => {
+      const rows = settings.describe({ redactSecrets: true })
+      const row = (Array.isArray(rows) ? rows : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      if (row === undefined) throw new Error('provider settings are unreadable')
+      const config = pathOf(row?.value, entry.settingsPath)
+      if (config === null || typeof config !== 'object') throw new Error('provider settings are unreadable')
+      const userRoot = pathOf(row?.user, entry.settingsPath)
+      const baseRoot = pathOf(row?.base, entry.settingsPath)
+      const userOptions = userRoot !== null && typeof userRoot === 'object' ? userRoot.modelOptions : undefined
+      const baseOptions = baseRoot !== null && typeof baseRoot === 'object' ? baseRoot.modelOptions : undefined
+      const sparse = sparseModelOptions(
+        userOptions !== null && typeof userOptions === 'object' ? userOptions : {},
+        baseOptions !== null && typeof baseOptions === 'object' ? baseOptions : {},
+        selection.model,
+        wantedOn,
+      )
+      const modelOptionsPath = [...entry.settingsPath, 'modelOptions']
+      const op = Object.keys(sparse).length === 0
+        ? { op: 'unset', path: modelOptionsPath }
+        : { op: 'set', path: modelOptionsPath, value: sparse }
+      await settings.mutate(entry.settingsNs, [op], row.revision)
+      const after = settings.describe({ redactSecrets: true })
+      const afterRow = (Array.isArray(after) ? after : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      const merged = pathOf(afterRow?.value, entry.settingsPath)
+      const mergedOptions = merged !== null && typeof merged === 'object' ? merged.modelOptions : undefined
+      const entryOpts = mergedOptions !== null && typeof mergedOptions === 'object'
+        ? mergedOptions[selection.model]
+        : undefined
+      const actualOn = entryOpts !== null && typeof entryOpts === 'object' && entryOpts.fast === true
+      if (actualOn !== wantedOn) {
+        const label = actualOn === true ? messages.fastUnchangedOn : messages.fastUnchangedOff
+        return { ok: false, text: `${label}: ${displayName}` }
+      }
+      return { ok: true, on: actualOn }
+    }
+    try {
+      return await writeOnce()
+    } catch (cause) {
+      if (!settingsConflict(cause)) {
+        return { ok: false, text: `${messages.fastFailed}: ${firstLine(cause)}` }
+      }
+      try {
+        return await writeOnce()
+      } catch (again) {
+        return { ok: false, text: `${messages.fastRefused}: ${firstLine(again)}` }
+      }
+    }
   }
 
   /**
@@ -2871,6 +3002,62 @@ function reasoningOf (reasoning, selection) {
     effort,
     ...typeof row?.name === 'string' && row.name !== '' ? { effortName: row.name } : {},
   }
+}
+
+/** Whether `modelOptions[modelId].fast` is on in one layer (absent counts as off). */
+function modelFastOn (modelOptions, modelId) {
+  const layer = modelOptions !== null && typeof modelOptions === 'object' ? modelOptions : {}
+  const entry = layer[modelId]
+  return entry !== null && typeof entry === 'object' && entry.fast === true
+}
+
+/**
+ * Build the user-layer `modelOptions` patch for a fast toggle.
+ *
+ * Merged fast must become `wantedOn`. When the base layer already yields that
+ * value, drop `fast` from the user record (pathOps skips unchanged fields and
+ * uses unset when a draft key disappears — ProviderEditor.tsx #L149-L157,
+ * #L308-L349 on dsh-v0.2.3-alpha.2). Otherwise set explicit `fast: true|false`.
+ *
+ * @param userOptions - user-layer `modelOptions`.
+ * @param baseOptions - base-layer `modelOptions`.
+ * @param modelId - model being edited.
+ * @param wantedOn - merged fast state the user chose.
+ * @returns the next user-layer sparse map (empty means unset `modelOptions`).
+ */
+function sparseModelOptions (userOptions, baseOptions, modelId, wantedOn) {
+  const next = {}
+  for (const [id, options] of Object.entries(userOptions)) {
+    if (options !== null && typeof options === 'object') next[id] = { ...options }
+  }
+  const baseFast = modelFastOn(baseOptions, modelId)
+  if (baseFast === wantedOn) {
+    const prior = next[modelId]
+    if (prior === undefined) return next
+    const { fast, ...rest } = prior
+    void fast
+    if (Object.keys(rest).length === 0) delete next[modelId]
+    else next[modelId] = rest
+    return next
+  }
+  next[modelId] = { ...(next[modelId] ?? {}), fast: wantedOn }
+  return next
+}
+
+/**
+ * Whether a settings write failed because the expected revision was stale.
+ *
+ * This bot calls `settings.mutate` in-process through `lookup('settings')`, so
+ * the service throws `SettingsConflictError` with `code: 'SETTINGS_CONFLICT'`
+ * intact. Across `@Remote`, the controller rewrites that to `RemoteError` code
+ * `settings/conflict` instead; this function does not see that shape here.
+ *
+ * @param cause - the thrown value.
+ * @returns true when one re-read and retry is appropriate.
+ */
+function settingsConflict (cause) {
+  if (cause === null || typeof cause !== 'object') return false
+  return cause.code === 'SETTINGS_CONFLICT' || cause.name === 'SettingsConflictError'
 }
 
 /**
