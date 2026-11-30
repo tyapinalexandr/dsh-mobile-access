@@ -69,6 +69,7 @@ const EN = {
   startNoChats: 'No chat is chosen yet. Send /new to start one, or /chats to pick an existing one.',
   chatsTitle: 'Chats',
   chatsPage: 'Page {page} of {pages} · {total} in all',
+  chatsPageLabel: 'p. {page}/{pages}',
   chatsEmpty: 'There are no chats yet. /new starts one.',
   chatsHint: 'Tap a chat to work in it. /archive opens the archived ones.',
   archiveTitle: 'Archived chats',
@@ -162,6 +163,7 @@ const RU = {
   startNoChats: 'Чат пока не выбран. Отправьте /new, чтобы начать новый, или /chats, чтобы выбрать существующий.',
   chatsTitle: 'Чаты',
   chatsPage: 'Страница {page} из {pages} · всего {total}',
+  chatsPageLabel: 'стр. {page}/{pages}',
   chatsEmpty: 'Чатов ещё нет. /new начинает новый.',
   chatsHint: 'Нажмите на чат, чтобы работать в нём. /archive открывает архивные.',
   archiveTitle: 'Архивные чаты',
@@ -419,13 +421,15 @@ export function renderChatList ({
   const current = chatListPage(asked, pages)
   const start = (current - 1) * size
   const visible = all.slice(start, start + size)
-  // `{pages}` is replaced before `{page}`: the shorter token is a prefix of the
-  // longer one, and the other order would turn "of {pages}" into "of 1s".
-  const pageLine = messages.chatsPage
+  // `{page}` includes its closing brace, so it is not a prefix of `{pages}`
+  // (`'{pages}'.includes('{page}')` is false). Filling `{pages}` first is the
+  // order here; the reverse leaves both tokens intact too.
+  const fill = (template) => template
     .replace('{pages}', String(pages))
     .replace('{page}', String(current))
     .replace('{total}', String(count))
-  const lines = [title, pageLine, '']
+  // One page is the whole list, so it does not announce "page 1 of 1".
+  const lines = pages > 1 ? [title, fill(messages.chatsPage), ''] : [title, '']
   const rows = []
   visible.forEach((session, offset) => {
     const index = start + offset
@@ -442,7 +446,7 @@ export function renderChatList ({
   if (pages > 1) {
     const nav = []
     if (current > 1) nav.push(button('◀', `g:${menuId}:${String(current - 1)}`))
-    nav.push(button(`стр. ${String(current)}/${String(pages)}`, `n:${menuId}`))
+    nav.push(button(fill(messages.chatsPageLabel), `n:${menuId}`))
     if (current < pages) nav.push(button('▶', `g:${menuId}:${String(current + 1)}`))
     rows.push(nav)
   }

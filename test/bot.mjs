@@ -857,7 +857,8 @@ scenario('a list longer than the limit says how many were left out', async () =>
   const chats = rows.filter((row) => row[0]?.callback_data.startsWith('c:'))
   assert.equal(chats.length, 10, 'one page is still ten chats')
   assert.equal(/Chat 11/.test(text), false, 'a chat past this page is not printed as if it fit')
-  assert.deepEqual(rows.at(-1).map((key) => key.text), ['стр. 1/2', '▶'])
+  assert.deepEqual(rows.at(-1).map((key) => key.text), ['p. 1/2', '▶'])
+  assert.equal(/[а-яё]/i.test(rows.at(-1).map((key) => key.text).join(' ')), false, 'an English sender gets an English page chip')
 })
 
 scenario('a short chat list has no page row', async () => {
@@ -879,12 +880,21 @@ scenario('a short chat list has no page row', async () => {
   await ten.bot.handle(readUpdate(message('42', '42', '/chats')))
   const rows = lastKeyboard(ten.api)
   assert.equal(rows.length, 10, 'ten chats are ten buttons')
-  assert.match(sentTexts(ten.api).at(-1), /Page 1 of 1 · 10 in all/)
+  const tenText = sentTexts(ten.api).at(-1)
+  assert.equal(/Page \d+ of \d+/.test(tenText), false, 'a single page does not announce page 1 of 1')
+  assert.equal(/in all/.test(tenText), false)
   assert.equal(
     rows.some((row) => row.some((key) => key.callback_data.startsWith('g:') || key.callback_data.startsWith('n:'))),
     false,
     'a single page has no navigation',
   )
+  await ten.bot.handle(readUpdate(message('42', '42', '/chats', {
+    from: { id: 42, language_code: 'ru' },
+  })))
+  const ru = sentTexts(ten.api).at(-1)
+  assert.match(ru, /Чаты/)
+  assert.equal(/Страница/.test(ru), false, 'a single Russian page does not announce itself either')
+  assert.equal(/всего/.test(ru), false)
 })
 
 scenario('the eleventh chat starts the next page', async () => {
@@ -895,7 +905,7 @@ scenario('the eleventh chat starts the next page', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/chats')))
   const first = lastKeyboard(world.api)
   assert.equal(first.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 10)
-  assert.deepEqual(first.at(-1).map((key) => key.text), ['стр. 1/2', '▶'], 'the first page has no back arrow')
+  assert.deepEqual(first.at(-1).map((key) => key.text), ['p. 1/2', '▶'], 'the first page has no back arrow')
   assertCallbacksFit(first)
   const menus = world.bot.menus.byId.size
   const sent = world.api.filter((call) => call.method === 'sendMessage').length
@@ -910,7 +920,7 @@ scenario('the eleventh chat starts the next page', async () => {
   assert.match(sentTexts(world.api).at(-1), /11\. Chat 9/)
   assert.equal(second.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 1)
   assert.equal(second[0][0].callback_data.endsWith(':10'), true, 'the button index is its place in the whole list')
-  assert.deepEqual(second.at(-1).map((key) => key.text), ['◀', 'стр. 2/2'], 'the last page has no forward arrow')
+  assert.deepEqual(second.at(-1).map((key) => key.text), ['◀', 'p. 2/2'], 'the last page has no forward arrow')
   assert.equal(second[0][0].callback_data.split(':')[1], first[0][0].callback_data.split(':')[1])
 })
 
@@ -924,7 +934,7 @@ scenario('a long chat list turns pages in the same message', async () => {
   assert.match(text, /Page 1 of 3 · 23 in all/)
   const first = lastKeyboard(world.api)
   assert.equal(first.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 10)
-  assert.deepEqual(first.at(-1).map((key) => key.text), ['стр. 1/3', '▶'])
+  assert.deepEqual(first.at(-1).map((key) => key.text), ['p. 1/3', '▶'])
   assertCallbacksFit(first)
   const menuId = first[0][0].callback_data.split(':')[1]
   const menus = world.bot.menus.byId.size
@@ -947,7 +957,7 @@ scenario('a long chat list turns pages in the same message', async () => {
   assert.equal(/Alpha chat/.test(page2), false, 'the first page is not still on screen')
   const second = lastKeyboard(world.api)
   assert.equal(second.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 10)
-  assert.deepEqual(second.at(-1).map((key) => key.text), ['◀', 'стр. 2/3', '▶'])
+  assert.deepEqual(second.at(-1).map((key) => key.text), ['◀', 'p. 2/3', '▶'])
   assert.equal(second[0][0].callback_data, `c:${menuId}:10`, 'page two starts at the eleventh chat')
   assert.equal(second.at(-1)[0].callback_data, `g:${menuId}:1`)
   assert.equal(second.at(-1)[2].callback_data, `g:${menuId}:3`)
@@ -979,7 +989,7 @@ scenario('a long chat list turns pages in the same message', async () => {
     third.filter((row) => row[0]?.callback_data.startsWith('c:')).map((row) => row[0].callback_data),
     [`c:${third[0][0].callback_data.split(':')[1]}:20`, `c:${third[0][0].callback_data.split(':')[1]}:21`, `c:${third[0][0].callback_data.split(':')[1]}:22`],
   )
-  assert.deepEqual(third.at(-1).map((key) => key.text), ['◀', 'стр. 3/3'])
+  assert.deepEqual(third.at(-1).map((key) => key.text), ['◀', 'p. 3/3'])
   assert.match(sentTexts(world.api).at(-1), /21\. Chat 19/)
   assert.match(sentTexts(world.api).at(-1), /23\. Chat 21/)
   assertCallbacksFit(third)
@@ -995,6 +1005,7 @@ scenario('a long chat list turns pages in the same message', async () => {
     from: { id: 42, language_code: 'ru' },
   })))
   assert.match(sentTexts(world.api).at(-1), /Страница 1 из 3 · всего 23/)
+  assert.deepEqual(lastKeyboard(world.api).at(-1).map((key) => key.text), ['стр. 1/3', '▶'])
 })
 
 scenario('/archive pages the same way as /chats', async () => {
@@ -1017,7 +1028,7 @@ scenario('/archive pages the same way as /chats', async () => {
   assert.equal(/Alpha chat/.test(text), false, 'a live chat is not in the archive list')
   const first = lastKeyboard(world.api)
   assert.equal(first.filter((row) => row[0]?.callback_data.startsWith('c:')).length, 10)
-  assert.deepEqual(first.at(-1).map((key) => key.text), ['стр. 1/2', '▶'])
+  assert.deepEqual(first.at(-1).map((key) => key.text), ['p. 1/2', '▶'])
 
   // The command opens the page on its own, before anyone presses an arrow.
   await world.bot.handle(readUpdate(message('42', '42', '/archive 2')))
