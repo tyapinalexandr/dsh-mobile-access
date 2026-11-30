@@ -1530,8 +1530,12 @@ export class TelegramBot {
 
   /** Toggle fast mode for the model chosen in the fast menu. */
   async pickFast (callbackId, update, menuId, index, messages) {
-    const menu = this.menus.get(menuId, update.chatId)
-    if (menu?.kind !== 'fast' || (index !== '0' && index !== '1')) {
+    if (index !== '0' && index !== '1') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const menu = this.menus.take(menuId, update.chatId)
+    if (menu?.kind !== 'fast') {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
@@ -1569,6 +1573,7 @@ export class TelegramBot {
       const view = renderFastMenu({
         entry,
         on: fast.on === true,
+        modelSetLine: okLine,
         menuId,
         messages,
       })
@@ -1605,9 +1610,12 @@ export class TelegramBot {
       if (row === undefined) throw new Error('provider settings are unreadable')
       const config = pathOf(row?.value, entry.settingsPath)
       if (config === null || typeof config !== 'object') throw new Error('provider settings are unreadable')
-      const current = config.modelOptions
+      const userRoot = pathOf(row?.user, entry.settingsPath)
+      const userOptions = userRoot !== null && typeof userRoot === 'object'
+        ? userRoot.modelOptions
+        : undefined
       const sparse = sparseModelOptions(
-        current !== null && typeof current === 'object' ? current : {},
+        userOptions !== null && typeof userOptions === 'object' ? userOptions : {},
         selection.model,
         on,
       )
@@ -2725,8 +2733,12 @@ function reasoningOf (reasoning, selection) {
  *
  * Other models and non-fast fields on the chosen model are left unchanged; an
  * empty per-model record is removed, and an empty map is returned for unset.
+ * The Models settings card builds mutate ops from the user layer only
+ * (`ProviderEditor` `draftAt` / `pathOps` on dsh-v0.2.3-alpha.2:
+ * packages/client/ui-settings-models/src/client/ProviderEditor.tsx#L115-L124,
+ * #L308-L349, #L142-L158), not from the merged `describe().value`.
  *
- * @param current - stored `modelOptions`, when present.
+ * @param current - user-layer `modelOptions`, when present.
  * @param modelId - model whose fast flag changes.
  * @param on - whether fast mode should be on.
  * @returns the next sparse object.

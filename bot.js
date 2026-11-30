@@ -606,12 +606,20 @@ export function renderEffortMenu ({ entry, current, menuId, messages }) {
  *
  * @param options.entry - the model the earlier steps chose.
  * @param options.on - whether fast mode is on for that model now.
+ * @param options.modelSetLine - confirmation that the model (and effort) is already chosen.
  * @param options.menuId - id of the menu being rendered.
  * @param options.messages - the sender's table.
  * @returns `{ text, markup }`.
  */
-export function renderFastMenu ({ entry, on, menuId, messages }) {
-  const lines = [messages.fastTitle, messages.fastScope, '', entry.model.name, '', messages.fastHint]
+export function renderFastMenu ({ entry, on, modelSetLine, menuId, messages }) {
+  const lines = [
+    messages.fastTitle,
+    messages.fastScope,
+    '',
+    modelSetLine ?? `${messages.modelSet}: ${entry.model.name}`,
+    '',
+    messages.fastHint,
+  ]
   const rows = [[
     button(`${messages.fastOff}${on === true ? '' : ' ✓'}`, `f:${menuId}:0`),
     button(`${messages.fastOn}${on === true ? ' ✓' : ''}`, `f:${menuId}:1`),

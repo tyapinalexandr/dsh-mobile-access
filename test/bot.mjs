@@ -1186,12 +1186,24 @@ function fakeSettingsConflictError (message) {
  *
  * @param options - overrides for catalog, stored options and mutate behaviour.
  */
+function mergeModelOptions (base, user) {
+  const ids = new Set([...Object.keys(base), ...Object.keys(user)])
+  const merged = {}
+  for (const id of ids) {
+    merged[id] = { ...(base[id] ?? {}), ...(user[id] ?? {}) }
+  }
+  return merged
+}
+
 function fastProviderWorld (options = {}) {
   let revision = options.revision ?? 4
-  let modelOptions = structuredClone(options.modelOptions ?? {
-    'deepseek-flash': { fast: false, context: '256k' },
+  let baseModelOptions = structuredClone(options.baseModelOptions ?? {
     'deepseek-pro': { context: '128k' },
   })
+  let userModelOptions = structuredClone(options.userModelOptions ?? options.modelOptions ?? {
+    'deepseek-flash': { fast: false, context: '256k' },
+  })
+  const mergedModelOptions = () => mergeModelOptions(baseModelOptions, userModelOptions)
   const mutateCalls = []
   const settings = {
     describe: () => [{
@@ -1202,9 +1214,11 @@ function fastProviderWorld (options = {}) {
           { id: 'deepseek-flash', hasFast: true },
           { id: 'deepseek-pro', hasFast: false },
         ],
-        modelOptions,
+        modelOptions: mergedModelOptions(),
         apiKey: 'must-not-appear-in-replies',
       },
+      user: { modelOptions: structuredClone(userModelOptions) },
+      base: { modelOptions: structuredClone(baseModelOptions) },
     }],
     async mutate (ns, ops, expectedRevision) {
       mutateCalls.push({ ns, ops, expectedRevision })
@@ -1212,8 +1226,8 @@ function fastProviderWorld (options = {}) {
       if (hook instanceof Error) throw hook
       if (hook === 'conflict') throw fakeSettingsConflictError()
       const op = ops[0]
-      if (op.op === 'set' && op.path.at(-1) === 'modelOptions') modelOptions = structuredClone(op.value)
-      if (op.op === 'unset' && op.path.at(-1) === 'modelOptions') modelOptions = {}
+      if (op.op === 'set' && op.path.at(-1) === 'modelOptions') userModelOptions = structuredClone(op.value)
+      if (op.op === 'unset' && op.path.at(-1) === 'modelOptions') userModelOptions = {}
       revision += 1
     },
   }
@@ -1226,7 +1240,7 @@ function fastProviderWorld (options = {}) {
     }],
   }
   const world = makeWorld({ services: { settings, llm, ...options.services } })
-  return { world, mutateCalls, readOptions: () => modelOptions }
+  return { world, mutateCalls, readUserModelOptions: () => userModelOptions }
 }
 
 scenario('fast mode callbacks use kind f and stay within the platform byte limit', async () => {
@@ -1251,8 +1265,21 @@ scenario('fast mode callbacks use kind f and stay within the platform byte limit
   }
 })
 
+scenario('the fast step repeats the model-set confirmation before On and Off', async () => {
+  const { world } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[1][0].callback_data)))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Thinking level set: Flash · High/)
+  assert.match(text, /Fast:/)
+})
+
 scenario('after model and effort, fast mode can be turned on through provider settings only', async () => {
-  const { world, mutateCalls, readOptions } = fastProviderWorld()
+  const { world, mutateCalls, readUserModelOptions } = fastProviderWorld()
   world.bot.start()
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
@@ -1269,17 +1296,52 @@ scenario('after model and effort, fast mode can be turned on through provider se
   assert.deepEqual(mutateCalls[0].ops[0].path, ['modelOptions'])
   assert.deepEqual(mutateCalls[0].ops[0].value, {
     'deepseek-flash': { fast: true, context: '256k' },
-    'deepseek-pro': { context: '128k' },
   })
-  assert.deepEqual(readOptions()['deepseek-flash'].context, '256k')
+  assert.equal(mutateCalls[0].ops[0].value['deepseek-pro'], undefined)
+  assert.deepEqual(readUserModelOptions()['deepseek-flash'].context, '256k')
   const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
   assert.match(edited, /Fast mode on for: Flash$/)
   assert.doesNotMatch(edited, /256k|apiKey|must-not-appear/)
 })
 
+scenario('fast mode mutate carries only the user-layer modelOptions, not base-only models', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: {
+      'deepseek-flash': { context: '256k' },
+      'deepseek-pro': { context: '128k' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.deepEqual(mutateCalls[0].ops[0].value, { 'deepseek-flash': { fast: true } })
+})
+
+scenario('a second press on the same fast menu is stale and does not write again', async () => {
+  const { world, mutateCalls } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const data = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1')).callback_data
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(mutateCalls.length, 1)
+  const answers = world.api.filter((call) => call.method === 'answerCallbackQuery').slice(-2)
+  assert.match(String(answers[1].params.text), /out of date/)
+})
+
 scenario('turning fast off removes an empty model record and can unset the whole map', async () => {
   const { world, mutateCalls } = fastProviderWorld({
-    modelOptions: { 'deepseek-flash': { fast: true } },
+    userModelOptions: { 'deepseek-flash': { fast: true } },
   })
   world.bot.start()
   await flush()
