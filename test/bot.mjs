@@ -2005,10 +2005,20 @@ scenario('a second confirmation does not restart again or erase the note of the 
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/restart')))
   const data = restartButton(world.api)
+  const menuId = data.split(':')[1]
+  const modify = world.bot.ctx.credentials.modifyRecord.bind(world.bot.ctx.credentials)
+  let menuGoneBeforeNotice = false
+  world.bot.ctx.credentials.modifyRecord = async (key, mutate) => {
+    if (key === RESTART_NOTICE_RECORD) {
+      menuGoneBeforeNotice = world.bot.menus.get(menuId, '42') === undefined
+    }
+    return modify(key, mutate)
+  }
   await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(menuGoneBeforeNotice, true, 'the confirmation is gone before the note is written')
   assert.equal(restart.calls.length, 1)
   assert.equal(world.records.has(RESTART_NOTICE_RECORD), true)
-  assert.equal(world.bot.menus.get(data.split(':')[1], '42'), undefined, 'the confirmation is consumed')
+  assert.equal(world.bot.menus.get(menuId, '42'), undefined, 'the confirmation is consumed')
 
   await world.bot.handle(readUpdate(press('42', '42', data)))
   assert.equal(restart.calls.length, 1, 'the same button does not restart again')
