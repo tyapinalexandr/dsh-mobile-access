@@ -553,6 +553,7 @@ Telegram redeliver the same update; the secret Telegram must present in
 | `/new` | start a new chat |
 | `/stop` | cancel the running turn |
 | `/model` | pick a model, its thinking level when the model offers one, then fast mode when the provider offers it for that model |
+| `/access` | permission mode for the bound chat; only while `permissionPresets` is composed |
 | `/status` | the chat in effect, its model and what it is doing |
 | `/chats` | list this machine's chats and switch to one |
 | `/archive` | list the archived chats; picking one restores it and switches to it |
@@ -570,6 +571,24 @@ service with `ctx.get` and does not require it: without the plugin the menu,
 `/help` and every other command stay as they are. When the answer changes, the
 menu is sent to Telegram again; an update that finds the same set does not call
 `setMyCommands` a second time.
+
+`/access` and the **Access** row at the bottom of `/model` appear only while
+`permissionPresets` is composed. The bot looks it up with `ctx.get` and reads
+`catalog().options` in catalog order; the tick follows the bound Session's
+`permissions.currentValue` projection. Only **Read only** and **Workspace write**
+apply at once; every other catalog preset — **Full access**, **Auto review EXP**,
+and anything profile-specific — asks for confirmation with the mode named in the
+question. **Cancel** leaves the message as “Cancelled. Permission mode: …” with
+the current mode and drops the buttons. If `setPreset` reports a different `currentValue` than requested,
+the answer names the mode in effect, what was requested, and that DSH applied a
+different one. A failed `setPreset` puts the full Host text (and the cold-session
+hint when it applies) on the message; the callback popup stays within Telegram's
+200-character limit. On a cold
+Session the bot wakes it with
+`sessionController.selectModel` using the current `modelSelection.next` and
+retries `setPreset` once; if that still fails, the Host's error is shown with a
+hint that the chat must be active. Host refusals (for example when `auto` is not
+admitted) are shown as the Host wrote them.
 
 Sending `/restart` while it is available asks "Restart DSH? Running turns will
 be interrupted." with one button, **Yes, restart**. The press answers the
@@ -742,9 +761,10 @@ The input-row button is written together with the webhook: the token is already
 checked by then, and nothing else is a reason to spend a Bot API call on it. The
 list it opens is `setMyCommands`: `/new`, `/stop`, `/model`, `/status`,
 `/chats`, `/archive` and `/help`, in English and the same list in Russian, in
-the order they are used. `/restart` is inserted before `/help` in both languages
-while a restart is available, and removed again when it is not; the same set is
-not published twice. `/start` is not in the list: Telegram sends it when
+the order they are used. `/access` is inserted after `/model` while
+`permissionPresets` is composed, and removed when it is not. `/restart` is
+inserted before `/help` in both languages while a restart is available, and
+removed again when it is not; the same set is not published twice. `/start` is not in the list: Telegram sends it when
 someone opens the chat, but it prints the same help text `/help` does, so the only
 thing it would add is an extra entry. If Telegram refuses the button, the delivery
 still counts as working and the registration is retried on the next health beat.

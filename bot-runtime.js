@@ -35,12 +35,16 @@ import {
   headerBlock,
   isAllowedUser,
   parseCommand,
+  renderAccessConfirm,
+  renderAccessMenu,
   renderApproval,
   renderChatList,
   renderEffortMenu,
   renderFastMenu,
   renderGreeting,
   renderModelMenu,
+  accessNeedsConfirm,
+  presetLabel,
   renderQuestion,
   renderRestartConfirm,
   renderStatus,
@@ -271,7 +275,8 @@ export class TelegramBot {
   async announce () {
     const token = await this.token()
     const restart = this.restartOffered()
-    const commands = botCommands({ restart })
+    const access = this.accessOffered()
+    const commands = botCommands({ restart, access })
     // The token is part of the key and nowhere else: a log of the key would
     // reprint the bot token, which this process is not allowed to do.
     const key = token === '' ? '' : `${token}\u0000${commands.join(',')}`
@@ -281,7 +286,7 @@ export class TelegramBot {
       // failure here leaves the menu unset and is worth retrying next start.
       const plain = await setMyCommands({
         token,
-        commands: commandPayload(botMessages('en', { restart }), { restart }),
+        commands: commandPayload(botMessages('en', { restart, access }), { restart, access }),
       })
       if (!plain.ok) {
         this.warn(`could not publish the command menu: ${plain.description}`)
@@ -289,7 +294,7 @@ export class TelegramBot {
       }
       const russian = await setMyCommands({
         token,
-        commands: commandPayload(botMessages('ru', { restart }), { restart }),
+        commands: commandPayload(botMessages('ru', { restart, access }), { restart, access }),
         languageCode: 'ru',
       })
       // Russian is an extra, not the fallback: English stays the menu a client
@@ -446,7 +451,10 @@ export class TelegramBot {
     if (chatId === '') return
     // `/help` is this table's `help` string, so the restart line is added here
     // and only here: a callback does not print the command list.
-    const messages = botMessages(update.locale, { restart: this.restartOffered() })
+    const messages = botMessages(update.locale, {
+      restart: this.restartOffered(),
+      access: this.accessOffered(),
+    })
     const known = this.locales.get(chatId)
     this.locales.set(chatId, update.locale)
     // Written once per chat, not on every message: a language rarely changes, and
@@ -492,6 +500,7 @@ export class TelegramBot {
       case 'archive': return this.showArchive(chatId, messages, command.rest)
       case 'new': return this.newChat(chatId, messages)
       case 'model': return this.showModels(chatId, messages)
+      case 'access': return this.showAccess(chatId, messages)
       case 'status': return this.showStatus(chatId, messages)
       case 'stop': return this.stopTurn(chatId, messages)
       case 'restart': return this.askRestart(chatId, messages)
@@ -644,6 +653,44 @@ export class TelegramBot {
     await this.sendModels(chatId, messages)
   }
 
+  /** Show the permission preset menu for the bound Session. */
+  async showAccess (chatId, messages) {
+    if (this.accessOffered() !== true) return
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.startNoChats)
+      return
+    }
+    await this.sendAccess(chatId, messages, sessionId)
+  }
+
+  /**
+   * Render and send the permission preset menu.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   * @param sessionId - bound Session.
+   * @param options.edit - message to replace instead of sending a new one.
+   */
+  async sendAccess (chatId, messages, sessionId, options = {}) {
+    const service = this.lookup('permissionPresets')
+    if (service === undefined) return
+    let catalog
+    try {
+      catalog = service.catalog()
+    } catch (cause) {
+      await this.say(chatId, `${messages.accessFailed}: ${firstLine(cause)}`)
+      return
+    }
+    const optionsList = Array.isArray(catalog?.options)
+      ? catalog.options.filter((entry) => entry !== null && typeof entry === 'object' && entry.value !== 'custom')
+      : []
+    const currentValue = await this.currentPermission(sessionId)
+    const menuId = this.menus.put(chatId, { kind: 'access', options: optionsList })
+    const view = renderAccessMenu({ options: optionsList, currentValue, menuId, messages })
+    await this.deliver(chatId, view.text, view.markup, options.edit)
+  }
+
   /**
    * Render and send the model menu.
    *
@@ -661,8 +708,9 @@ export class TelegramBot {
       await this.say(chatId, `${messages.modelFailed}: ${firstLine(cause)}`)
       return
     }
+    const access = this.accessOffered() ? await this.accessStrip(chatId, messages) : undefined
     const menuId = this.menus.put(chatId, { kind: 'models', entries: [], current })
-    const view = renderModelMenu({ groups: catalog.groups ?? [], current, menuId, messages })
+    const view = renderModelMenu({ groups: catalog.groups ?? [], current, menuId, messages, access })
     const entry = this.menus.get(menuId, chatId)
     if (entry !== undefined) entry.entries = view.entries
     await this.deliver(chatId, view.text, view.markup, options.edit)
@@ -1126,7 +1174,10 @@ export class TelegramBot {
    * @param update - `readUpdate` callback branch.
    */
   async onCallback (update) {
-    const messages = botMessages(update.locale)
+    const messages = botMessages(update.locale, {
+      restart: this.restartOffered(),
+      access: this.accessOffered(),
+    })
     if (!(await this.allowed(update.userId))) {
       await this.answerCall(update.callbackId, messages.denied)
       return
@@ -1168,6 +1219,14 @@ export class TelegramBot {
     }
     if (kind === 'r') {
       await this.pickEffort(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'p') {
+      await this.pickAccess(update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'd') {
+      await this.onAccessConfirm(update, id, rest[0], messages)
       return
     }
     if (kind === 'f') {
@@ -1220,6 +1279,203 @@ export class TelegramBot {
       this.warn(`could not read whether a restart is available: ${firstLine(cause)}`)
       return false
     }
+  }
+
+  /**
+   * Whether `permissionPresets` is composed and both the catalog and the write
+   * path are available.
+   *
+   * @returns true only when `catalog()` and `setPreset()` exist.
+   */
+  accessOffered () {
+    const service = this.lookup('permissionPresets')
+    return service !== undefined
+      && typeof service.catalog === 'function'
+      && typeof service.setPreset === 'function'
+  }
+
+  /**
+   * What the model menu says about permission mode: a button label, when the
+   * chat is bound and a preset can be named, or nothing when access is absent.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   * @returns `{ label }`, or undefined when no access row belongs in the menu.
+   */
+  async accessStrip (chatId, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return undefined
+    const currentValue = await this.currentPermission(sessionId)
+    if (currentValue === undefined) return { label: messages.headerUnknown }
+    if (currentValue === 'custom') return { label: messages.accessCustom }
+    return { label: presetLabel(currentValue, undefined, messages) }
+  }
+
+  /**
+   * The permission preset shown in the UI for one Session.
+   *
+   * @param sessionId - Session to read.
+   * @returns `permissions.currentValue`, or undefined when it cannot be read.
+   */
+  async currentPermission (sessionId) {
+    const values = await this.projectionValues(sessionId)
+    const current = values?.permissions?.currentValue
+    return typeof current === 'string' && current !== '' ? current : undefined
+  }
+
+  /**
+   * The permission mode of one Session, in the sender's words.
+   *
+   * @param sessionId - Session to read.
+   * @param messages - the sender's table.
+   * @returns one line for a confirmation or status reply.
+   */
+  async accessModeLine (sessionId, messages) {
+    const currentValue = await this.currentPermission(sessionId)
+    if (currentValue === undefined) return messages.headerUnknown
+    if (currentValue === 'custom') return messages.accessCustom
+    return presetLabel(currentValue, undefined, messages)
+  }
+
+  /**
+   * Switch one Session to a named preset, waking a cold Session when needed.
+   *
+   * The write is {@link PermissionPresetService.setPreset} on
+   * `packages/interaction/permission-presets/src/index.ts:326`. When the Host
+   * reports no live Session, the current route is restored with
+   * `sessionController.selectModel` from `modelSelection.next`
+   * (`packages/api/session-controller/src/index.ts:289-291`,
+   * `packages/api/session-controller/src/commands.ts:172`) and the preset is
+   * written once more.
+   *
+   * @param sessionId - live or cold Session.
+   * @param preset - catalog value to install.
+   * @returns `{ currentValue }` from `setPreset`.
+   */
+  async applyPreset (sessionId, preset) {
+    const permissionPresets = this.lookup('permissionPresets')
+    if (permissionPresets === undefined) throw new Error('permission presets are unavailable')
+    const write = (name) => Promise.resolve(permissionPresets.setPreset({ sessionId, preset: name }))
+    try {
+      return await write(preset)
+    } catch (cause) {
+      if (!isNoLiveSessionError(cause)) throw cause
+      const selection = modelSelectionOf((await this.projectionValues(sessionId))?.modelSelection?.next)
+      if (selection === undefined) throw markColdAccessFailure(cause)
+      try {
+        await this.ctx.sessionController.selectModel({ sessionId, ...selection })
+      } catch (selectCause) {
+        throw markColdAccessFailure(selectCause)
+      }
+      try {
+        return await write(preset)
+      } catch (retryCause) {
+        throw markColdAccessFailure(retryCause)
+      }
+    }
+  }
+
+  /**
+   * Record one permission preset and say what took effect.
+   *
+   * @param chatId - Telegram chat.
+   * @param preset - catalog value.
+   * @param messages - the sender's table.
+   * @returns `{ ok, text }`.
+   */
+  async writeAccess (chatId, preset, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return { ok: false, text: messages.startNoChats }
+    try {
+      const settled = await this.applyPreset(sessionId, preset)
+      const actual = typeof settled?.currentValue === 'string'
+        ? settled.currentValue
+        : await this.currentPermission(sessionId)
+      const label = actual === 'custom'
+        ? messages.accessCustom
+        : presetLabel(actual, undefined, messages)
+      if (actual === preset) return { ok: true, text: `${messages.accessSet}: ${label}` }
+      const requested = presetLabel(preset, undefined, messages)
+      return {
+        ok: true,
+        text: messages.accessDiffers.replace('{actual}', label).replace('{requested}', requested),
+      }
+    } catch (cause) {
+      const line = firstLine(cause)
+      return {
+        ok: false,
+        text: cause?.coldAccess === true ? `${line}\n\n${messages.accessColdHint}` : line,
+      }
+    }
+  }
+
+  /**
+   * Open the confirmation or write one permission preset from an access menu.
+   */
+  async pickAccess (update, menuId, index, messages) {
+    const menu = this.menus.take(menuId, update.chatId)
+    if (menu?.kind !== 'access') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    const option = menu.options[Number(index)]
+    if (option === undefined || typeof option.value !== 'string') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    if (accessNeedsConfirm(option.value)) {
+      await this.answerCall(update.callbackId, undefined)
+      const label = presetLabel(option.value, option.name, messages)
+      const confirmId = this.menus.put(update.chatId, { kind: 'access-confirm', preset: option.value })
+      const view = renderAccessConfirm({ menuId: confirmId, messages, mode: label })
+      await this.deliver(update.chatId, view.text, view.markup, update.messageId)
+      return
+    }
+    await this.reportAccessOutcome(update, await this.writeAccess(update.chatId, option.value, messages), messages)
+  }
+
+  /**
+   * Confirm or cancel a full-access request, or refuse a stale press.
+   */
+  async onAccessConfirm (update, menuId, index, messages) {
+    const menu = this.menus.take(menuId, update.chatId)
+    if (menu?.kind !== 'access-confirm') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    if (index === '1') {
+      const sessionId = this.bindings.get(update.chatId)
+      const mode = sessionId === undefined
+        ? messages.headerUnknown
+        : await this.accessModeLine(sessionId, messages)
+      const text = messages.accessCancelled.replace('{mode}', mode)
+      await this.answerCall(update.callbackId, undefined)
+      await this.editPlain(update.chatId, update.messageId, text, null)
+      return
+    }
+    if (index !== '0' || typeof menu.preset !== 'string') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    await this.reportAccessOutcome(update, await this.writeAccess(update.chatId, menu.preset, messages), messages)
+  }
+
+  /**
+   * Answer a callback and either replace the message on success or edit it with
+   * the full error while the popup stays within Telegram's limit.
+   *
+   * @param update - the callback update.
+   * @param outcome - `{ ok, text }` from {@link TelegramBot.writeAccess}.
+   * @param messages - the sender's table.
+   */
+  async reportAccessOutcome (update, outcome, messages) {
+    if (outcome.ok) {
+      await this.answerCall(update.callbackId, outcome.text)
+      await this.replace(update, outcome.text)
+      return
+    }
+    await this.answerCall(update.callbackId, accessPopupText(outcome.text, messages))
+    await this.editPlain(update.chatId, update.messageId, outcome.text, null)
   }
 
   /**
@@ -1440,6 +1696,7 @@ export class TelegramBot {
     if (action === 'model') return this.showModels(chatId, messages)
     if (action === 'status') return this.showStatus(chatId, messages)
     if (action === 'stop') return this.stopTurn(chatId, messages)
+    if (action === 'access') return this.showAccess(chatId, messages)
     await this.say(chatId, messages.menuStale)
   }
 
@@ -2445,7 +2702,10 @@ export class TelegramBot {
 
   /** The wording of one chat, in the last language its user wrote in. */
   messagesFor (chatId) {
-    return botMessages(this.locales.get(chatId) ?? '')
+    return botMessages(this.locales.get(chatId) ?? '', {
+      restart: this.restartOffered(),
+      access: this.accessOffered(),
+    })
   }
 
   /** A short id for one prompt's buttons; ASCII only, so it fits the payload limit. */
@@ -2851,6 +3111,50 @@ async function within (work, ms) {
   } finally {
     clearTimeout(timer)
   }
+}
+
+/**
+ * Whether a Host error is the permission preset refusal for a cold Session.
+ *
+ * Thrown at `packages/interaction/permission-presets/src/index.ts:367`
+ * (tag `dsh-v0.2.3-alpha.2`) as
+ * `RemoteError('gateway/bad-request', 'permission: no live session "…", …)`.
+ * That wire code is shared with many other refusals and this error has no
+ * dedicated code or name, so the bot recognises it by the message text.
+ *
+ * @param cause - thrown by `permissionPresets.setPreset`.
+ * @returns true when the Session must be resumed first.
+ */
+function isNoLiveSessionError (cause) {
+  return firstLine(cause).toLowerCase().includes('no live session')
+}
+
+/**
+ * Text for a failed access write in the callback popup (200 characters max).
+ *
+ * @param full - body written onto the message by {@link TelegramBot.reportAccessOutcome}.
+ * @param messages - the sender's table.
+ * @returns a line that fits the Bot API callback limit.
+ */
+function accessPopupText (full, messages) {
+  const value = typeof full === 'string' ? full : ''
+  return [...value].length <= 200 ? value : messages.accessNotChanged
+}
+
+/**
+ * Mark an error so {@link TelegramBot.writeAccess} appends the cold-session hint.
+ *
+ * @param cause - error from `setPreset` or `selectModel` on the wake-up path.
+ * @returns the same error, flagged for the caller.
+ */
+function markColdAccessFailure (cause) {
+  if (cause !== null && typeof cause === 'object') {
+    Object.defineProperty(cause, 'coldAccess', { value: true })
+    return cause
+  }
+  const error = new Error(firstLine(cause))
+  Object.defineProperty(error, 'coldAccess', { value: true })
+  return error
 }
 
 /**
