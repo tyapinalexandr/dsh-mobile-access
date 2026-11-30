@@ -1,5 +1,6 @@
 // Drives the real apply() of this plugin against a fake Cordis context and
-// asserts what the internet side admits. No `tailscale` command runs.
+// asserts what the internet side admits. The Tailscale CLI is a fixture: no
+// real `tailscale` binary runs.
 //
 // The plugin reads its settings from the environment at import time, so one
 // process covers one configuration; test/run.mjs starts it once per mode.
@@ -150,7 +151,8 @@ const injections = []
 const optionalServices = new Map()
 
 // The smallest context `apply()` needs. `bail` denies every admission probe, so
-// publication stops before the Tailscale CLI would be spawned.
+// publication stops before `serve` or `funnel` would be spawned. `status` is
+// answered by the fixture passed to `apply`, not by a Tailscale install.
 //
 // `webServer` mirrors the real service where the plugin touches it: `tapIndex`
 // keeps the transforms so the test can render an index the way the web server
@@ -317,8 +319,21 @@ requestListeners.push((request, response, next) => {
   return undefined
 })
 
+// Answers `tailscale status --json` with a fixed node name. The gate asserts
+// admission, not a live tailnet, and a machine without the binary has no DNS
+// name to publish. `serve` and `funnel` are not asked: admission is denied first.
+const tailscaleCommand = async (_file, args) => {
+  if (args[0] === 'status' && args.includes('--json')) {
+    return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.tailnet.ts.net.' } }) }
+  }
+  if (args[0] === 'serve' && args.includes('--json')) {
+    return { stdout: JSON.stringify({ AllowFunnel: null }) }
+  }
+  return { stdout: '' }
+}
+
 const { apply, mountBrowsePicker } = await import('../index.js')
-await apply(ctx)
+await apply(ctx, { command: tailscaleCommand })
 
 // The picker backend is mounted by the plugin, not by a patch row, so it mounts
 // here against the fault above: the first attempt meets the outgoing picker
