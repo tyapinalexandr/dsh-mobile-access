@@ -366,8 +366,9 @@ saving the bot token or the account list cannot change them.
   swipe turned off, it behaves exactly as it did before: a shut drawer opens
   only from the left strip, an open one closes from anywhere on its mask. While
   Settings is open it does not run, so the list cannot open under the dialog.
-  Turning this switch off leaves the leftmost 28px alone even when swipe-anywhere
-  stays on.
+  Turning this switch off stops a right swipe in the leftmost 28px from opening
+  the list, even when swipe-anywhere stays on. A left swipe that starts there
+  still closes a list that is already open.
 - **Swipe anywhere** opens the chat list with a right swipe that starts in the
   middle of the screen, and closes it with a left swipe. The same thresholds
   apply. A code block, a table, or any other horizontal scroller that still has

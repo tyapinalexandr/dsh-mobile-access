@@ -187,7 +187,7 @@ window.__ModuleLoader__.load({
 			gesturesDisable: "Turn off",
 			gesturesFailed: "Could not save the gesture setting",
 			gesturesEdgeLabel: "Swipe from the left edge",
-			gesturesEdgeHint: "From the left edge to the right opens the chat list, and a swipe back closes it. Off, that left strip stays still even when swipe-anywhere is on.",
+			gesturesEdgeHint: "From the left edge to the right opens the chat list, and a swipe back closes it. Off, a right swipe in that strip does not open the list, even when swipe-anywhere is on. A left swipe there still closes an open list.",
 			gesturesAnywhereLabel: "Swipe anywhere",
 			gesturesAnywhereHint: "A right swipe that starts anywhere on the screen opens the chat list. A wide table or a code block keeps its own horizontal scroll, and the leftmost strip in iPhone Safari is left to the system.",
 			gesturesTrackpadLabel: "Trackpad swipe",
@@ -341,7 +341,7 @@ window.__ModuleLoader__.load({
 			gesturesDisable: "Выключить",
 			gesturesFailed: "Не удалось сохранить настройку жеста",
 			gesturesEdgeLabel: "Свайп от левого края",
-			gesturesEdgeHint: "От левого края вправо открывает список чатов, свайп обратно его закрывает. Выключенный, эта левая полоса молчит, даже если свайп в любом месте включён.",
+			gesturesEdgeHint: "От левого края вправо открывает список чатов, свайп обратно его закрывает. Выключенный, свайп вправо из этой полосы не открывает список, даже если свайп в любом месте включён. Свайп влево оттуда по-прежнему закрывает открытый список.",
 			gesturesAnywhereLabel: "Свайп в любом месте",
 			gesturesAnywhereHint: "Свайп вправо из любого места экрана открывает список чатов. Широкая таблица и блок кода сохраняют свою горизонтальную прокрутку, а узкая полоса у левого края в Safari на iPhone остаётся системе.",
 			gesturesTrackpadLabel: "Свайп на тачпаде",
@@ -1782,7 +1782,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * @param {object} ctx
 		 * @param {object} view
-		 * @param {boolean} edge - whether a touch in the left 28px strip may start this gesture.
+		 * @param {boolean} edge - whether a right swipe in the left 28px strip may open the drawer.
 		 */
 		function installMenuTouch(ctx, view, edge) {
 			const win = view.window;
@@ -1791,21 +1791,24 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let tracking = false;
 			let decided = false;
 			let origin = null;
+			let fromEdge = false;
 			const reset = () => {
 				tracking = false;
 				decided = false;
 				origin = null;
+				fromEdge = false;
 			};
 			const onStart = (event) => {
 				if (event.touches == null || event.touches.length !== 1) return reset();
 				if (settingsRoot(view.document) != null) return reset();
 				const touch = event.touches[0];
 				if (leaveToSystemBack(readEnvFacts(view), touch.clientX)) return reset();
-				// The edge switch is its own behaviour. With swipe-anywhere on,
-				// this handler covers the screen, and turning the edge switch
-				// off has to leave the left strip alone or the switch would do
-				// nothing.
-				if (edge === false && Number(touch.clientX) <= DRAWER_EDGE_PX) return reset();
+				// The edge switch only owns opening. With it off, a right swipe
+				// that starts in the left 28px must not open the drawer, or
+				// the switch would do nothing while swipe-anywhere is on. A
+				// left swipe from that strip still closes a drawer that is
+				// already open: that is the anywhere gesture, not the edge one.
+				fromEdge = edge === false && Number(touch.clientX) <= DRAWER_EDGE_PX;
 				if (textIsSelected(view)) return reset();
 				origin = event.target ?? touch.target ?? null;
 				if (scrollableAncestor(origin, undefined) != null) return reset();
@@ -1821,6 +1824,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (verdict.kind === "pending") return;
 				decided = true;
 				if (verdict.kind !== "swipe") return reset();
+				if (fromEdge && verdict.direction === "right") return reset();
 				if (settingsRoot(view.document) != null) return reset();
 				if (scrollableAncestor(origin, verdict.direction) != null) return reset();
 				if (menuSwipeWanted(view.document, verdict.direction)) toggleSidebar(ctx);
@@ -2026,8 +2030,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * `edgeSwipe` without `swipeAnywhere` delegates to {@link installDrawerSwipe},
 		 * which is the gesture the phone already had, unchanged. With
-		 * `swipeAnywhere` the wider gesture covers the rest of the screen, and
-		 * the left 28px strip only when `edgeSwipe` is also on, so the old
+		 * `swipeAnywhere` the wider gesture covers the rest of the screen. A
+		 * right swipe in the left 28px strip opens the drawer only when
+		 * `edgeSwipe` is also on; a left swipe there still closes it. The old
 		 * listener is not added beside it — two toggles on one swipe would cancel.
 		 *
 		 * @param {object} ctx - browser plugin context.

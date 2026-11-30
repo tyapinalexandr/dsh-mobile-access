@@ -977,6 +977,16 @@ for (const key of FLAGS) {
   host.dispatch('touchstart', touch(40, 40))
   host.dispatch('touchmove', touch(120, 42))
   assert.deepEqual(log, ['toggle'], 'past that strip, swipe-anywhere still opens the drawer')
+  log.length = 0
+  frame.collapsed = false
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(-70, 42))
+  assert.deepEqual(log, ['toggle'], 'a left swipe from the strip still closes an open drawer')
+  log.length = 0
+  frame.collapsed = true
+  host.dispatch('touchstart', touch(10, 80))
+  host.dispatch('touchmove', touch(90, 82))
+  assert.deepEqual(log, [], 'a right swipe from the strip still does not open it')
   handle.stop()
 }
 
