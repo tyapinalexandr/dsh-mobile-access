@@ -747,9 +747,10 @@ The input-row button is written together with the webhook: the token is already
 checked by then, and nothing else is a reason to spend a Bot API call on it. The
 list it opens is `setMyCommands`: `/new`, `/stop`, `/model`, `/status`,
 `/chats`, `/archive` and `/help`, in English and the same list in Russian, in
-the order they are used. `/restart` is inserted before `/help` in both languages
-while a restart is available, and removed again when it is not; the same set is
-not published twice. `/start` is not in the list: Telegram sends it when
+the order they are used. `/access` is inserted after `/model` while
+`permissionPresets` is composed, and removed when it is not. `/restart` is
+inserted before `/help` in both languages while a restart is available, and
+removed again when it is not; the same set is not published twice. `/start` is not in the list: Telegram sends it when
 someone opens the chat, but it prints the same help text `/help` does, so the only
 thing it would add is an extra entry. If Telegram refuses the button, the delivery
 still counts as working and the registration is retried on the next health beat.
