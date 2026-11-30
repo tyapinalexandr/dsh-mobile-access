@@ -63,10 +63,12 @@ const RESTART_REASONS_RU = new Map([
  * Host without the restart plugin keeps the menu it has always had.
  *
  * @param options.restart - include `/restart`.
+ * @param options.access - include `/access`.
  * @returns a fresh list; callers may reorder it without touching the next call.
  */
-export function botCommands ({ restart = false } = {}) {
+export function botCommands ({ restart = false, access = false } = {}) {
   const commands = ['new', 'stop', 'model', 'status', 'chats', 'archive']
+  if (access === true) commands.push('access')
   if (restart === true) commands.push('restart')
   commands.push('help')
   return commands
@@ -97,15 +99,25 @@ export const CHAT_PAGE_SIZE = 10
  * @param options.restart - mention `/restart` in the help text. The command is
  *   absent from the menu unless a restart can run, and a help line for a command
  *   the menu does not list would advertise something the chat cannot do.
+ * @param options.access - mention `/access` in the help text when permission
+ *   presets are offered.
  * @returns the table of strings for that sender.
  */
-export function botMessages (locale, { restart = false } = {}) {
+export function botMessages (locale, { restart = false, access = false } = {}) {
   const russian = typeof locale === 'string' && locale.toLowerCase().startsWith('ru')
   const table = russian ? RU : EN
-  if (restart !== true) return table
+  if (restart !== true && access !== true) return table
   const lines = table.help.split('\n')
-  const at = lines.findIndex((line) => line.startsWith('/help '))
-  if (at !== -1) lines.splice(at, 0, table.restartCommand)
+  if (access === true) {
+    const modelAt = lines.findIndex((line) => line.startsWith('/model '))
+    if (modelAt !== -1 && !lines.some((line) => line.startsWith('/access '))) {
+      lines.splice(modelAt + 1, 0, table.accessCommand)
+    }
+  }
+  if (restart === true) {
+    const at = lines.findIndex((line) => line.startsWith('/help '))
+    if (at !== -1) lines.splice(at, 0, table.restartCommand)
+  }
   return { ...table, help: lines.join('\n') }
 }
 
@@ -149,6 +161,36 @@ const EN = {
   modelSet: 'Model set',
   modelSetEffort: 'Thinking level set',
   modelFailed: 'Could not change the model',
+  accessCommand: '/access — permission mode for this chat',
+  accessMenuButton: 'Access',
+  accessTitle: 'Permission mode',
+  accessHint: 'Tap a mode. It applies to the bound chat in DSH.',
+  accessSet: 'Permission mode set',
+  accessFailed: 'Could not change permission mode',
+  accessCustom: 'Current: custom preset',
+  accessColdHint: 'Permission mode can be changed when the chat is active — send a message or open the chat in DSH.',
+  accessConfirmAsk: 'Enable «{mode}»? The agent may change files and run commands beyond the workspace.',
+  accessConfirmYes: 'Yes, enable',
+  accessCancel: 'Cancel',
+  accessNotChanged: 'Permission mode not changed',
+  accessCancelled: 'Cancelled. Permission mode: {mode}',
+  accessDiffers: 'Permission mode: {actual} (requested: {requested}, DSH applied a different one)',
+  accessReadOnly: 'Read only',
+  accessWorkspaceWrite: 'Workspace write',
+  accessFullAccess: 'Full access',
+  accessAuto: 'Auto review EXP',
+  fastTitle: '⚡ Fast: On / Off',
+  fastScope: 'Applies to this model in every chat.',
+  fastOn: 'On',
+  fastOff: 'Off',
+  fastHint: 'Tap On or Off.',
+  fastSetOn: 'Fast mode on for',
+  fastSetOff: 'Fast mode off for',
+  fastUnchangedOn: 'Fast mode did not change: currently on for',
+  fastUnchangedOff: 'Fast mode did not change: currently off for',
+  fastRefused:
+    'Could not change fast mode: provider settings changed or are busy. Nothing was changed, try again',
+  fastFailed: 'Could not change fast mode',
   statusIdle: 'Idle.',
   statusRunning: 'A turn is running.',
   statusQueued: 'Queued messages',
@@ -251,6 +293,36 @@ const RU = {
   modelSet: 'Модель выбрана',
   modelSetEffort: 'Уровень размышления выбран',
   modelFailed: 'Не удалось сменить модель',
+  accessCommand: '/access — режим доступа в этом чате',
+  accessMenuButton: 'Доступ',
+  accessTitle: 'Режим доступа',
+  accessHint: 'Нажмите режим. Он применится к привязанному чату в DSH.',
+  accessSet: 'Режим доступа выбран',
+  accessFailed: 'Не удалось сменить режим доступа',
+  accessCustom: 'Текущий: свой набор',
+  accessColdHint: 'Режим доступа можно сменить, когда чат активен — отправьте сообщение или откройте чат в DSH.',
+  accessConfirmAsk: 'Включить режим «{mode}»? Агент сможет менять файлы и запускать команды шире рабочей области.',
+  accessConfirmYes: 'Да, включить',
+  accessCancel: 'Отмена',
+  accessNotChanged: 'Режим доступа не изменён',
+  accessCancelled: 'Отменено. Режим доступа: {mode}',
+  accessDiffers: 'Режим доступа: {actual} (запрошен: {requested}, DSH применил другой)',
+  accessReadOnly: 'Только чтение',
+  accessWorkspaceWrite: 'Запись в рабочей области',
+  accessFullAccess: 'Полный доступ',
+  accessAuto: 'Auto review EXP',
+  fastTitle: '⚡ Быстрый: Вкл / Выкл',
+  fastScope: 'Действует на эту модель во всех чатах.',
+  fastOn: 'Вкл',
+  fastOff: 'Выкл',
+  fastHint: 'Нажмите Вкл или Выкл.',
+  fastSetOn: 'Быстрый режим: вкл для',
+  fastSetOff: 'Быстрый режим: выкл для',
+  fastUnchangedOn: 'Быстрый режим не изменился: сейчас вкл для',
+  fastUnchangedOff: 'Быстрый режим не изменился: сейчас выкл для',
+  fastRefused:
+    'Не удалось изменить Быстрый режим: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
+  fastFailed: 'Не удалось изменить Быстрый режим',
   statusIdle: 'Свободен.',
   statusRunning: 'Идёт ход.',
   statusQueued: 'Сообщений в очереди',
@@ -323,9 +395,10 @@ const RU = {
  * @param messages - a table from {@link botMessages}, built with the same
  *   `restart` flag so `/restart` has a description instead of its bare name.
  * @param options.restart - include `/restart`. Must match the help text.
+ * @param options.access - include `/access`. Must match the help text.
  * @returns `{ command, description }` pairs within the platform limits.
  */
-export function commandPayload (messages, { restart = false } = {}) {
+export function commandPayload (messages, { restart = false, access = false } = {}) {
   const describe = (command) => {
     const line = messages.help.split('\n').find((line) => line.startsWith(`/${command} `))
     // A command with no help line still needs a description: the Bot API refuses
@@ -336,7 +409,7 @@ export function commandPayload (messages, { restart = false } = {}) {
     // every menu entry read "— pick the chat".
     return line.slice(command.length + 1).replace(/^\s*[\u2014\u2013-]+\s*/, '').trim() || command
   }
-  return botCommands({ restart }).map((command) => ({ command, description: describe(command).slice(0, 256) }))
+  return botCommands({ restart, access }).map((command) => ({ command, description: describe(command).slice(0, 256) }))
 }
 
 /**
@@ -537,9 +610,11 @@ export function renderChatList ({
  * @param options.current - the selection in effect, when one is known.
  * @param options.menuId - id of the menu being rendered.
  * @param options.messages - the sender's table.
+ * @param options.access - when offered, the last row is the access shortcut;
+ *   `{ label }` for a button, or `{ hint }` when the mode cannot be changed yet.
  * @returns `{ text, markup, entries }` where `entries` maps a payload index to a model.
  */
-export function renderModelMenu ({ groups, current, menuId, messages }) {
+export function renderModelMenu ({ groups, current, menuId, messages, access }) {
   const entries = []
   for (const group of groups) {
     for (const model of group.models) entries.push({ provider: group.id, providerName: group.name, model })
@@ -555,7 +630,106 @@ export function renderModelMenu ({ groups, current, menuId, messages }) {
     rows.push(button(`${entry.model.name}${isCurrent ? ' ✓' : ''}${suffix}`, `m:${menuId}:${String(index)}`))
   })
   lines.push('', messages.modelHint)
+  if (access !== undefined) {
+    if (typeof access.hint === 'string' && access.hint !== '') {
+      lines.push('', access.hint)
+    } else if (typeof access.label === 'string' && access.label !== '') {
+      rows.push(button(`🔐 ${messages.accessMenuButton}: ${access.label}`, 'a:access'))
+    }
+  }
   return { text: lines.join('\n'), markup: keyboard(rows), entries }
+}
+
+const PRESET_VALUE_TO_KEY = new Map([
+  ['read-only', 'accessReadOnly'],
+  ['workspace-write', 'accessWorkspaceWrite'],
+  ['danger-full-access', 'accessFullAccess'],
+  ['auto', 'accessAuto'],
+])
+
+/** Presets that may be written from the access menu without a confirmation step. */
+const ACCESS_IMMEDIATE = new Set(['read-only', 'workspace-write'])
+
+/**
+ * Whether one catalog value needs the access confirmation menu before `setPreset`.
+ *
+ * @param value - `catalog().options[].value`.
+ * @returns false only for {@link ACCESS_IMMEDIATE}.
+ */
+export function accessNeedsConfirm (value) {
+  return !ACCESS_IMMEDIATE.has(value)
+}
+
+/**
+ * The label of one permission preset in the sender's language.
+ *
+ * Known values are translated; anything the catalog carries under another name
+ * keeps that name so a profile-specific preset is not invented here.
+ *
+ * @param value - `catalog().options[].value`.
+ * @param fallbackName - `name` from the catalog when the value is not one of the four known ones.
+ * @param messages - the sender's table.
+ * @returns a one-line title for a button.
+ */
+export function presetLabel (value, fallbackName, messages) {
+  const key = typeof value === 'string' ? PRESET_VALUE_TO_KEY.get(value) : undefined
+  if (key !== undefined && typeof messages[key] === 'string') return messages[key]
+  if (typeof fallbackName === 'string' && fallbackName !== '') return fallbackName
+  return typeof value === 'string' ? value : ''
+}
+
+/**
+ * The permission preset list and the buttons that switch to one of them.
+ *
+ * Only `catalog().options` appear, in catalog order. The tick follows
+ * `projections.permissions.currentValue`; when that value is `custom`, a note
+ * says so and nothing in the list is marked current.
+ *
+ * @param options.options - `catalog().options` without `custom`.
+ * @param options.currentValue - `permissions.currentValue`, when known.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup }`.
+ */
+export function renderAccessMenu ({ options, currentValue, menuId, messages }) {
+  const rows = []
+  const list = Array.isArray(options) ? options : []
+  const lines = [messages.accessTitle, '']
+  if (currentValue === 'custom') {
+    lines.push(messages.accessCustom, '')
+  }
+  list.forEach((option, index) => {
+    if (option === null || typeof option !== 'object' || typeof option.value !== 'string') return
+    const label = presetLabel(option.value, option.name, messages)
+    const isCurrent = currentValue === option.value
+    lines.push(`${String(index + 1)}. ${label}${isCurrent ? ` · ${messages.current}` : ''}`)
+    rows.push(button(`${label}${isCurrent ? ' ✓' : ''}`, `p:${menuId}:${String(index)}`))
+  })
+  lines.push('', messages.accessHint)
+  return { text: lines.join('\n'), markup: keyboard(rows) }
+}
+
+/**
+ * The confirmation shown before a raised preset is written.
+ *
+ * `d:<menuId>:0` confirms; `d:<menuId>:1` cancels. The runtime stores the
+ * menu as `kind: 'access-confirm'`. The letter `x` belongs to restart
+ * confirmation and must not be reused here.
+ *
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @param options.mode - display name of the preset being confirmed.
+ * @returns `{ text, markup }`.
+ */
+export function renderAccessConfirm ({ menuId, messages, mode }) {
+  const label = typeof mode === 'string' && mode !== '' ? mode : messages.headerUnknown
+  return {
+    text: messages.accessConfirmAsk.replace('{mode}', label),
+    markup: keyboard([
+      button(messages.accessConfirmYes, `d:${menuId}:0`),
+      button(messages.accessCancel, `d:${menuId}:1`),
+    ]),
+  }
 }
 
 /**
@@ -579,6 +753,32 @@ export function renderEffortMenu ({ entry, current, menuId, messages }) {
   })
   lines.push('', messages.modelEffortHint)
   return { text: lines.join('\n'), markup: keyboard(rows), efforts }
+}
+
+/**
+ * Whether fast mode is on for one model in the provider menu.
+ *
+ * @param options.entry - the model the earlier steps chose.
+ * @param options.on - whether fast mode is on for that model now.
+ * @param options.modelSetLine - confirmation that the model (and effort) is already chosen.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup }`.
+ */
+export function renderFastMenu ({ entry, on, modelSetLine, menuId, messages }) {
+  const lines = [
+    messages.fastTitle,
+    messages.fastScope,
+    '',
+    modelSetLine ?? `${messages.modelSet}: ${entry.model.name}`,
+    '',
+    messages.fastHint,
+  ]
+  const rows = [[
+    button(`${messages.fastOff}${on === true ? '' : ' ✓'}`, `f:${menuId}:0`),
+    button(`${messages.fastOn}${on === true ? ' ✓' : ''}`, `f:${menuId}:1`),
+  ]]
+  return { text: lines.join('\n'), markup: keyboard(rows) }
 }
 
 /**

@@ -12,7 +12,10 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
-import { MENU_TTL_MS, commandPayload, botCommands, botMessages } from '../bot.js'
+import {
+  MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
+  renderAccessMenu, renderFastMenu,
+} from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { readUpdate } from '../webhook.js'
 
@@ -1162,6 +1165,421 @@ scenario('a stale menu says so instead of selecting anything', async () => {
   assert.equal(world.controller.selections.length, 0)
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
   assert.match(String(answer.params.text), /out of date/)
+})
+
+/**
+ * A thrown value shaped like the Host `SettingsConflictError` on `dsh-v0.2.3-alpha.2`.
+ *
+ * @param message - diagnostic text; defaults to the service's usual wording.
+ */
+function fakeSettingsConflictError (message) {
+  const text = message ?? 'settings namespace "llm-deepseek" changed since it was read (expected revision 4, now 5)'
+  const err = new Error(text)
+  err.name = 'SettingsConflictError'
+  err.code = 'SETTINGS_CONFLICT'
+  err.expected = 4
+  err.actual = 5
+  return err
+}
+
+/**
+ * Settings and LLM stubs for fast-mode scenarios.
+ *
+ * @param options - overrides for catalog, stored options and mutate behaviour.
+ */
+function mergeModelOptions (base, user) {
+  const ids = new Set([...Object.keys(base), ...Object.keys(user)])
+  const merged = {}
+  for (const id of ids) {
+    merged[id] = { ...(base[id] ?? {}), ...(user[id] ?? {}) }
+  }
+  return merged
+}
+
+async function openFastMenuForFlash (world) {
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+}
+
+function fastProviderWorld (options = {}) {
+  let revision = options.revision ?? 4
+  let baseModelOptions = structuredClone(options.baseModelOptions ?? {
+    'deepseek-pro': { context: '128k' },
+  })
+  let userModelOptions = structuredClone(options.userModelOptions ?? options.modelOptions ?? {
+    'deepseek-flash': { fast: false, context: '256k' },
+  })
+  let pinnedMergedModelOptions = null
+  const mergedModelOptions = () => mergeModelOptions(baseModelOptions, userModelOptions)
+  const valueModelOptions = () => pinnedMergedModelOptions ?? mergedModelOptions()
+  const mutateCalls = []
+  const settings = {
+    describe: () => [{
+      ns: 'llm-deepseek',
+      revision,
+      value: {
+        liveCatalog: [
+          { id: 'deepseek-flash', hasFast: true },
+          { id: 'deepseek-pro', hasFast: false },
+        ],
+        modelOptions: valueModelOptions(),
+        apiKey: 'must-not-appear-in-replies',
+      },
+      user: { modelOptions: structuredClone(userModelOptions) },
+      base: { modelOptions: structuredClone(baseModelOptions) },
+    }],
+    async mutate (ns, ops, expectedRevision) {
+      mutateCalls.push({ ns, ops, expectedRevision })
+      const hook = options.onMutate?.(mutateCalls.length, ops, expectedRevision)
+      if (hook instanceof Error) throw hook
+      if (hook === 'conflict') throw fakeSettingsConflictError()
+      const op = ops[0]
+      if (op.op === 'set' && op.path.at(-1) === 'modelOptions') userModelOptions = structuredClone(op.value)
+      if (op.op === 'unset' && op.path.at(-1) === 'modelOptions') userModelOptions = {}
+      revision += 1
+      if (options.pinMergedAfterMutate !== undefined) {
+        pinnedMergedModelOptions = structuredClone(options.pinMergedAfterMutate)
+      }
+    },
+  }
+  const llm = {
+    listConfigurableProviders: () => [{
+      provider: 'deepseek',
+      displayName: 'DeepSeek',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [],
+    }],
+  }
+  const world = makeWorld({ services: { settings, llm, ...options.services } })
+  return { world, mutateCalls, readUserModelOptions: () => userModelOptions }
+}
+
+scenario('fast mode callbacks use kind f and stay within the platform byte limit', async () => {
+  const reserved = new Set(['x', 'd', 'g', 'n', 'f'])
+  assert.equal(reserved.size, 5)
+  const menuId = 'menu.1'
+  const view = renderFastMenu({
+    entry: { provider: 'deepseek', model: { id: 'deepseek-flash', name: 'Flash' } },
+    on: false,
+    menuId,
+    messages: botMessages('en'),
+  })
+  assertCallbacksFit(view.markup.inline_keyboard)
+  for (const row of view.markup.inline_keyboard) {
+    for (const key of row) {
+      assert.match(key.callback_data, /^f:/)
+      assert.notEqual(key.callback_data.split(':')[0], 'x')
+      assert.notEqual(key.callback_data.split(':')[0], 'd')
+      assert.notEqual(key.callback_data.split(':')[0], 'g')
+      assert.notEqual(key.callback_data.split(':')[0], 'n')
+    }
+  }
+})
+
+scenario('the fast step repeats the model-set confirmation before On and Off', async () => {
+  const { world } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[1][0].callback_data)))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Thinking level set: Flash · High/)
+  assert.match(text, /Fast:/)
+})
+
+scenario('after model and effort, fast mode can be turned on through provider settings only', async () => {
+  const { world, mutateCalls, readUserModelOptions } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const fast = lastKeyboard(world.api)[0]
+  assert.match(fast[0].callback_data, /^f:/)
+  await world.bot.handle(readUpdate(press('42', '42', fast[1].callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  assert.equal(mutateCalls[0].ns, 'llm-deepseek')
+  assert.equal(mutateCalls[0].ops.length, 1)
+  assert.equal(mutateCalls[0].ops[0].op, 'set')
+  assert.deepEqual(mutateCalls[0].ops[0].path, ['modelOptions'])
+  assert.deepEqual(mutateCalls[0].ops[0].value, {
+    'deepseek-flash': { fast: true, context: '256k' },
+  })
+  assert.equal(mutateCalls[0].ops[0].value['deepseek-pro'], undefined)
+  assert.deepEqual(readUserModelOptions()['deepseek-flash'].context, '256k')
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
+  assert.match(edited, /Fast mode on for: Flash$/)
+  assert.doesNotMatch(edited, /256k|apiKey|must-not-appear/)
+})
+
+scenario('fast mode mutate carries only the user-layer modelOptions, not base-only models', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: {
+      'deepseek-flash': { context: '256k' },
+      'deepseek-pro': { context: '128k' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.deepEqual(mutateCalls[0].ops[0].value, { 'deepseek-flash': { fast: true } })
+})
+
+scenario('base fast on and no user override writes explicit fast off when turned off', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: {},
+    baseModelOptions: {
+      'deepseek-flash': { fast: true },
+      'deepseek-pro': { context: '128k' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  assert.deepEqual(mutateCalls[0].ops[0].value, { 'deepseek-flash': { fast: false } })
+})
+
+scenario('base fast off or absent writes explicit fast on when turned on', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: {},
+    baseModelOptions: { 'deepseek-pro': { context: '128k' } },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.deepEqual(mutateCalls[0].ops[0].value, { 'deepseek-flash': { fast: true } })
+})
+
+scenario('turning fast on when base is on and user had fast off clears the user fast override', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: {
+      'deepseek-flash': { fast: true },
+      'deepseek-pro': { context: '128k' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls[0].ops[0].op, 'unset')
+  assert.deepEqual(mutateCalls[0].ops[0].path, ['modelOptions'])
+})
+
+scenario('fast toggles leave other user fields and models untouched', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: {
+      'deepseek-flash': { fast: false, context: '256k' },
+      'deepseek-pro': { context: '512k' },
+    },
+    baseModelOptions: {
+      'deepseek-flash': { fast: true },
+      'deepseek-pro': { context: '128k' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  assert.deepEqual(mutateCalls[0].ops[0].value, {
+    'deepseek-flash': { fast: false, context: '256k' },
+    'deepseek-pro': { context: '512k' },
+  })
+})
+
+scenario('fast success reply follows the merged value after mutate, not only the button', async () => {
+  const { world } = fastProviderWorld({
+    userModelOptions: {},
+    baseModelOptions: { 'deepseek-flash': { fast: true } },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
+  assert.match(edited, /Fast mode off for: Flash$/)
+})
+
+scenario('fast replies with unchanged when merged value does not match the request', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: {},
+    baseModelOptions: { 'deepseek-flash': { fast: true } },
+    pinMergedAfterMutate: { 'deepseek-flash': { fast: true } },
+  })
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer.params.text), /Fast mode did not change: currently on for: Flash$/)
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
+  assert.match(edited, /Fast:/)
+  assert.doesNotMatch(edited, /Fast mode (on|off) for: Flash$/)
+})
+
+scenario('a second press on the same fast menu is stale and does not write again', async () => {
+  const { world, mutateCalls } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const data = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1')).callback_data
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(mutateCalls.length, 1)
+  const answers = world.api.filter((call) => call.method === 'answerCallbackQuery').slice(-2)
+  assert.match(String(answers[1].params.text), /out of date/)
+})
+
+scenario('turning fast off removes an empty model record and can unset the whole map', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    userModelOptions: { 'deepseek-flash': { fast: true } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  assert.equal(mutateCalls[0].ops[0].op, 'unset')
+  assert.deepEqual(mutateCalls[0].ops[0].path, ['modelOptions'])
+})
+
+scenario('a revision conflict is retried once and can succeed on the second attempt', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    onMutate (attempt) {
+      if (attempt === 1) return fakeSettingsConflictError()
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls.length, 2)
+  assert.equal(mutateCalls[0].ops[0].op, 'set')
+  assert.equal(mutateCalls[1].ops[0].op, 'set')
+})
+
+scenario('a revision conflict retries once, then writes nothing after a second failure', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    onMutate (attempt) {
+      if (attempt <= 2) return fakeSettingsConflictError()
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls.length, 2)
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer.params.text), /provider settings changed or are busy/)
+  assert.match(String(answer.params.text), /changed since it was read \(expected revision/)
+})
+
+scenario('a settings conflict is retried by code even when the message names no revision', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    onMutate (attempt) {
+      if (attempt === 1) return fakeSettingsConflictError('stale writer')
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls.length, 2)
+})
+
+scenario('an unrelated error whose message mentions conflict is not retried', async () => {
+  const { world, mutateCalls } = fastProviderWorld({
+    onMutate () {
+      return new Error('deployment conflict: two bots claimed the same name')
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer.params.text), /Could not change fast mode/)
+  assert.match(String(answer.params.text), /deployment conflict/)
+  assert.doesNotMatch(String(answer.params.text), /provider settings changed or are busy/)
+})
+
+scenario('a model without fast skips the extra step', async () => {
+  const { world, mutateCalls } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[1][0].callback_data)))
+  assert.equal(mutateCalls.length, 0)
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
+  assert.match(edited, /Model set: Pro$/)
+  assert.doesNotMatch(edited, /Fast/)
+})
+
+scenario('a stale, foreign or disallowed fast menu does not call mutate', async () => {
+  const { world, mutateCalls } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const data = lastKeyboard(world.api)[0][1].callback_data
+  const menuId = data.split(':')[1]
+  world.bot.menus.byId.get(menuId).at = Date.now() - MENU_TTL_MS - 1
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(mutateCalls.length, 0)
+
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  const fresh = lastKeyboard(world.api)[0][1].callback_data
+  await world.bot.handle(readUpdate(press('77', '77', fresh)))
+  assert.equal(mutateCalls.length, 0)
+
+  await world.bot.handle(readUpdate(press('42', '99', fresh)))
+  assert.equal(mutateCalls.length, 0)
 })
 
 scenario('/status reports the chat, and /stop cancels a running turn', async () => {
@@ -2464,6 +2882,398 @@ scenario('a restart notice older than ten minutes is deleted and not sent', asyn
   await flush()
   assert.equal(world.api.some((call) => call.method === 'sendMessage'), false, 'an old note sends nothing')
   assert.equal(world.records.has(RESTART_NOTICE_RECORD), false, 'an old note is deleted')
+})
+
+const CATALOG_FOUR = {
+  options: [
+    { value: 'read-only', name: 'read-only' },
+    { value: 'workspace-write', name: 'workspace-write' },
+    { value: 'danger-full-access', name: 'danger-full-access' },
+    { value: 'auto', name: 'auto' },
+  ],
+}
+
+const CATALOG_TWO = {
+  options: [
+    { value: 'workspace-write', name: 'workspace-write' },
+    { value: 'danger-full-access', name: 'danger-full-access' },
+  ],
+}
+
+const CATALOG_EMPTY = { options: [] }
+
+const CATALOG_WITH_YOLO = {
+  options: [
+    { value: 'read-only', name: 'read-only' },
+    { value: 'workspace-write', name: 'workspace-write' },
+    { value: 'danger-full-access', name: 'danger-full-access' },
+    { value: 'auto', name: 'auto' },
+    { value: 'yolo', name: 'YOLO' },
+  ],
+}
+
+/**
+ * @param options.catalog - `permissionPresets.catalog()` answer.
+ * @param options.fail - error every `setPreset` throws.
+ * @param options.coldOnce - first `setPreset` throws no-live-session, then succeeds.
+ * @param options.throwsOn - preset value that always throws `throwMessage`.
+ */
+function fakePermissionPresets (options = {}) {
+  const catalog = options.catalog ?? CATALOG_FOUR
+  const calls = []
+  let current = options.current ?? 'workspace-write'
+  return {
+    calls,
+    catalog () { return catalog },
+    setPreset ({ sessionId, preset }) {
+      calls.push({ sessionId, preset })
+      if (options.fail !== undefined) throw options.fail
+      if (options.coldOnce === true && calls.length === 1) {
+        const cold = new Error(`permission: no live session "${String(sessionId)}"`)
+        cold.code = 'gateway/bad-request'
+        throw cold
+      }
+      if (options.throwsOn === preset) {
+        throw new Error(options.throwMessage ?? 'permission denied')
+      }
+      const written = preset
+      if (options.returnAs !== undefined) current = options.returnAs
+      else current = written
+      return { currentValue: current }
+    },
+  }
+}
+
+/** Text from the latest `editMessageText` call. */
+function lastEditedText (api) {
+  for (let i = api.length - 1; i >= 0; i -= 1) {
+    if (api[i].method === 'editMessageText') return api[i].params.text ?? ''
+  }
+  return ''
+}
+
+/** The access shortcut on the latest model menu, when it is present. */
+function accessShortcut (api) {
+  const rows = lastKeyboard(api)
+  return rows?.flat().find((entry) => String(entry.callback_data) === 'a:access')
+}
+
+/** A preset button from the latest access menu. */
+function accessPresetButton (api, index = 0) {
+  const rows = lastKeyboard(api)
+  return rows?.flat().filter((entry) => String(entry.callback_data).startsWith('p:'))[index]
+}
+
+scenario('the command menu lists /access only while permissionPresets is composed', async () => {
+  const absent = makeWorld()
+  absent.bot.start()
+  await flush()
+  const without = absent.api.filter((call) => call.method === 'setMyCommands')
+  assert.equal(without[0].params.commands.some((entry) => entry.command === 'access'), false)
+
+  const present = makeWorld({ services: { permissionPresets: fakePermissionPresets() } })
+  present.bot.start()
+  await flush()
+  const names = present.api.filter((call) => call.method === 'setMyCommands')[0].params.commands.map((e) => e.command)
+  assert.deepEqual(names, ['new', 'stop', 'model', 'status', 'chats', 'archive', 'access', 'help'])
+  assert.match(botMessages('en', { access: true }).help, /\/access — permission mode/)
+})
+
+scenario('preset labels and renderAccessMenu follow the catalog', async () => {
+  const messages = botMessages('en')
+  assert.equal(presetLabel('read-only', '', messages), 'Read only')
+  assert.equal(presetLabel('workspace-write', '', messages), 'Workspace write')
+  assert.equal(presetLabel('danger-full-access', '', messages), 'Full access')
+  assert.equal(presetLabel('auto', '', messages), 'Auto review EXP')
+  assert.equal(presetLabel('legacy', 'From host', messages), 'From host')
+
+  for (const [catalog, count] of [[CATALOG_FOUR, 4], [CATALOG_TWO, 2], [CATALOG_EMPTY, 0]]) {
+    const view = renderAccessMenu({
+      options: catalog.options,
+      currentValue: 'workspace-write',
+      menuId: '1.ab',
+      messages,
+    })
+    assert.equal(view.markup?.inline_keyboard?.length ?? 0, count)
+  }
+
+  const custom = renderAccessMenu({
+    options: CATALOG_TWO.options,
+    currentValue: 'custom',
+    menuId: '1.cd',
+    messages,
+  })
+  assert.match(custom.text, /custom preset/)
+  assert.equal(custom.text.includes('✓'), false, 'custom is not one of the buttons')
+})
+
+scenario('/access and /model show the access control while the service exists', async () => {
+  const presets = fakePermissionPresets({
+    catalog: CATALOG_TWO,
+    current: 'workspace-write',
+  })
+  const world = makeWorld({
+    services: { permissionPresets: presets },
+    projectionValues: { permissions: { currentValue: 'workspace-write' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  assert.ok(accessShortcut(world.api) !== undefined)
+  assert.match(accessShortcut(world.api).text, /Workspace write/)
+
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  const button = accessPresetButton(world.api, 0)
+  assert.match(button.text, /Workspace write ✓/)
+  await world.bot.handle(readUpdate(press('42', '42', button.callback_data)))
+  assert.equal(presets.calls.length, 1)
+  assert.deepEqual(presets.calls[0], { sessionId: world.bot.bindings.get('42'), preset: 'workspace-write' })
+})
+
+scenario('full access needs confirmation; cancel writes nothing', async () => {
+  const presets = fakePermissionPresets()
+  const world = makeWorld({
+    services: { permissionPresets: presets },
+    projectionValues: { permissions: { currentValue: 'workspace-write' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  let full = accessPresetButton(world.api, 2)
+  assert.match(full.text, /Full access/)
+  await world.bot.handle(readUpdate(press('42', '42', full.callback_data)))
+  assert.equal(presets.calls.length, 0, 'no write before confirmation')
+  let confirm = lastKeyboard(world.api).flat()
+  const cancel = confirm.find((entry) => entry.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', cancel.callback_data)))
+  assert.equal(presets.calls.length, 0, 'cancel does not write')
+  assert.match(lastEditedText(world.api), /^Cancelled\. Permission mode: Workspace write$/)
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  full = accessPresetButton(world.api, 2)
+  await world.bot.handle(readUpdate(press('42', '42', full.callback_data)))
+  confirm = lastKeyboard(world.api).flat()
+  const yes = confirm.find((entry) => entry.callback_data.startsWith('d:') && entry.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', yes.callback_data)))
+  assert.equal(presets.calls.length, 1)
+  assert.equal(presets.calls[0].preset, 'danger-full-access')
+})
+
+scenario('setPreset errors surface the Host text; auto admission refusal has no cold hint', async () => {
+  const presets = fakePermissionPresets({
+    throwsOn: 'auto',
+    throwMessage: 'auto review is not running',
+  })
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  const auto = accessPresetButton(world.api, 3)
+  await world.bot.handle(readUpdate(press('42', '42', auto.callback_data)))
+  assert.equal(presets.calls.length, 0, 'auto needs confirmation before setPreset')
+  assert.match(lastEditedText(world.api), /Auto review EXP/)
+  const yes = lastKeyboard(world.api).flat().find((entry) => entry.callback_data.endsWith(':0'))
+  await world.bot.handle(readUpdate(press('42', '42', yes.callback_data)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
+  assert.ok([...String(answer)].length <= 200)
+  assert.match(lastEditedText(world.api), /auto review is not running/)
+  assert.doesNotMatch(lastEditedText(world.api), /when the chat is active/)
+})
+
+scenario('a cold session is woken with selectModel, then setPreset runs once more', async () => {
+  const presets = fakePermissionPresets({ coldOnce: true, catalog: CATALOG_TWO })
+  const world = makeWorld({
+    services: { permissionPresets: presets },
+    projectionValues: { permissions: { currentValue: 'workspace-write' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  assert.equal(presets.calls.length, 2, 'setPreset is tried, then retried after wake-up')
+  assert.deepEqual(world.controller.selections.at(-1), {
+    sessionId: world.bot.bindings.get('42'),
+    provider: 'deepseek',
+    model: 'deepseek-flash',
+    reasoningEffort: 'low',
+  })
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
+  assert.match(answer, /Permission mode set: Workspace write/)
+})
+
+scenario('when the cold-session path still fails, the answer carries the cold hint', async () => {
+  const presets = fakePermissionPresets({
+    catalog: CATALOG_TWO,
+    coldOnce: true,
+  })
+  presets.setPreset = ({ sessionId, preset }) => {
+    presets.calls.push({ sessionId, preset })
+    throw new Error('permission: no live session "s1"')
+  }
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
+  assert.ok([...String(answer)].length <= 200)
+  assert.match(lastEditedText(world.api), /no live session/)
+  assert.match(lastEditedText(world.api), /when the chat is active/)
+})
+
+scenario('stale, foreign, or disallowed access presses do not call setPreset', async () => {
+  const presets = fakePermissionPresets()
+  const world = makeWorld({ users: ['42', '99'], services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  const data = accessPresetButton(world.api, 1).callback_data
+
+  world.bot.menus.byId.get(data.split(':')[1]).at = Date.now() - (31 * 60 * 1000)
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.equal(presets.calls.length, 0, 'expired menu')
+
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  const fresh = accessPresetButton(world.api, 1).callback_data
+  await world.bot.handle(readUpdate(press('99', '99', fresh)))
+  assert.equal(presets.calls.length, 0, 'another chat\'s menu')
+
+  await world.bot.handle(readUpdate(press('42', '7', fresh)))
+  assert.equal(presets.calls.length, 0, 'not on the allowlist')
+})
+
+scenario('callback kind and menu kind must match: x on access-confirm and d on restart-confirm', async () => {
+  const presets = fakePermissionPresets()
+  const restart = fakeRestart()
+  const world = makeWorld({ services: { permissionPresets: presets, appRestart: restart } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 2).callback_data)))
+  const accessConfirm = lastKeyboard(world.api).flat().find((entry) => entry.callback_data.startsWith('d:'))
+  const accessId = accessConfirm.callback_data.split(':')[1]
+  assert.equal(world.bot.menus.get(accessId, '42')?.kind, 'access-confirm')
+  await world.bot.handle(readUpdate(press('42', '42', `x:${accessId}:0`)))
+  assert.equal(presets.calls.length, 0, 'restart letter on access menu does not write')
+  assert.equal(restart.calls.length, 0, 'restart letter on access menu does not restart')
+
+  await world.bot.handle(readUpdate(message('42', '42', '/restart')))
+  const restartData = restartButton(world.api)
+  const restartId = restartData.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', `d:${restartId}:0`)))
+  assert.equal(restart.calls.length, 0, 'access letter on restart menu does not restart')
+  assert.equal(presets.calls.length, 0, 'access letter on restart menu does not write')
+})
+
+scenario('when setPreset returns another preset, the answer names what stayed in effect', async () => {
+  const presets = fakePermissionPresets({ returnAs: 'read-only', catalog: CATALOG_TWO })
+  const world = makeWorld({
+    services: { permissionPresets: presets },
+    projectionValues: { permissions: { currentValue: 'read-only' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
+  assert.match(answer, /Permission mode: Read only \(requested: Workspace write, DSH applied a different one\)/)
+})
+
+scenario('a generic gateway/bad-request from setPreset does not run the cold-session wake path', async () => {
+  const presets = fakePermissionPresets({ catalog: CATALOG_TWO })
+  presets.setPreset = ({ sessionId, preset }) => {
+    presets.calls.push({ sessionId, preset })
+    const err = new Error('gateway refused the call')
+    err.code = 'gateway/bad-request'
+    throw err
+  }
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  assert.equal(presets.calls.length, 1)
+  assert.equal(world.controller.selections.length, 0, 'selectModel is not called')
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
+  assert.ok([...String(answer)].length <= 200)
+  assert.match(lastEditedText(world.api), /gateway refused the call/)
+})
+
+scenario('read-only and workspace-write apply without confirmation', async () => {
+  const presets = fakePermissionPresets({ catalog: CATALOG_FOUR })
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  assert.equal(presets.calls.length, 1)
+  assert.equal(presets.calls[0].preset, 'read-only')
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 1).callback_data)))
+  assert.equal(presets.calls.length, 2)
+  assert.equal(presets.calls[1].preset, 'workspace-write')
+})
+
+scenario('auto and custom catalog presets ask for confirmation and name the mode', async () => {
+  const presets = fakePermissionPresets({ catalog: CATALOG_WITH_YOLO })
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  const auto = accessPresetButton(world.api, 3)
+  await world.bot.handle(readUpdate(press('42', '42', auto.callback_data)))
+  assert.equal(presets.calls.length, 0)
+  assert.match(lastEditedText(world.api), /Auto review EXP/)
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  const yolo = accessPresetButton(world.api, 4)
+  await world.bot.handle(readUpdate(press('42', '42', yolo.callback_data)))
+  assert.equal(presets.calls.length, 0)
+  assert.match(lastEditedText(world.api), /YOLO/)
+  assert.equal(accessNeedsConfirm('read-only'), false)
+  assert.equal(accessNeedsConfirm('workspace-write'), false)
+  assert.equal(accessNeedsConfirm('yolo'), true)
+})
+
+scenario('a long setPreset error is edited onto the message and shortened in the popup', async () => {
+  const long = `${'permission denied: '.repeat(40)}end`
+  const presets = fakePermissionPresets({
+    catalog: CATALOG_TWO,
+    throwsOn: 'workspace-write',
+    throwMessage: long,
+  })
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  const popup = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text
+  assert.ok([...String(popup)].length <= 200)
+  assert.equal(popup, 'Permission mode not changed')
+  assert.match(lastEditedText(world.api), /^permission denied:/)
+  assert.ok(lastEditedText(world.api).length > 200)
+})
+
+scenario('without permissionPresets the model menu has no access shortcut', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  assert.equal(accessShortcut(world.api), undefined)
+  const mark = sentTexts(world.api).length
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  assert.equal(sentTexts(world.api).length, mark, '/access is a no-op without the service')
 })
 
 let failed = 0

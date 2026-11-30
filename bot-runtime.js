@@ -35,11 +35,16 @@ import {
   headerBlock,
   isAllowedUser,
   parseCommand,
+  renderAccessConfirm,
+  renderAccessMenu,
   renderApproval,
   renderChatList,
   renderEffortMenu,
+  renderFastMenu,
   renderGreeting,
   renderModelMenu,
+  accessNeedsConfirm,
+  presetLabel,
   renderQuestion,
   renderRestartConfirm,
   renderStatus,
@@ -270,7 +275,8 @@ export class TelegramBot {
   async announce () {
     const token = await this.token()
     const restart = this.restartOffered()
-    const commands = botCommands({ restart })
+    const access = this.accessOffered()
+    const commands = botCommands({ restart, access })
     // The token is part of the key and nowhere else: a log of the key would
     // reprint the bot token, which this process is not allowed to do.
     const key = token === '' ? '' : `${token}\u0000${commands.join(',')}`
@@ -280,7 +286,7 @@ export class TelegramBot {
       // failure here leaves the menu unset and is worth retrying next start.
       const plain = await setMyCommands({
         token,
-        commands: commandPayload(botMessages('en', { restart }), { restart }),
+        commands: commandPayload(botMessages('en', { restart, access }), { restart, access }),
       })
       if (!plain.ok) {
         this.warn(`could not publish the command menu: ${plain.description}`)
@@ -288,7 +294,7 @@ export class TelegramBot {
       }
       const russian = await setMyCommands({
         token,
-        commands: commandPayload(botMessages('ru', { restart }), { restart }),
+        commands: commandPayload(botMessages('ru', { restart, access }), { restart, access }),
         languageCode: 'ru',
       })
       // Russian is an extra, not the fallback: English stays the menu a client
@@ -445,7 +451,10 @@ export class TelegramBot {
     if (chatId === '') return
     // `/help` is this table's `help` string, so the restart line is added here
     // and only here: a callback does not print the command list.
-    const messages = botMessages(update.locale, { restart: this.restartOffered() })
+    const messages = botMessages(update.locale, {
+      restart: this.restartOffered(),
+      access: this.accessOffered(),
+    })
     const known = this.locales.get(chatId)
     this.locales.set(chatId, update.locale)
     // Written once per chat, not on every message: a language rarely changes, and
@@ -491,6 +500,7 @@ export class TelegramBot {
       case 'archive': return this.showArchive(chatId, messages, command.rest)
       case 'new': return this.newChat(chatId, messages)
       case 'model': return this.showModels(chatId, messages)
+      case 'access': return this.showAccess(chatId, messages)
       case 'status': return this.showStatus(chatId, messages)
       case 'stop': return this.stopTurn(chatId, messages)
       case 'restart': return this.askRestart(chatId, messages)
@@ -643,6 +653,44 @@ export class TelegramBot {
     await this.sendModels(chatId, messages)
   }
 
+  /** Show the permission preset menu for the bound Session. */
+  async showAccess (chatId, messages) {
+    if (this.accessOffered() !== true) return
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.startNoChats)
+      return
+    }
+    await this.sendAccess(chatId, messages, sessionId)
+  }
+
+  /**
+   * Render and send the permission preset menu.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   * @param sessionId - bound Session.
+   * @param options.edit - message to replace instead of sending a new one.
+   */
+  async sendAccess (chatId, messages, sessionId, options = {}) {
+    const service = this.lookup('permissionPresets')
+    if (service === undefined) return
+    let catalog
+    try {
+      catalog = service.catalog()
+    } catch (cause) {
+      await this.say(chatId, `${messages.accessFailed}: ${firstLine(cause)}`)
+      return
+    }
+    const optionsList = Array.isArray(catalog?.options)
+      ? catalog.options.filter((entry) => entry !== null && typeof entry === 'object' && entry.value !== 'custom')
+      : []
+    const currentValue = await this.currentPermission(sessionId)
+    const menuId = this.menus.put(chatId, { kind: 'access', options: optionsList })
+    const view = renderAccessMenu({ options: optionsList, currentValue, menuId, messages })
+    await this.deliver(chatId, view.text, view.markup, options.edit)
+  }
+
   /**
    * Render and send the model menu.
    *
@@ -660,8 +708,9 @@ export class TelegramBot {
       await this.say(chatId, `${messages.modelFailed}: ${firstLine(cause)}`)
       return
     }
+    const access = this.accessOffered() ? await this.accessStrip(chatId, messages) : undefined
     const menuId = this.menus.put(chatId, { kind: 'models', entries: [], current })
-    const view = renderModelMenu({ groups: catalog.groups ?? [], current, menuId, messages })
+    const view = renderModelMenu({ groups: catalog.groups ?? [], current, menuId, messages, access })
     const entry = this.menus.get(menuId, chatId)
     if (entry !== undefined) entry.entries = view.entries
     await this.deliver(chatId, view.text, view.markup, options.edit)
@@ -1125,7 +1174,10 @@ export class TelegramBot {
    * @param update - `readUpdate` callback branch.
    */
   async onCallback (update) {
-    const messages = botMessages(update.locale)
+    const messages = botMessages(update.locale, {
+      restart: this.restartOffered(),
+      access: this.accessOffered(),
+    })
     if (!(await this.allowed(update.userId))) {
       await this.answerCall(update.callbackId, messages.denied)
       return
@@ -1167,6 +1219,18 @@ export class TelegramBot {
     }
     if (kind === 'r') {
       await this.pickEffort(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'p') {
+      await this.pickAccess(update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'd') {
+      await this.onAccessConfirm(update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'f') {
+      await this.pickFast(update.callbackId, update, id, rest[0], messages)
       return
     }
     if (kind === 'x') {
@@ -1215,6 +1279,203 @@ export class TelegramBot {
       this.warn(`could not read whether a restart is available: ${firstLine(cause)}`)
       return false
     }
+  }
+
+  /**
+   * Whether `permissionPresets` is composed and both the catalog and the write
+   * path are available.
+   *
+   * @returns true only when `catalog()` and `setPreset()` exist.
+   */
+  accessOffered () {
+    const service = this.lookup('permissionPresets')
+    return service !== undefined
+      && typeof service.catalog === 'function'
+      && typeof service.setPreset === 'function'
+  }
+
+  /**
+   * What the model menu says about permission mode: a button label, when the
+   * chat is bound and a preset can be named, or nothing when access is absent.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   * @returns `{ label }`, or undefined when no access row belongs in the menu.
+   */
+  async accessStrip (chatId, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return undefined
+    const currentValue = await this.currentPermission(sessionId)
+    if (currentValue === undefined) return { label: messages.headerUnknown }
+    if (currentValue === 'custom') return { label: messages.accessCustom }
+    return { label: presetLabel(currentValue, undefined, messages) }
+  }
+
+  /**
+   * The permission preset shown in the UI for one Session.
+   *
+   * @param sessionId - Session to read.
+   * @returns `permissions.currentValue`, or undefined when it cannot be read.
+   */
+  async currentPermission (sessionId) {
+    const values = await this.projectionValues(sessionId)
+    const current = values?.permissions?.currentValue
+    return typeof current === 'string' && current !== '' ? current : undefined
+  }
+
+  /**
+   * The permission mode of one Session, in the sender's words.
+   *
+   * @param sessionId - Session to read.
+   * @param messages - the sender's table.
+   * @returns one line for a confirmation or status reply.
+   */
+  async accessModeLine (sessionId, messages) {
+    const currentValue = await this.currentPermission(sessionId)
+    if (currentValue === undefined) return messages.headerUnknown
+    if (currentValue === 'custom') return messages.accessCustom
+    return presetLabel(currentValue, undefined, messages)
+  }
+
+  /**
+   * Switch one Session to a named preset, waking a cold Session when needed.
+   *
+   * The write is {@link PermissionPresetService.setPreset} on
+   * `packages/interaction/permission-presets/src/index.ts:326`. When the Host
+   * reports no live Session, the current route is restored with
+   * `sessionController.selectModel` from `modelSelection.next`
+   * (`packages/api/session-controller/src/index.ts:289-291`,
+   * `packages/api/session-controller/src/commands.ts:172`) and the preset is
+   * written once more.
+   *
+   * @param sessionId - live or cold Session.
+   * @param preset - catalog value to install.
+   * @returns `{ currentValue }` from `setPreset`.
+   */
+  async applyPreset (sessionId, preset) {
+    const permissionPresets = this.lookup('permissionPresets')
+    if (permissionPresets === undefined) throw new Error('permission presets are unavailable')
+    const write = (name) => Promise.resolve(permissionPresets.setPreset({ sessionId, preset: name }))
+    try {
+      return await write(preset)
+    } catch (cause) {
+      if (!isNoLiveSessionError(cause)) throw cause
+      const selection = modelSelectionOf((await this.projectionValues(sessionId))?.modelSelection?.next)
+      if (selection === undefined) throw markColdAccessFailure(cause)
+      try {
+        await this.ctx.sessionController.selectModel({ sessionId, ...selection })
+      } catch (selectCause) {
+        throw markColdAccessFailure(selectCause)
+      }
+      try {
+        return await write(preset)
+      } catch (retryCause) {
+        throw markColdAccessFailure(retryCause)
+      }
+    }
+  }
+
+  /**
+   * Record one permission preset and say what took effect.
+   *
+   * @param chatId - Telegram chat.
+   * @param preset - catalog value.
+   * @param messages - the sender's table.
+   * @returns `{ ok, text }`.
+   */
+  async writeAccess (chatId, preset, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return { ok: false, text: messages.startNoChats }
+    try {
+      const settled = await this.applyPreset(sessionId, preset)
+      const actual = typeof settled?.currentValue === 'string'
+        ? settled.currentValue
+        : await this.currentPermission(sessionId)
+      const label = actual === 'custom'
+        ? messages.accessCustom
+        : presetLabel(actual, undefined, messages)
+      if (actual === preset) return { ok: true, text: `${messages.accessSet}: ${label}` }
+      const requested = presetLabel(preset, undefined, messages)
+      return {
+        ok: true,
+        text: messages.accessDiffers.replace('{actual}', label).replace('{requested}', requested),
+      }
+    } catch (cause) {
+      const line = firstLine(cause)
+      return {
+        ok: false,
+        text: cause?.coldAccess === true ? `${line}\n\n${messages.accessColdHint}` : line,
+      }
+    }
+  }
+
+  /**
+   * Open the confirmation or write one permission preset from an access menu.
+   */
+  async pickAccess (update, menuId, index, messages) {
+    const menu = this.menus.take(menuId, update.chatId)
+    if (menu?.kind !== 'access') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    const option = menu.options[Number(index)]
+    if (option === undefined || typeof option.value !== 'string') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    if (accessNeedsConfirm(option.value)) {
+      await this.answerCall(update.callbackId, undefined)
+      const label = presetLabel(option.value, option.name, messages)
+      const confirmId = this.menus.put(update.chatId, { kind: 'access-confirm', preset: option.value })
+      const view = renderAccessConfirm({ menuId: confirmId, messages, mode: label })
+      await this.deliver(update.chatId, view.text, view.markup, update.messageId)
+      return
+    }
+    await this.reportAccessOutcome(update, await this.writeAccess(update.chatId, option.value, messages), messages)
+  }
+
+  /**
+   * Confirm or cancel a full-access request, or refuse a stale press.
+   */
+  async onAccessConfirm (update, menuId, index, messages) {
+    const menu = this.menus.take(menuId, update.chatId)
+    if (menu?.kind !== 'access-confirm') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    if (index === '1') {
+      const sessionId = this.bindings.get(update.chatId)
+      const mode = sessionId === undefined
+        ? messages.headerUnknown
+        : await this.accessModeLine(sessionId, messages)
+      const text = messages.accessCancelled.replace('{mode}', mode)
+      await this.answerCall(update.callbackId, undefined)
+      await this.editPlain(update.chatId, update.messageId, text, null)
+      return
+    }
+    if (index !== '0' || typeof menu.preset !== 'string') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    await this.reportAccessOutcome(update, await this.writeAccess(update.chatId, menu.preset, messages), messages)
+  }
+
+  /**
+   * Answer a callback and either replace the message on success or edit it with
+   * the full error while the popup stays within Telegram's limit.
+   *
+   * @param update - the callback update.
+   * @param outcome - `{ ok, text }` from {@link TelegramBot.writeAccess}.
+   * @param messages - the sender's table.
+   */
+  async reportAccessOutcome (update, outcome, messages) {
+    if (outcome.ok) {
+      await this.answerCall(update.callbackId, outcome.text)
+      await this.replace(update, outcome.text)
+      return
+    }
+    await this.answerCall(update.callbackId, accessPopupText(outcome.text, messages))
+    await this.editPlain(update.chatId, update.messageId, outcome.text, null)
   }
 
   /**
@@ -1435,6 +1696,7 @@ export class TelegramBot {
     if (action === 'model') return this.showModels(chatId, messages)
     if (action === 'status') return this.showStatus(chatId, messages)
     if (action === 'stop') return this.stopTurn(chatId, messages)
+    if (action === 'access') return this.showAccess(chatId, messages)
     await this.say(chatId, messages.menuStale)
   }
 
@@ -1496,8 +1758,7 @@ export class TelegramBot {
     const efforts = entry.model.reasoning?.efforts ?? []
     if (efforts.length === 0) {
       const outcome = await this.select(chatId, { provider: entry.provider, model: entry.model.id }, messages)
-      await this.answerCall(callbackId, outcome.ok ? messages.modelSet : outcome.text)
-      if (outcome.ok) await this.replace(update, `${messages.modelSet}: ${entry.model.name}`)
+      await this.finishModelPick(callbackId, update, entry, { provider: entry.provider, model: entry.model.id }, outcome, messages)
       return
     }
     await this.answerCall(callbackId, undefined)
@@ -1516,13 +1777,140 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    const outcome = await this.select(
-      chatId,
-      { provider: entry.provider, model: entry.model.id, reasoningEffort: effort.id },
-      messages,
-    )
-    await this.answerCall(callbackId, outcome.ok ? messages.modelSetEffort : outcome.text)
-    if (outcome.ok) await this.replace(update, `${messages.modelSetEffort}: ${entry.model.name} · ${effort.name}`)
+    const selection = { provider: entry.provider, model: entry.model.id, reasoningEffort: effort.id }
+    const outcome = await this.select(chatId, selection, messages)
+    await this.finishModelPick(callbackId, update, entry, selection, outcome, messages, {
+      okLabel: messages.modelSetEffort,
+      okLine: `${messages.modelSetEffort}: ${entry.model.name} · ${effort.name}`,
+    })
+  }
+
+  /** Toggle fast mode for the model chosen in the fast menu. */
+  async pickFast (callbackId, update, menuId, index, messages) {
+    if (index !== '0' && index !== '1') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const menu = this.menus.take(menuId, update.chatId)
+    if (menu?.kind !== 'fast') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const requestedOn = index === '1'
+    const outcome = await this.setFast(menu.selection, requestedOn, messages, menu.entry.model.name)
+    await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
+    if (!outcome.ok) return
+    const label = outcome.on === true ? messages.fastSetOn : messages.fastSetOff
+    await this.replace(update, `${label}: ${menu.entry.model.name}`)
+  }
+
+  /**
+   * After a model is selected, either open fast mode or close the menu.
+   *
+   * @param callbackId - press to acknowledge.
+   * @param update - the callback update.
+   * @param entry - catalog row for the model.
+   * @param selection - what was written on the Session.
+   * @param outcome - result of {@link select}.
+   * @param messages - the sender's table.
+   * @param options.okLabel - short acknowledgment when fast is not offered.
+   * @param options.okLine - message text when fast is not offered.
+   */
+  async finishModelPick (callbackId, update, entry, selection, outcome, messages, options = {}) {
+    const okLabel = options.okLabel ?? messages.modelSet
+    const okLine = options.okLine ?? `${messages.modelSet}: ${entry.model.name}`
+    if (!outcome.ok) {
+      await this.answerCall(callbackId, outcome.text)
+      return
+    }
+    const fast = this.fastOf(selection)
+    if (fast?.offered === true) {
+      await this.answerCall(callbackId, undefined)
+      const menuId = this.menus.put(update.chatId, { kind: 'fast', entry, selection })
+      const view = renderFastMenu({
+        entry,
+        on: fast.on === true,
+        modelSetLine: okLine,
+        menuId,
+        messages,
+      })
+      await this.deliver(update.chatId, view.text, view.markup, update.messageId)
+      return
+    }
+    await this.answerCall(callbackId, okLabel)
+    await this.replace(update, okLine)
+  }
+
+  /**
+   * Write fast mode for one model through the provider settings namespace.
+   *
+   * Only `modelOptions` is touched; on a revision conflict the write is tried once more.
+   *
+   * @param selection - `{ provider, model }`.
+   * @param on - whether fast mode should be on.
+   * @param messages - the sender's table.
+   * @param modelName - display name for replies.
+   * @returns `{ ok, text?, on? }` where `on` is the merged fast state after a successful write.
+   */
+  async setFast (selection, on, messages, modelName) {
+    const settings = this.lookup('settings')
+    const llm = this.lookup('llm')
+    if (settings === undefined || llm === undefined
+      || typeof settings.describe !== 'function' || typeof settings.mutate !== 'function'
+      || typeof llm.listConfigurableProviders !== 'function') {
+      return { ok: false, text: messages.fastFailed }
+    }
+    const entry = llm.listConfigurableProviders().find((candidate) => candidate?.provider === selection.provider)
+    if (entry === undefined) return { ok: false, text: messages.fastFailed }
+    const displayName = typeof modelName === 'string' && modelName !== '' ? modelName : selection.model
+    const wantedOn = on === true
+    const writeOnce = async () => {
+      const rows = settings.describe({ redactSecrets: true })
+      const row = (Array.isArray(rows) ? rows : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      if (row === undefined) throw new Error('provider settings are unreadable')
+      const config = pathOf(row?.value, entry.settingsPath)
+      if (config === null || typeof config !== 'object') throw new Error('provider settings are unreadable')
+      const userRoot = pathOf(row?.user, entry.settingsPath)
+      const baseRoot = pathOf(row?.base, entry.settingsPath)
+      const userOptions = userRoot !== null && typeof userRoot === 'object' ? userRoot.modelOptions : undefined
+      const baseOptions = baseRoot !== null && typeof baseRoot === 'object' ? baseRoot.modelOptions : undefined
+      const sparse = sparseModelOptions(
+        userOptions !== null && typeof userOptions === 'object' ? userOptions : {},
+        baseOptions !== null && typeof baseOptions === 'object' ? baseOptions : {},
+        selection.model,
+        wantedOn,
+      )
+      const modelOptionsPath = [...entry.settingsPath, 'modelOptions']
+      const op = Object.keys(sparse).length === 0
+        ? { op: 'unset', path: modelOptionsPath }
+        : { op: 'set', path: modelOptionsPath, value: sparse }
+      await settings.mutate(entry.settingsNs, [op], row.revision)
+      const after = settings.describe({ redactSecrets: true })
+      const afterRow = (Array.isArray(after) ? after : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      const merged = pathOf(afterRow?.value, entry.settingsPath)
+      const mergedOptions = merged !== null && typeof merged === 'object' ? merged.modelOptions : undefined
+      const entryOpts = mergedOptions !== null && typeof mergedOptions === 'object'
+        ? mergedOptions[selection.model]
+        : undefined
+      const actualOn = entryOpts !== null && typeof entryOpts === 'object' && entryOpts.fast === true
+      if (actualOn !== wantedOn) {
+        const label = actualOn === true ? messages.fastUnchangedOn : messages.fastUnchangedOff
+        return { ok: false, text: `${label}: ${displayName}` }
+      }
+      return { ok: true, on: actualOn }
+    }
+    try {
+      return await writeOnce()
+    } catch (cause) {
+      if (!settingsConflict(cause)) {
+        return { ok: false, text: `${messages.fastFailed}: ${firstLine(cause)}` }
+      }
+      try {
+        return await writeOnce()
+      } catch (again) {
+        return { ok: false, text: `${messages.fastRefused}: ${firstLine(again)}` }
+      }
+    }
   }
 
   /**
@@ -2314,7 +2702,10 @@ export class TelegramBot {
 
   /** The wording of one chat, in the last language its user wrote in. */
   messagesFor (chatId) {
-    return botMessages(this.locales.get(chatId) ?? '')
+    return botMessages(this.locales.get(chatId) ?? '', {
+      restart: this.restartOffered(),
+      access: this.accessOffered(),
+    })
   }
 
   /** A short id for one prompt's buttons; ASCII only, so it fits the payload limit. */
@@ -2613,6 +3004,62 @@ function reasoningOf (reasoning, selection) {
   }
 }
 
+/** Whether `modelOptions[modelId].fast` is on in one layer (absent counts as off). */
+function modelFastOn (modelOptions, modelId) {
+  const layer = modelOptions !== null && typeof modelOptions === 'object' ? modelOptions : {}
+  const entry = layer[modelId]
+  return entry !== null && typeof entry === 'object' && entry.fast === true
+}
+
+/**
+ * Build the user-layer `modelOptions` patch for a fast toggle.
+ *
+ * Merged fast must become `wantedOn`. When the base layer already yields that
+ * value, drop `fast` from the user record (pathOps skips unchanged fields and
+ * uses unset when a draft key disappears — ProviderEditor.tsx #L149-L157,
+ * #L308-L349 on dsh-v0.2.3-alpha.2). Otherwise set explicit `fast: true|false`.
+ *
+ * @param userOptions - user-layer `modelOptions`.
+ * @param baseOptions - base-layer `modelOptions`.
+ * @param modelId - model being edited.
+ * @param wantedOn - merged fast state the user chose.
+ * @returns the next user-layer sparse map (empty means unset `modelOptions`).
+ */
+function sparseModelOptions (userOptions, baseOptions, modelId, wantedOn) {
+  const next = {}
+  for (const [id, options] of Object.entries(userOptions)) {
+    if (options !== null && typeof options === 'object') next[id] = { ...options }
+  }
+  const baseFast = modelFastOn(baseOptions, modelId)
+  if (baseFast === wantedOn) {
+    const prior = next[modelId]
+    if (prior === undefined) return next
+    const { fast, ...rest } = prior
+    void fast
+    if (Object.keys(rest).length === 0) delete next[modelId]
+    else next[modelId] = rest
+    return next
+  }
+  next[modelId] = { ...(next[modelId] ?? {}), fast: wantedOn }
+  return next
+}
+
+/**
+ * Whether a settings write failed because the expected revision was stale.
+ *
+ * This bot calls `settings.mutate` in-process through `lookup('settings')`, so
+ * the service throws `SettingsConflictError` with `code: 'SETTINGS_CONFLICT'`
+ * intact. Across `@Remote`, the controller rewrites that to `RemoteError` code
+ * `settings/conflict` instead; this function does not see that shape here.
+ *
+ * @param cause - the thrown value.
+ * @returns true when one re-read and retry is appropriate.
+ */
+function settingsConflict (cause) {
+  if (cause === null || typeof cause !== 'object') return false
+  return cause.code === 'SETTINGS_CONFLICT' || cause.name === 'SettingsConflictError'
+}
+
 /**
  * One value out of a settings object, along a declared path.
  *
@@ -2664,6 +3111,50 @@ async function within (work, ms) {
   } finally {
     clearTimeout(timer)
   }
+}
+
+/**
+ * Whether a Host error is the permission preset refusal for a cold Session.
+ *
+ * Thrown at `packages/interaction/permission-presets/src/index.ts:367`
+ * (tag `dsh-v0.2.3-alpha.2`) as
+ * `RemoteError('gateway/bad-request', 'permission: no live session "…", …)`.
+ * That wire code is shared with many other refusals and this error has no
+ * dedicated code or name, so the bot recognises it by the message text.
+ *
+ * @param cause - thrown by `permissionPresets.setPreset`.
+ * @returns true when the Session must be resumed first.
+ */
+function isNoLiveSessionError (cause) {
+  return firstLine(cause).toLowerCase().includes('no live session')
+}
+
+/**
+ * Text for a failed access write in the callback popup (200 characters max).
+ *
+ * @param full - body written onto the message by {@link TelegramBot.reportAccessOutcome}.
+ * @param messages - the sender's table.
+ * @returns a line that fits the Bot API callback limit.
+ */
+function accessPopupText (full, messages) {
+  const value = typeof full === 'string' ? full : ''
+  return [...value].length <= 200 ? value : messages.accessNotChanged
+}
+
+/**
+ * Mark an error so {@link TelegramBot.writeAccess} appends the cold-session hint.
+ *
+ * @param cause - error from `setPreset` or `selectModel` on the wake-up path.
+ * @returns the same error, flagged for the caller.
+ */
+function markColdAccessFailure (cause) {
+  if (cause !== null && typeof cause === 'object') {
+    Object.defineProperty(cause, 'coldAccess', { value: true })
+    return cause
+  }
+  const error = new Error(firstLine(cause))
+  Object.defineProperty(error, 'coldAccess', { value: true })
+  return error
 }
 
 /**
