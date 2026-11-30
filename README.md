@@ -553,6 +553,7 @@ Telegram redeliver the same update; the secret Telegram must present in
 | `/new` | start a new chat |
 | `/stop` | cancel the running turn |
 | `/model` | pick a model, then its thinking level |
+| `/access` | permission mode for the bound chat; only while `permissionPresets` is composed |
 | `/status` | the chat in effect, its model and what it is doing |
 | `/chats` | list this machine's chats and switch to one |
 | `/archive` | list the archived chats; picking one restores it and switches to it |
@@ -570,6 +571,16 @@ service with `ctx.get` and does not require it: without the plugin the menu,
 `/help` and every other command stay as they are. When the answer changes, the
 menu is sent to Telegram again; an update that finds the same set does not call
 `setMyCommands` a second time.
+
+`/access` and the **Access** row at the bottom of `/model` appear only while
+`permissionPresets` is composed. The bot looks it up with `ctx.get` and reads
+`catalog().options` in catalog order; the tick follows the bound Session's
+`permissions.currentValue` projection. **Full access** asks for confirmation
+before `setPreset` runs. On a cold Session the bot wakes it with
+`sessionController.selectModel` using the current `modelSelection.next` and
+retries `setPreset` once; if that still fails, the Host's error is shown with a
+hint that the chat must be active. Host refusals (for example when `auto` is not
+admitted) are shown as the Host wrote them.
 
 Sending `/restart` while it is available asks "Restart DSH? Running turns will
 be interrupted." with one button, **Yes, restart**. The press answers the
