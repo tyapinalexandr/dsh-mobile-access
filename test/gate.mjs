@@ -19,8 +19,29 @@ process.env.MOBILE_ACCESS_TELEGRAM_BOT_TOKEN = ''
 process.env.DSH_MOBILE_LAN_PORT ??= '65500'
 
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
 import { createDecipheriv, createECDH, createHmac, hkdfSync } from 'node:crypto'
 import { encodeToken, deriveKey, cookieNameFor, encodeSecret, headerValue } from '../access.js'
+
+// Installed before `index.js` is imported. The publication reads `execFile`
+// from this export at call time, so a missed injection cannot spawn the binary
+// `resolveCli()` finds on a machine that has Tailscale installed. Anything that
+// is not the Tailscale CLI is passed through unchanged.
+const realExecFile = childProcess.execFile
+const realCliCalls = []
+childProcess.execFile = function guardedExecFile (file, args, options, callback) {
+  const command = typeof file === 'string' ? file : ''
+  const base = command.split(/[\\/]/).at(-1)
+  if (base === 'tailscale') {
+    realCliCalls.push({ args: Array.isArray(args) ? [...args] : [] })
+    const error = Object.assign(new Error('the real tailscale CLI must not be invoked from tests'), { code: 'ENOENT' })
+    const done = typeof callback === 'function' ? callback : typeof options === 'function' ? options : undefined
+    if (done !== undefined) done(error)
+    return undefined
+  }
+  return realExecFile.call(this, file, args, options, callback)
+}
+
 const ALLOW_IPS = process.env.MOBILE_ACCESS_ALLOW_IPS
 const SIGN_IN = process.env.MOBILE_ACCESS_GOOGLE_CLIENT_ID !== ''
   && process.env.MOBILE_ACCESS_GOOGLE_CLIENT_SECRET !== ''
@@ -319,20 +340,23 @@ requestListeners.push((request, response, next) => {
   return undefined
 })
 
-// Answers `tailscale status --json` with a fixed node name. The gate asserts
-// admission, not a live tailnet, and a machine without the binary has no DNS
-// name to publish. `serve` and `funnel` are not asked: admission is denied first.
-const tailscaleCommand = async (_file, args) => {
+// Every Tailscale invocation the publication makes. The fixture records them
+// and never spawns `file`, even when that path is a real install. A command
+// other than the read-only status queries is refused here so it cannot fall
+// through to the binary; the assertions at the end of the file reject it too.
+const tailscaleCalls = []
+const tailscaleCommand = async (file, args) => {
+  tailscaleCalls.push({ file: String(file), args: [...args] })
   if (args[0] === 'status' && args.includes('--json')) {
     return { stdout: JSON.stringify({ Self: { DNSName: 'fixture.tailnet.ts.net.' } }) }
   }
-  if (args[0] === 'serve' && args.includes('--json')) {
+  if (args[0] === 'serve' && args.includes('status') && args.includes('--json')) {
     return { stdout: JSON.stringify({ AllowFunnel: null }) }
   }
-  return { stdout: '' }
+  throw new Error(`the fixture refuses tailscale ${args.join(' ')}`)
 }
 
-const { apply, mountBrowsePicker } = await import('../index.js')
+const { apply, mountBrowsePicker, runCli } = await import('../index.js')
 await apply(ctx, { command: tailscaleCommand })
 
 // The picker backend is mounted by the plugin, not by a patch row, so it mounts
@@ -350,6 +374,7 @@ assert.deepEqual(Object.keys(loader.store), ['mobile-access-directory-picker'], 
 const status = await (await statusRoute({ method: 'GET' })).json()
 const authority = status.authority
 assert.equal(typeof authority, 'string', 'the tailnet authority should be known after the first pass')
+assert.match(String(authority), /^fixture\.tailnet\.ts\.net:\d+$/, 'the tailnet name comes from the fixture')
 const lanAuthority = status.lan.authority
 
 // A route handler takes a buffered Request, so the tests hand it the same shape
@@ -2631,6 +2656,37 @@ async function pushScenarios () {
 
 await pushScenarios()
 await pickerScenarios()
+
+// The fixture, not this machine's Tailscale, answered `status --json`. A
+// `serve` or `funnel` that changes a publication must not have been asked at
+// all: the fake `bail` stops before those commands, and asking one would be a
+// real change on a machine where the CLI is installed. `realCliCalls` is the
+// guard around `execFile`; it stays empty only when that binary was not spawned.
+assert.ok(
+  tailscaleCalls.some((call) => call.args[0] === 'status' && call.args.includes('--json')),
+  'status --json was answered by the fixture',
+)
+const publication = tailscaleCalls.filter((call) => call.args[0] === 'funnel'
+  || (call.args[0] === 'serve' && !call.args.includes('status')))
+assert.deepEqual(
+  publication.map((call) => call.args),
+  [],
+  'serve and funnel never run, so the host publication cannot change',
+)
+assert.deepEqual(realCliCalls, [], 'the real tailscale binary was not spawned')
+// The guard is the production path, not a dead letter: calling it the way
+// `apply` does when no fixture is passed must be refused here and must not
+// spawn. A captured `execFile` binding would ignore the guard and, on a
+// machine with Tailscale, would run the real CLI instead.
+await assert.rejects(
+  runCli('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 1000 }),
+  /must not be invoked from tests/,
+)
+assert.deepEqual(
+  realCliCalls,
+  [{ args: ['status', '--json'] }],
+  'the guard records the real execFile and does not spawn it',
+)
 
 console.log(`gate: ${ALLOW_IPS === '' ? 'no allow list' : `allow list ${ALLOW_IPS}`}, `
   + `sign-in ${SIGN_IN ? 'on' : 'off'} — OK`)

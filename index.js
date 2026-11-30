@@ -113,7 +113,7 @@
  * @module @local/dsh-mobile-access
  */
 
-import { execFile } from 'node:child_process'
+import childProcess from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { promisify } from 'node:util'
@@ -191,7 +191,25 @@ export const name = 'mobile-access'
  */
 export const inject = ['webServer', 'connection', 'connection.authentication', 'credentials', 'loader']
 
-const execFileAsync = promisify(execFile)
+/**
+ * Run one external command the way `promisify(execFile)` does.
+ *
+ * The function is read from `node:child_process` on each call. Production
+ * never replaces that export, so this is `execFile`, the same call as before.
+ * A test replaces it before `apply` and can then prove the real Tailscale
+ * binary was not spawned: a binding captured at import time would ignore the
+ * replacement, and a machine with Tailscale installed would publish for real.
+ *
+ * @param file - executable.
+ * @param args - arguments.
+ * @param options - `execFile` options.
+ * @returns `{ stdout, stderr }`.
+ */
+export function runCli (file, args, options) {
+  return promisify(childProcess.execFile)(file, args, options)
+}
+
+const execFileAsync = runCli
 
 /** HTTPS port `tailscale serve` publishes on the tailnet. */
 const HTTPS_PORT = Number.parseInt(process.env.DSH_MOBILE_HTTPS_PORT ?? '8443', 10)
