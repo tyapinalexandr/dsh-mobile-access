@@ -195,7 +195,7 @@ window.__ModuleLoader__.load({
 			gesturesBackLabel: "Back inside the app",
 			gesturesBackHint: "In an installed app, or in a phone browser, Back closes Settings, then the chat list, then returns to the conversation, and only then leaves the app. A wide browser tab and the Desktop window keep the ordinary Back.",
 			gesturesSettingsLabel: "Settings sections",
-			gesturesSettingsHint: "While Settings is open, a horizontal swipe moves to the next or previous section. The first and last sections stop there, and the chat list does not open.",
+			gesturesSettingsHint: "While Settings is open, a horizontal swipe moves to the next or previous section. Plugins is skipped. The first and last sections stop there, and the chat list does not open. If the section list and the buttons disagree, the swipe does nothing.",
 			fileDownload: "Download",
 		};
 
@@ -349,7 +349,7 @@ window.__ModuleLoader__.load({
 			gesturesBackLabel: "«Назад» внутри приложения",
 			gesturesBackHint: "В установленном приложении и в браузере телефона «Назад» закрывает настройки, затем список чатов, затем возвращает к беседе, и только потом выходит из приложения. Широкая вкладка и окно Desktop оставляют обычный «Назад».",
 			gesturesSettingsLabel: "Разделы настроек",
-			gesturesSettingsHint: "Пока открыты настройки, горизонтальный свайп переходит к следующему или предыдущему разделу. На первом и последнем разделе жест останавливается и не открывает список чатов.",
+			gesturesSettingsHint: "Пока открыты настройки, горизонтальный свайп переходит к следующему или предыдущему разделу. «Плагины» пропускаются. На первом и последнем разделе жест останавливается и не открывает список чатов. Если список разделов и кнопки не сходятся, свайп ничего не делает.",
 			fileDownload: "Скачать",
 		};
 
@@ -1520,6 +1520,73 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * @param {Document | object | Array<object> | null | undefined} root
 		 */
+		/**
+		 * `settings.section` id of the Plugins nav entry. It is a registration
+		 * like the others (`ui-plugin-manager` `PANEL_ID`), and selecting it
+		 * leaves Settings. The nav button itself carries no id, so the skip
+		 * is this id lined up with a button by position, never by its label.
+		 */
+		const PLUGINS_SECTION_ID = "plugins";
+
+		/**
+		 * The nav rows the settings shell shows, in the order it renders them.
+		 *
+		 * `ctx.slots.entries` is the public ledger (`SlotRegistry.entries`).
+		 * The shell reads `settings.section` from it, defaults a missing
+		 * `order` to 0, and sorts by `order` with a stable sort. Every row
+		 * becomes one button inside `nav`; nothing is filtered out afterwards.
+		 * No ledger (a test host that never grew one) returns null, and the
+		 * gesture keeps its previous walk. A ledger that cannot be read as
+		 * that list returns an empty list, which will not match the buttons.
+		 *
+		 * @param {object | null | undefined} ctx
+		 * @returns {Array<{ id: string, order: number }> | null}
+		 */
+		function settingsSectionRows(ctx) {
+			const read = ctx?.slots?.entries;
+			if (typeof read !== "function") return null;
+			let raw;
+			try {
+				raw = read.call(ctx.slots, "settings.section");
+			} catch {
+				return [];
+			}
+			if (!Array.isArray(raw)) return [];
+			const rows = [];
+			for (const entry of raw) {
+				const options = entry?.options;
+				if (options == null || typeof options !== "object") return [];
+				rows.push({
+					id: options.id ?? "",
+					order: options.order ?? 0,
+				});
+			}
+			rows.sort((a, b) => a.order - b.order);
+			return rows;
+		}
+
+		/**
+		 * Buttons the section gesture may click, paired with the ledger by
+		 * position. A length mismatch means the markup and the ledger
+		 * diverged, and the gesture does nothing rather than clicking the
+		 * wrong button. The plugins row is dropped; the buttons around it
+		 * stay in order.
+		 *
+		 * @param {Array<object>} buttons
+		 * @param {Array<{ id: string }> | null | undefined} rows
+		 * @returns {Array<object> | null}
+		 */
+		function settingsWalk(buttons, rows) {
+			if (rows == null) return buttons;
+			if (!Array.isArray(rows) || rows.length !== buttons.length) return null;
+			const walk = [];
+			for (let i = 0; i < buttons.length; i += 1) {
+				if (rows[i]?.id === PLUGINS_SECTION_ID) continue;
+				walk.push(buttons[i]);
+			}
+			return walk;
+		}
+
 		function collectSettingsButtons(root) {
 			if (Array.isArray(root)) return root;
 			if (root == null) return [];
@@ -1540,16 +1607,21 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * @param {Document | object | Array<object>} root
 		 * @param {"left" | "right"} dir
+		 * @param {Array<{ id: string, order: number }> | null | undefined} rows
+		 *   ledger rows already sorted by `order`. Omitted, every collected
+		 *   button is a section. Present, a count mismatch clicks nothing.
 		 * @returns {number} the index clicked, or -1.
 		 */
-		function applySettingsSwipe(root, dir) {
+		function applySettingsSwipe(root, dir, rows) {
 			const buttons = collectSettingsButtons(root);
-			const active = buttons.findIndex((button) => buttonCurrent(button));
-			const index = nextSettingsSection(buttons, active, dir);
+			const walk = settingsWalk(buttons, rows);
+			if (walk == null) return -1;
+			const active = walk.findIndex((button) => buttonCurrent(button));
+			const index = nextSettingsSection(walk, active, dir);
 			if (index < 0) return -1;
-			const button = buttons[index];
+			const button = walk[index];
 			if (button != null && typeof button.click === "function") button.click();
-			return index;
+			return buttons.indexOf(button);
 		}
 
 		/**
@@ -1887,9 +1959,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * one section. An empty button list — the shell changed its markup —
 		 * does nothing rather than guessing.
 		 *
+		 * @param {object} ctx
 		 * @param {object} view
 		 */
-		function installSettingsGestures(view) {
+		function installSettingsGestures(ctx, view) {
 			const win = view.window;
 			let startX = 0;
 			let startY = 0;
@@ -1922,7 +1995,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (verdict.kind === "pending") return;
 				decided = true;
 				if (verdict.kind === "swipe" && scrollableAncestor(origin, verdict.direction) == null) {
-					applySettingsSwipe(view.document, verdict.direction);
+					applySettingsSwipe(view.document, verdict.direction, settingsSectionRows(ctx));
 				}
 				reset();
 			};
@@ -1951,7 +2024,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				});
 				wheelState = result.state;
 				if (result.prevent === true && typeof event.preventDefault === "function") event.preventDefault();
-				if (result.fire != null) applySettingsSwipe(view.document, result.fire.direction);
+				if (result.fire != null) applySettingsSwipe(view.document, result.fire.direction, settingsSectionRows(ctx));
 			};
 			const passive = { passive: true };
 			const stops = [
@@ -2059,7 +2132,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					setOverscroll(view, true);
 				}
 				if (current.backInApp === true) stops.push(installBackInApp(ctx, view));
-				if (current.settingsSwipe === true) stops.push(installSettingsGestures(view));
+				if (current.settingsSwipe === true) stops.push(installSettingsGestures(ctx, view));
 			};
 			apply();
 			const handle = {

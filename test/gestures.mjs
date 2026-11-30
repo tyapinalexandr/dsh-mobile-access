@@ -784,6 +784,106 @@ for (const key of FLAGS) {
   handle.stop()
 }
 
+// Settings nav from DSH 0.2.3-alpha.2: every settings.section row is a
+// button[type=button] inside nav, in order. The plugins row is one of them
+// and is not a section. The ledger is handed in unsorted; the gesture sorts
+// by order and lines buttons up by that position.
+function settingsLedgerHost (rows, activeIndex, buttonCount = rows.length) {
+  const buttons = []
+  for (let i = 0; i < buttonCount; i += 1) {
+    buttons.push({
+      clicks: 0,
+      current: i === activeIndex ? 'true' : null,
+      getAttribute (name) {
+        if (name === 'aria-current') return this.current
+        if (name === 'type') return 'button'
+        return null
+      },
+      click () { this.clicks += 1 },
+    })
+  }
+  const nav = {
+    querySelectorAll: (sel) => (sel === 'button[type="button"]' ? buttons : []),
+  }
+  const dialog = {
+    clicks: 0,
+    querySelector: (sel) => (sel === 'nav' ? nav : null),
+    querySelectorAll: () => [],
+    click () { this.clicks += 1 },
+  }
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const host = createHost({
+    query (sel) {
+      if (String(sel).includes('settings')) return dialog
+      return frame.query(sel)
+    },
+  })
+  const ctx = layoutCtx([])
+  ctx.slots = {
+    entries (name) {
+      if (name !== 'settings.section') return []
+      return rows.map((row) => ({ options: { id: row.id, order: row.order } }))
+    },
+  }
+  return { host, ctx, buttons, dialog }
+}
+
+{
+  const rows = [
+    { id: 'agent-presets', order: 20 },
+    { id: 'plugins', order: 15 },
+    { id: 'general', order: 0 },
+    { id: 'models', order: 10 },
+    { id: 'mobile-access', order: 30 },
+  ]
+  const { host, ctx, buttons, dialog } = settingsLedgerHost(rows, 1)
+  bind(host)
+  const handle = installNavigationGestures(ctx, {
+    edgeSwipe: false, swipeAnywhere: false, trackpadSwipe: false, backInApp: false, settingsSwipe: true,
+  }, host)
+  host.dispatch('touchstart', touch(220, 80))
+  host.dispatch('touchmove', touch(80, 82))
+  assert.equal(buttons[2].clicks, 0, 'a left swipe does not open the plugins panel')
+  assert.equal(buttons[3].clicks, 1, 'a left swipe from Models lands on the next real section')
+  assert.equal(dialog.clicks, 0, 'Settings stays open')
+  buttons[1].current = null
+  buttons[3].current = 'true'
+  host.dispatch('touchstart', touch(80, 80))
+  host.dispatch('touchmove', touch(220, 82))
+  assert.equal(buttons[2].clicks, 0, 'a right swipe skips plugins too')
+  assert.equal(buttons[1].clicks, 1, 'a right swipe from the section after plugins returns to Models')
+  buttons[3].current = null
+  buttons[0].current = 'true'
+  host.dispatch('touchstart', touch(80, 120))
+  host.dispatch('touchmove', touch(220, 122))
+  assert.equal(buttons[0].clicks, 0, 'the first section still does not wrap')
+  buttons[0].current = null
+  buttons[4].current = 'true'
+  host.dispatch('touchstart', touch(220, 160))
+  host.dispatch('touchmove', touch(80, 162))
+  assert.equal(buttons[4].clicks, 0, 'the last section still does not wrap')
+  assert.equal(dialog.clicks, 0)
+  handle.stop()
+}
+
+{
+  const rows = [
+    { id: 'general', order: 0 },
+    { id: 'models', order: 10 },
+    { id: 'plugins', order: 15 },
+  ]
+  const { host, ctx, buttons, dialog } = settingsLedgerHost(rows, 0, 4)
+  bind(host)
+  const handle = installNavigationGestures(ctx, {
+    edgeSwipe: false, swipeAnywhere: false, trackpadSwipe: false, backInApp: false, settingsSwipe: true,
+  }, host)
+  host.dispatch('touchstart', touch(220, 80))
+  host.dispatch('touchmove', touch(80, 82))
+  assert.deepEqual(buttons.map((button) => button.clicks), [0, 0, 0, 0], 'a ledger that does not match the buttons turns the section swipe off')
+  assert.equal(dialog.clicks, 0)
+  handle.stop()
+}
+
 // Back. The fake history counts pushState; a second Back with nothing armed
 // leaves the page, which is the browser exiting.
 {

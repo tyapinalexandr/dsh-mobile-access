@@ -400,8 +400,11 @@ saving the bot token or the account list cannot change them.
   left swipe and to the previous one on a right swipe, including the trackpad.
   The first and last sections stop there. The chat list does not open underneath
   the dialog. The buttons are found by role and attribute (`nav` inside the
-  settings dialog, `aria-current` on the active one). If a future shell changes
-  that markup, the gesture does nothing rather than guessing.
+  settings dialog, `aria-current` on the active one) and lined up with the
+  public `settings.section` ledger sorted by `order`. The `plugins` entry is
+  skipped, so a swipe does not open the plugins panel or close Settings. If
+  that ledger and the buttons differ in length, or a future shell changes the
+  markup, the gesture does nothing rather than guessing.
 
 A horizontal gesture never opens the chat list while Settings is open. The
 section gesture and the list gesture do not both run for one flick.
