@@ -211,6 +211,28 @@ export function runCli (file, args, options) {
 
 const execFileAsync = runCli
 
+/**
+ * Test double for the Tailscale CLI, when a test has installed one.
+ *
+ * Absent in production, so every publication command stays on `execFile`.
+ * @type {((file: string, args: readonly string[], options: object) => Promise<{ stdout?: string }>) | undefined}
+ */
+let tailscaleCommandOverride
+
+/**
+ * Install the Tailscale CLI runner tests use.
+ *
+ * Cordis calls `apply(ctx, config)`, and that second argument is the plugin
+ * config, so the runner cannot live there. Production never calls this; the
+ * publication then uses `execFile`, as before. Pass nothing to restore that.
+ *
+ * @param runner - `(file, args, options) => Promise<{ stdout }>`, the same
+ *   shape as promisified `execFile`, or `undefined` to use the real CLI again.
+ */
+export function setTailscaleCommand (runner) {
+  tailscaleCommandOverride = typeof runner === 'function' ? runner : undefined
+}
+
 /** HTTPS port `tailscale serve` publishes on the tailnet. */
 const HTTPS_PORT = Number.parseInt(process.env.DSH_MOBILE_HTTPS_PORT ?? '8443', 10)
 
@@ -1775,27 +1797,18 @@ function firstLine (cause) {
  * and the Settings route.
  *
  * @param ctx - host Cordis context with `webServer`, `connection`,
- *   `credentials` and `loader`.
- * @param [options] - optional seams. Production calls `apply(ctx)` and leaves
- *   this unset.
- * @param [options.command] - Tailscale CLI runner, `(file, args, options) =>
- *   Promise<{ stdout }>`, the same shape as promisified `execFile`. A test
- *   supplies one so `status --json` can name a tailnet on a machine with no
- *   Tailscale install. When omitted, the real `execFile` runs, which is the
- *   production behavior.
+ *   `credentials` and `loader`. Cordis also passes the plugin config as a
+ *   second argument; it is not read here.
  */
-export async function apply (ctx, options = {}) {
+export async function apply (ctx) {
   /**
    * How one Tailscale CLI invocation is run.
    *
-   * One runner for `status`, `serve` and `funnel`, so a test stands in for the
-   * binary once. The default is `execFile`: a missing CLI still fails the
-   * publication instead of inventing a tailnet name.
+   * One runner for `status`, `serve` and `funnel`. The default is `execFile`:
+   * a missing CLI still fails the publication instead of inventing a tailnet
+   * name. A test may have installed another runner with `setTailscaleCommand`.
    */
-  const injected = options !== null && typeof options === 'object' ? options.command : undefined
-  const runCommand = typeof injected === 'function'
-    ? injected
-    : (file, args, execOptions) => execFileAsync(file, args, execOptions)
+  const runCommand = tailscaleCommandOverride ?? execFileAsync
 
   /**
    * Secret that signs this plugin's own cookies.

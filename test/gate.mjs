@@ -31,9 +31,11 @@ const realExecFile = childProcess.execFile
 const realCliCalls = []
 childProcess.execFile = function guardedExecFile (file, args, options, callback) {
   const command = typeof file === 'string' ? file : ''
-  const base = command.split(/[\\/]/).at(-1)
-  if (base === 'tailscale') {
-    realCliCalls.push({ args: Array.isArray(args) ? [...args] : [] })
+  const base = command.split(/[\\/]/).at(-1) ?? ''
+  // The Mac app binary is `Tailscale`, not `tailscale`. A case-sensitive check
+  // would let that path through and spawn it.
+  if (base.toLowerCase() === 'tailscale') {
+    realCliCalls.push({ file: command, args: Array.isArray(args) ? [...args] : [] })
     const error = Object.assign(new Error('the real tailscale CLI must not be invoked from tests'), { code: 'ENOENT' })
     const done = typeof callback === 'function' ? callback : typeof options === 'function' ? options : undefined
     if (done !== undefined) done(error)
@@ -356,8 +358,11 @@ const tailscaleCommand = async (file, args) => {
   throw new Error(`the fixture refuses tailscale ${args.join(' ')}`)
 }
 
-const { apply, mountBrowsePicker, runCli } = await import('../index.js')
-await apply(ctx, { command: tailscaleCommand })
+const { apply, mountBrowsePicker, runCli, setTailscaleCommand } = await import('../index.js')
+// Cordis passes the plugin config as apply's second argument, so the fixture
+// is installed beside that, not inside it.
+setTailscaleCommand(tailscaleCommand)
+await apply(ctx)
 
 // The picker backend is mounted by the plugin, not by a patch row, so it mounts
 // here against the fault above: the first attempt meets the outgoing picker
@@ -2682,10 +2687,19 @@ await assert.rejects(
   runCli('tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 1000 }),
   /must not be invoked from tests/,
 )
+// The app bundle's executable is `Tailscale`, with a capital T. The same guard
+// has to refuse that path too, or a Mac that only has the app would spawn it.
+await assert.rejects(
+  runCli('/Applications/Tailscale.app/Contents/MacOS/Tailscale', ['status', '--json'], { encoding: 'utf8', timeout: 1000 }),
+  /must not be invoked from tests/,
+)
 assert.deepEqual(
   realCliCalls,
-  [{ args: ['status', '--json'] }],
-  'the guard records the real execFile and does not spawn it',
+  [
+    { file: 'tailscale', args: ['status', '--json'] },
+    { file: '/Applications/Tailscale.app/Contents/MacOS/Tailscale', args: ['status', '--json'] },
+  ],
+  'the guard records both CLI paths and does not spawn them',
 )
 
 console.log(`gate: ${ALLOW_IPS === '' ? 'no allow list' : `allow list ${ALLOW_IPS}`}, `
