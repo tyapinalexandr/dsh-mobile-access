@@ -1121,7 +1121,15 @@ export class TelegramBot {
       state = undefined
     }
     const model = await this.currentModel(chatId)
-    await this.say(chatId, renderStatus({ session, state, model, messages }))
+    const values = await this.projectionValues(sessionId)
+    const workspace = shortPath(workspaceOf(values) ?? this.defaultWorkspace(), homedir())
+    await this.say(chatId, renderStatus({
+      session,
+      state,
+      model,
+      workspace: workspace === '' ? undefined : workspace,
+      messages,
+    }))
   }
 
   /** Cancel the running turn of the bound Session. */

@@ -14,7 +14,7 @@ import { homedir } from 'node:os'
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
 import {
   MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
-  renderAccessMenu, renderFastMenu, renderWorkspaceList, workspaceButtonLabel, workspaceLabel,
+  renderAccessMenu, renderFastMenu, renderStatus, renderWorkspaceList, workspaceButtonLabel, workspaceLabel,
   workspaceStatus,
 } from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
@@ -1591,7 +1591,7 @@ scenario('a stale, foreign or disallowed fast menu does not call mutate', async 
 })
 
 scenario('/status reports the chat, and /stop cancels a running turn', async () => {
-  const world = makeWorld()
+  const world = makeWorld({ projectionValues: { workingDirectory: `${homedir()}/projects/demo` } })
   world.bot.start()
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/chats')))
@@ -1600,6 +1600,7 @@ scenario('/status reports the chat, and /stop cancels a running turn', async () 
   await world.bot.handle(readUpdate(message('42', '42', '/status')))
   const status = sentTexts(world.api).at(-1)
   assert.match(status, /Alpha chat/)
+  assert.match(status, /Workspace: ~\/projects\/demo/)
   assert.match(status, /deepseek-flash/)
   assert.match(status, /A turn is running/)
   assert.match(status, /Queued messages: 1/)
@@ -3632,6 +3633,33 @@ scenario('the workspace page chip only answers the callback', async () => {
   const added = world.api.slice(mark)
   assert.deepEqual(added.map((call) => call.method), ['answerCallbackQuery'])
   assert.equal(added[0].params.text, undefined)
+})
+
+scenario('/status shows the working directory in English and Russian', async () => {
+  const path = `${homedir()}/dsh-reboot`
+  const world = makeWorld({ projectionValues: { workingDirectory: path } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.match(sentTexts(world.api).at(-1), /Workspace: ~\/dsh-reboot/)
+
+  const ru = message('42', '42', '/status')
+  ru.message.from.language_code = 'ru'
+  await world.bot.handle(readUpdate(ru))
+  assert.match(sentTexts(world.api).at(-1), /Рабочая область: ~\/dsh-reboot/)
+})
+
+scenario('renderStatus names an unknown workspace honestly', () => {
+  const messages = botMessages('en')
+  const text = renderStatus({
+    session: { sessionId: 's1', title: 'Demo' },
+    state: { running: false, queue: [] },
+    model: { model: 'm1' },
+    workspace: undefined,
+    messages,
+  })
+  assert.match(text, /Workspace: unknown/)
 })
 
 scenario('renderWorkspaceList uses shortPath when title is missing', () => {

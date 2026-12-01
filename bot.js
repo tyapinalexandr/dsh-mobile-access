@@ -1162,13 +1162,16 @@ export function renderRestartConfirm ({ menuId, messages }) {
  * @param options.session - the bound Session summary, when there is one.
  * @param options.state - `SessionState` from the controller, when it answered.
  * @param options.model - the selection in effect, when known.
+ * @param options.workspace - the Session directory, already shortened for display.
  * @param options.messages - the sender's table.
  * @returns one message text.
  */
-export function renderStatus ({ session, state, model, messages }) {
+export function renderStatus ({ session, state, model, workspace, messages }) {
   if (session === undefined) return messages.startNoChats
+  const directory = typeof workspace === 'string' && workspace !== '' ? workspace : messages.headerUnknown
   const lines = [
     `${messages.statusChat}: ${shortTitle(session.title, messages)}`,
+    `${messages.headerWorkspace}: ${directory}`,
     `${messages.statusModel}: ${model === undefined ? messages.statusDefaultModel : model.model}`,
   ]
   if (state === undefined) {
