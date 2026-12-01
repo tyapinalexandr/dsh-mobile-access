@@ -1180,6 +1180,32 @@ function act (host, change) {
   handle.stop()
 }
 
+// A recorded step stays on the page the user is looking at.
+{
+  const { frame, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const before = host.history.pushes
+  act(host, () => { frame.collapsed = false })
+  assert.equal(host.history.pushes, before + 1)
+  assert.equal(host.history.lastHref, 'https://example.test/app?x=1', 'the trap keeps the current URL')
+  handle.stop()
+}
+
+// No userActivation object at all. A trusted event that really changes the
+// screen is still a step; the missing API is not a refusal.
+{
+  const { frame, host, ctx } = navigationHost({ userActivation: null })
+  bind(host)
+  assert.equal(host.navigator.userActivation, null)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const before = host.history.pushes
+  act(host, () => { frame.collapsed = false })
+  assert.equal(host.history.pushes, before + 1, 'a real screen change is recorded when there is no userActivation API')
+  assert.equal(host.history.state.ma, 'nav')
+  handle.stop()
+}
+
 {
   const history = createHistory({ ma: 'trap' })
   const { host, ctx } = navigationHost({ history })
