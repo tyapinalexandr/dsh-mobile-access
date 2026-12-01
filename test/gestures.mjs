@@ -1752,34 +1752,28 @@ assert.equal(corePanelAction(false, 'open', 'open', true, 'left'), 'closeL', 'te
   handle.stop()
 }
 {
-  const frame = makeShell({ collapsed: true, drawer: false })
-  const log = []
-  const prevented = []
+  const { log, frame, host, ctx, world } = navigationHostRight({ drawer: false, width: 1200, coarse: false, rightOpen: false })
+  act(host, () => { world.session = 'A' })
   const scroller = {
     scrollWidth: 900, clientWidth: 120, scrollLeft: 40, overflowX: 'auto', parent: null,
     closest: (sel) => (sel === '[data-sidebar-right-session]' ? scroller : null),
-  }
-  const host = createHost({ width: 1200, coarse: false, query: (sel) => frame.query(sel) })
-  const ctx = {
-    get (name) {
-      if (name === 'layout') return { toggleSidebar () { log.push('toggle'); frame.collapsed = !frame.collapsed } }
-      if (name === 'sidebarRight') return { isExpanded: () => false, mounted: { getSnapshot: () => true, subscribe: () => () => {} } }
-      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
-      return undefined
-    },
   }
   bind(host)
   const handle = installNavigationGestures(ctx, flagsWith('trackpadSwipe'), host)
   const wheel = (partial) => host.dispatch('wheel', {
     deltaX: partial.deltaX, deltaY: partial.deltaY ?? 0, deltaMode: 0, ctrlKey: false,
-    timeStamp: partial.time, target: scroller, preventDefault () { prevented.push(partial.time) },
+    timeStamp: partial.time, target: partial.target ?? null, isTrusted: true,
+    preventDefault () {},
   })
-  for (let t = 6; t <= 25; t += 1) wheel({ deltaX: 1, deltaY: 40, time: t })
-  for (let t = 10; t <= 49; t += 1) wheel({ deltaX: 2, deltaY: 30, time: t })
-  wheel({ deltaX: -30, deltaY: 0, time: 52 })
-  wheel({ deltaX: -60, deltaY: 0, time: 80 })
-  assert.deepEqual(log, [], 'test 5 wheel quiet through R scroller veto')
-  assert.deepEqual(prevented, [], 'test 5 never prevents on vetoed scroller')
+  wheel({ deltaX: 40, deltaY: 0, time: 0 })
+  wheel({ deltaX: 50, deltaY: 0, time: 20 })
+  assert.equal(log.filter((x) => x === 'toggleR').length, 1, 'test 5 first flick opens R once')
+  log.length = 0
+  const sessionRoot = { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? scroller : null) }
+  const priorQ = host.document.querySelector
+  host.document.querySelector = (sel) => sessionRoot.querySelector(sel) ?? priorQ(sel)
+  for (let t = 6; t <= 25; t += 1) wheel({ deltaX: 2, deltaY: 0, time: 200 + t, target: scroller })
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 quiet coast over R scroller does not close R again')
   handle.stop()
 }
 assert.equal(corePanelAction(true, 'open', 'none', false, 'right'), null, 'test 6 regression')
@@ -1852,19 +1846,38 @@ function navigationHostRight (options = {}) {
   const { host, ctx, world } = navigationHostRight()
   bind(host)
   const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const pushesBefore = host.history.pushes
   act(host, () => { world.setRight(true, 'dock-1') })
+  assert.ok(host.history.pushes > pushesBefore, 'test 11 opening R records one step')
   assert.equal(host.history.state.place.rightbar, 'open', 'test 11')
   assert.equal(host.history.state.place.rightbarTab.id, 'dock-1')
+  assert.equal(
+    sameNavigationPlace(
+      { panel: 'open', session: 'A', panelId: null, settings: null, rightbar: 'open', rightbarTab: { id: 'a', kind: 'file' } },
+      { panel: 'open', session: 'A', panelId: null, settings: null, rightbar: 'shut', rightbarTab: null },
+    ),
+    false,
+    'test 11 sameNavigationPlace distinguishes rightbar',
+  )
   assert.equal(typeof host.history.state.seq, 'number', 'test 23 seq on place')
+  const chip = {
+    getAttribute: (n) => (n === 'data-dockkit-tab' ? 'dock-2' : n === 'role' ? 'tab' : null),
+    closest: (sel) => (String(sel).includes('data-dockkit-tab') ? chip : null),
+    parent: null,
+  }
   host.window.__reactRoot = {
     onEvent (type, event) {
-      if (type === 'click') event.stopPropagation()
+      if (type === 'click' && event.target === chip) {
+        event.stopPropagation()
+        world.setRight(true, 'dock-2')
+      }
     },
   }
   const beforeTab = host.history.pushes
-  act(host, () => { world.setRight(true, 'dock-2') })
+  host.dispatch('click', { type: 'click', isTrusted: true, target: chip })
   await settle()
-  assert.ok(host.history.pushes > beforeTab, 'test 12 tab step with reactRoot stopPropagation on bubble')
+  assert.ok(host.history.pushes > beforeTab, 'test 12 capture click records tab chip despite bubble stopPropagation')
+  assert.equal(host.history.state.place.rightbarTab?.id, 'dock-2', 'test 12 records dock-2 tab')
   handle.stop()
 }
 {

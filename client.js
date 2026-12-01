@@ -3124,7 +3124,17 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const target = event?.target;
 				if (target == null || typeof target.closest !== "function") return;
 				if (target.closest('[role="tab"][data-dockkit-tab]') == null) return;
-				commit(event);
+				if (event?.isTrusted !== true) return;
+				activatedAt = Date.now();
+				const read = () => {
+					if (disposed || restoring) return;
+					if (!(Date.now() - activatedAt <= 1500)) return;
+					const next = readNavigationPlace(ctx, view);
+					if (sameNavigationPlace(next, place)) return;
+					remember(next, "pushState");
+				};
+				queueMicrotask(read);
+				timers.push(setTimeout(read, 0));
 			};
 			const stops = [
 				listen(win, "pointerdown", note, capture),
