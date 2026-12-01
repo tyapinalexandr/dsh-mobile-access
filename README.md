@@ -611,6 +611,7 @@ Telegram redeliver the same update; the secret Telegram must present in
 | Command | Meaning |
 | --- | --- |
 | `/new` | start a new chat |
+| `/workspace` | choose a registered workspace and start a new chat there |
 | `/stop` | cancel the running turn |
 | `/model` | pick a model, its thinking level when the model offers one, then fast mode when the provider offers it for that model |
 | `/access` | permission mode for the bound chat; only while `permissionPresets` is composed |
@@ -624,6 +625,10 @@ The order is the order of the command menu and of the buttons under the help
 text: what a turn needs first, then what describes it, then the lists and the
 help. `/restart` sits just before `/help` when it is present, and it is not one
 of those buttons.
+
+If the Host does not expose the workspace registry, `/workspace` answers that the
+list is unavailable (in Russian: «недоступно»). The command stays in the menu;
+only the registry list is refused.
 
 `/restart` is published only while another plugin's `appRestart` service reports
 that a restart can run (`status().available === true`). The bot reads that

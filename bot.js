@@ -67,7 +67,7 @@ const RESTART_REASONS_RU = new Map([
  * @returns a fresh list; callers may reorder it without touching the next call.
  */
 export function botCommands ({ restart = false, access = false } = {}) {
-  const commands = ['new', 'stop', 'model', 'status', 'chats', 'archive']
+  const commands = ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive']
   if (access === true) commands.push('access')
   if (restart === true) commands.push('restart')
   commands.push('help')
@@ -126,6 +126,7 @@ const EN = {
     'I am the bot for this workspace: every message you send is a turn in the chosen chat, and the answer comes back here.',
     '',
     '/new — start a new chat',
+    '/workspace — choose the working directory',
     '/stop — stop the running turn',
     '/model — choose the model and the thinking level',
     '/status — what this chat is doing',
@@ -251,6 +252,17 @@ const EN = {
   restartUnavailable: 'Restart is unavailable: {reason}',
   restartNoService: 'the restart service is not installed',
   restartFailed: 'Could not restart DSH',
+  workspacesTitle: 'Workspaces',
+  workspacesEmpty: 'There are no registered workspaces yet. Add a folder in the DSH window.',
+  workspacesHint: 'Tap a workspace to start a new chat in it.',
+  workspacesUnavailable: 'The workspace list is unavailable.',
+  workspaceChosen: 'New chat in',
+  workspaceAlreadyHere: 'Already in this workspace',
+  workspaceMissingDir: 'This folder is missing on disk, so a chat cannot be started there.',
+  workspaceAttachFailed:
+    'A chat was created on the Host but could not be attached to this workspace. This Telegram chat is still bound to the previous one.',
+  workspaceNotFound: 'This workspace was not found. Send /workspace again.',
+  workspaceCreateFailed: 'Could not start a chat in this workspace',
 }
 
 const RU = {
@@ -258,6 +270,7 @@ const RU = {
     'Я бот этого рабочего пространства: каждое ваше сообщение — ход в выбранном чате, ответ приходит сюда.',
     '',
     '/new — новый чат',
+    '/workspace — выбрать рабочую директорию',
     '/stop — остановить текущий ход',
     '/model — модель и уровень размышления',
     '/status — что происходит в чате',
@@ -383,6 +396,17 @@ const RU = {
   restartUnavailable: 'Перезапуск недоступен: {reason}',
   restartNoService: 'служба перезапуска не установлена',
   restartFailed: 'Не удалось перезапустить DSH',
+  workspacesTitle: 'Рабочие области',
+  workspacesEmpty: 'Зарегистрированных рабочих областей нет. Добавьте папку в окне DSH.',
+  workspacesHint: 'Нажмите область, чтобы начать в ней новый чат.',
+  workspacesUnavailable: 'Список рабочих областей недоступен.',
+  workspaceChosen: 'Новый чат в',
+  workspaceAlreadyHere: 'Уже в этой рабочей области',
+  workspaceMissingDir: 'Этой папки нет на диске, поэтому здесь нельзя начать чат.',
+  workspaceAttachFailed:
+    'Чат на Host создан, но к этой области не прикреплён. Этот Telegram-чат по-прежнему привязан к прежнему.',
+  workspaceNotFound: 'Область не найдена, откройте /workspace заново.',
+  workspaceCreateFailed: 'Не удалось начать чат в этой области',
 }
 
 /**
@@ -594,6 +618,148 @@ export function renderChatList ({
     if (current > 1) nav.push(button('◀', `g:${menuId}:${String(current - 1)}`))
     nav.push(button(fill(messages.chatsPageLabel), `n:${menuId}`))
     if (current < pages) nav.push(button('▶', `g:${menuId}:${String(current + 1)}`))
+    rows.push(nav)
+  }
+  return { text: lines.join('\n'), markup: keyboard(rows) }
+}
+
+/**
+ * Whether one workspace registry row names a directory that is missing on disk.
+ *
+ * @param entry - one workspace from `list()`.
+ * @returns `'ok'`, `'missing-dir'`, or another status string the Host reports.
+ */
+export function workspaceStatus (entry) {
+  if (typeof entry?.status === 'function') {
+    try {
+      const value = entry.status()
+      return typeof value === 'string' && value !== '' ? value : 'ok'
+    } catch {
+      return 'ok'
+    }
+  }
+  return 'ok'
+}
+
+/**
+ * The title one workspace row shows when its registry title is empty.
+ *
+ * @param entry - one workspace from `list()`.
+ * @param home - home directory for {@link shortPath}, when known.
+ * @returns a display title.
+ */
+export function workspaceLabel (entry, home) {
+  const title = typeof entry?.title === 'string' ? entry.title.replace(/\s+/g, ' ').trim() : ''
+  if (title !== '') return title
+  const path = typeof entry?.path === 'string' ? entry.path : ''
+  const shortened = shortPath(path, home)
+  return shortened === '' ? (typeof entry?.id === 'string' ? entry.id : '') : shortened
+}
+
+/**
+ * Whether the bound Session already belongs to this workspace row.
+ *
+ * @param entry - one workspace from `list()`.
+ * @param currentSessionId - the chat's bound Session, when there is one.
+ * @param currentPath - effective cwd for rows outside `sessionIds`.
+ * @param home - home directory for path comparison.
+ * @returns true when the row is already the working directory.
+ */
+export function workspaceIsCurrent (entry, currentSessionId, currentPath, home) {
+  if (
+    typeof currentSessionId === 'string'
+    && currentSessionId !== ''
+    && Array.isArray(entry?.sessionIds)
+    && entry.sessionIds.includes(currentSessionId)
+  ) {
+    return true
+  }
+  const path = typeof entry?.path === 'string' ? entry.path : ''
+  if (path === '' || typeof currentPath !== 'string' || currentPath === '') return false
+  return path === currentPath || shortPath(path, home) === currentPath
+}
+
+/**
+ * One workspace button label, within the platform's 64-character limit.
+ *
+ * @param entry - one workspace from `list()`.
+ * @param home - home directory for {@link shortPath}.
+ * @param all - the whole list, used to detect duplicate titles.
+ * @returns a label that fits one button.
+ */
+export function workspaceButtonLabel (entry, home, all) {
+  const title = workspaceLabel(entry, home)
+  const count = all.filter((row) => workspaceLabel(row, home) === title).length
+  let label = title
+  if (count > 1) {
+    const path = shortPath(typeof entry?.path === 'string' ? entry.path : '', home)
+    label = path === '' ? title : `${title} · ${path}`
+  }
+  return label.length > 64 ? `${label.slice(0, 63)}…` : label
+}
+
+/**
+ * The workspace list and the buttons that start a chat in one of them.
+ *
+ * @param options.workspaces - the whole registry list in registry order.
+ * @param options.currentSessionId - the chat this conversation is bound to.
+ * @param options.currentPath - effective cwd for the current mark.
+ * @param options.home - home directory for {@link shortPath}.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @param options.total - how many workspaces the list holds.
+ * @param options.page - the page to draw.
+ * @param options.pageSize - workspaces on one page.
+ * @returns `{ text, markup }`.
+ */
+export function renderWorkspaceList ({
+  workspaces,
+  currentSessionId,
+  currentPath,
+  home,
+  menuId,
+  messages,
+  total,
+  page = 1,
+  pageSize = CHAT_PAGE_SIZE,
+}) {
+  const all = Array.isArray(workspaces) ? workspaces : []
+  if (all.length === 0) {
+    return { text: messages.workspacesEmpty, markup: undefined }
+  }
+  const count = typeof total === 'number' && Number.isFinite(total) && total >= 0 ? total : all.length
+  const size = Number.isInteger(pageSize) && pageSize > 0 ? pageSize : CHAT_PAGE_SIZE
+  const pages = Math.max(1, Math.ceil(count / size))
+  const asked = typeof page === 'number' ? String(page) : page
+  const current = chatListPage(asked, pages)
+  const start = (current - 1) * size
+  const visible = all.slice(start, start + size)
+  const fill = (template) => template
+    .replace('{pages}', String(pages))
+    .replace('{page}', String(current))
+    .replace('{total}', String(count))
+  const lines = pages > 1 ? [messages.workspacesTitle, fill(messages.chatsPage), ''] : [messages.workspacesTitle, '']
+  const rows = []
+  visible.forEach((entry, offset) => {
+    const index = start + offset
+    const missing = workspaceStatus(entry) === 'missing-dir'
+    const isCurrent = workspaceIsCurrent(entry, currentSessionId, currentPath, home)
+    const title = workspaceLabel(entry, home)
+    const path = shortPath(typeof entry?.path === 'string' ? entry.path : '', home)
+    const mark = isCurrent ? ` · ${messages.current}` : ''
+    const line = `${String(index + 1)}. ${title} — ${path}${mark}`
+    lines.push(line)
+    if (!missing) {
+      const suffix = isCurrent ? ' ✓' : ''
+      rows.push(button(`${workspaceButtonLabel(entry, home, all)}${suffix}`, `w:${menuId}:${String(index)}`))
+    }
+  })
+  lines.push('', messages.workspacesHint)
+  if (pages > 1) {
+    const nav = []
+    if (current > 1) nav.push(button('◀', `u:${menuId}:${String(current - 1)}`))
+    nav.push(button(fill(messages.chatsPageLabel), `n:${menuId}`))
+    if (current < pages) nav.push(button('▶', `u:${menuId}:${String(current + 1)}`))
     rows.push(nav)
   }
   return { text: lines.join('\n'), markup: keyboard(rows) }
@@ -996,13 +1162,16 @@ export function renderRestartConfirm ({ menuId, messages }) {
  * @param options.session - the bound Session summary, when there is one.
  * @param options.state - `SessionState` from the controller, when it answered.
  * @param options.model - the selection in effect, when known.
+ * @param options.workspace - the Session directory, already shortened for display.
  * @param options.messages - the sender's table.
  * @returns one message text.
  */
-export function renderStatus ({ session, state, model, messages }) {
+export function renderStatus ({ session, state, model, workspace, messages }) {
   if (session === undefined) return messages.startNoChats
+  const directory = typeof workspace === 'string' && workspace !== '' ? workspace : messages.headerUnknown
   const lines = [
     `${messages.statusChat}: ${shortTitle(session.title, messages)}`,
+    `${messages.headerWorkspace}: ${directory}`,
     `${messages.statusModel}: ${model === undefined ? messages.statusDefaultModel : model.model}`,
   ]
   if (state === undefined) {

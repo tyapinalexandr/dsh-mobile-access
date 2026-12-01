@@ -39,6 +39,9 @@ import {
   renderAccessMenu,
   renderApproval,
   renderChatList,
+  renderWorkspaceList,
+  workspaceLabel,
+  workspaceStatus,
   renderEffortMenu,
   renderFastMenu,
   renderGreeting,
@@ -184,6 +187,7 @@ export class TelegramBot {
     this.bindings = new Map()
     this.chats = new Map()
     this.locales = new Map()
+    this.workspaces = new Map()
     this.turns = new Map()
     this.approvals = new Map()
     this.questions = new Map()
@@ -378,10 +382,13 @@ export class TelegramBot {
   async readBindings () {
     try {
       const record = await this.ctx.credentials.readRecord(CHAT_RECORD)
-      const { chats, locales } = knownOf(record)
+      const { chats, locales, workspaces } = knownOf(record)
       for (const [chatId, sessionId] of Object.entries(chats)) {
         this.bindings.set(chatId, sessionId)
         this.chats.set(sessionId, chatId)
+      }
+      for (const [chatId, workspaceId] of Object.entries(workspaces)) {
+        this.workspaces.set(chatId, workspaceId)
       }
       // A turn started from the desktop window has no update of its own, so the
       // language of the mirror has to outlive the process: otherwise the first
@@ -420,6 +427,7 @@ export class TelegramBot {
   async rememberChats () {
     const chats = Object.fromEntries(this.bindings)
     const locales = Object.fromEntries(this.locales)
+    const workspaces = Object.fromEntries(this.workspaces)
     try {
       await this.ctx.credentials.modifyRecord(CHAT_RECORD, (current) => {
         // Merge rather than overwrite: a chat bound in another process, or a
@@ -431,6 +439,7 @@ export class TelegramBot {
             version: 1,
             chats: { ...known.chats, ...chats },
             locales: { ...known.locales, ...locales },
+            workspaces: { ...known.workspaces, ...workspaces },
           },
         })
       })
@@ -498,6 +507,7 @@ export class TelegramBot {
     switch (command.command) {
       case 'chats': return this.showChats(chatId, messages, command.rest)
       case 'archive': return this.showArchive(chatId, messages, command.rest)
+      case 'workspace': return this.showWorkspaces(chatId, messages, command.rest)
       case 'new': return this.newChat(chatId, messages)
       case 'model': return this.showModels(chatId, messages)
       case 'access': return this.showAccess(chatId, messages)
@@ -599,6 +609,46 @@ export class TelegramBot {
   }
 
   /**
+   * List the workspaces this Host has registered.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   * @param pageArg - the command argument, a page number; empty opens the first page.
+   */
+  async showWorkspaces (chatId, messages, pageArg) {
+    const registry = this.workspaceRegistry()
+    if (registry === undefined) {
+      await this.say(chatId, messages.workspacesUnavailable)
+      return
+    }
+    let items
+    try {
+      const listed = registry.list()
+      items = Array.isArray(listed)
+        ? listed.filter((entry) => entry !== null && typeof entry === 'object' && typeof entry.id === 'string')
+        : []
+    } catch (cause) {
+      await this.say(chatId, `${messages.sendFailed}: ${firstLine(cause)}`)
+      return
+    }
+    const home = homedir()
+    const menuId = this.menus.put(chatId, { kind: 'workspaces', items, home })
+    const currentPath = await this.currentWorkspacePath(chatId)
+    const view = renderWorkspaceList({
+      workspaces: items,
+      currentSessionId: this.bindings.get(chatId),
+      currentPath,
+      home,
+      menuId,
+      messages,
+      total: items.length,
+      page: typeof pageArg === 'string' ? pageArg : 1,
+      pageSize: CHAT_PAGE_SIZE,
+    })
+    await this.say(chatId, view.text, view.markup)
+  }
+
+  /**
    * Draw another page of a chat list into the message that held the button.
    *
    * No new menu: the list is already stored, and a fresh id on every page would
@@ -632,6 +682,37 @@ export class TelegramBot {
   }
 
   /**
+   * Draw another page of a workspace list into the message that held the button.
+   *
+   * @param update - the callback update.
+   * @param menuId - menu the button belongs to.
+   * @param pageArg - the page the button names.
+   * @param messages - the sender's table.
+   */
+  async showWorkspacePage (update, menuId, pageArg, messages) {
+    const menu = this.menus.get(menuId, update.chatId)
+    if (menu?.kind !== 'workspaces' || !Array.isArray(menu.items)) {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    const home = typeof menu.home === 'string' ? menu.home : homedir()
+    const currentPath = await this.currentWorkspacePath(update.chatId)
+    const view = renderWorkspaceList({
+      workspaces: menu.items,
+      currentSessionId: this.bindings.get(update.chatId),
+      currentPath,
+      home,
+      menuId,
+      messages,
+      total: menu.items.length,
+      page: typeof pageArg === 'string' ? pageArg : 1,
+      pageSize: CHAT_PAGE_SIZE,
+    })
+    await this.answerCall(update.callbackId, undefined)
+    await this.deliver(update.chatId, view.text, view.markup, update.messageId)
+  }
+
+  /**
    * Start (or reuse) a blank Session and bind the chat to it.
    *
    * @param chatId - Telegram chat.
@@ -640,10 +721,18 @@ export class TelegramBot {
   async newChat (chatId, messages) {
     await this.say(chatId, messages.newCreating)
     try {
-      const created = await this.ctx.sessionController.create({})
+      const workspaceId = this.workspaceIdForNew(chatId)
+      const created = workspaceId === undefined
+        ? await this.ctx.sessionController.create({})
+        : await this.ctx.sessionController.create({ workspaceId })
       await this.bind(chatId, created.sessionId)
       await this.say(chatId, messages.newReady)
     } catch (cause) {
+      const code = typeof cause?.code === 'string' ? cause.code : ''
+      if (code === 'session/workspace-attach-failed') {
+        await this.say(chatId, messages.workspaceAttachFailed)
+        return
+      }
       await this.say(chatId, `${messages.newFailed}: ${firstLine(cause)}`)
     }
   }
@@ -858,6 +947,66 @@ export class TelegramBot {
   }
 
   /**
+   * The workspace registry when this Host exposes one through the archive hook.
+   *
+   * @returns the registry, or undefined when `list()` cannot be called.
+   */
+  workspaceRegistry () {
+    const registry = this.readArchive()
+    if (registry === undefined || typeof registry.list !== 'function') return undefined
+    return registry
+  }
+
+  /**
+   * The workspace a `/new` should target from the bound Session or remembered id.
+   *
+   * @param chatId - Telegram chat.
+   * @returns a registry id, or undefined for `create({})`.
+   */
+  workspaceIdForNew (chatId) {
+    const registry = this.workspaceRegistry()
+    const sessionId = this.bindings.get(chatId)
+    if (registry !== undefined && sessionId !== undefined) {
+      try {
+        const listed = registry.list()
+        if (Array.isArray(listed)) {
+          const found = listed.find((entry) => Array.isArray(entry?.sessionIds) && entry.sessionIds.includes(sessionId))
+          if (found !== undefined && typeof found.id === 'string' && found.id !== '') return found.id
+        }
+      } catch (cause) {
+        this.warn(`could not read the workspace list for /new: ${firstLine(cause)}`)
+      }
+    }
+    const remembered = this.workspaces.get(chatId)
+    if (remembered === undefined || registry === undefined) return undefined
+    try {
+      if (typeof registry.get === 'function') {
+        const entry = registry.get(remembered)
+        if (entry !== undefined && entry !== null) return remembered
+      } else {
+        const listed = registry.list()
+        if (Array.isArray(listed) && listed.some((entry) => entry?.id === remembered)) return remembered
+      }
+    } catch (cause) {
+      this.warn(`could not resolve the remembered workspace for /new: ${firstLine(cause)}`)
+    }
+    return undefined
+  }
+
+  /**
+   * The directory the bound Session is in, for marking the current workspace.
+   *
+   * @param chatId - Telegram chat.
+   * @returns the absolute path, or undefined.
+   */
+  async currentWorkspacePath (chatId) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return undefined
+    const values = await this.projectionValues(sessionId)
+    return workspaceOf(values) ?? this.defaultWorkspace()
+  }
+
+  /**
    * The catalog row behind one selection, for its display name and its levels.
    *
    * The catalog is what the model menu already reads, so it is the same answer a
@@ -972,7 +1121,15 @@ export class TelegramBot {
       state = undefined
     }
     const model = await this.currentModel(chatId)
-    await this.say(chatId, renderStatus({ session, state, model, messages }))
+    const values = await this.projectionValues(sessionId)
+    const workspace = shortPath(workspaceOf(values) ?? this.defaultWorkspace(), homedir())
+    await this.say(chatId, renderStatus({
+      session,
+      state,
+      model,
+      workspace: workspace === '' ? undefined : workspace,
+      messages,
+    }))
   }
 
   /** Cancel the running turn of the bound Session. */
@@ -1204,13 +1361,22 @@ export class TelegramBot {
       await this.showChatPage(update, id, rest[0], messages)
       return
     }
+    if (kind === 'w') {
+      await this.pickWorkspace(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'u') {
+      await this.showWorkspacePage(update, id, rest[0], messages)
+      return
+    }
     if (kind === 'n') {
       // The page chip is not a choice. The platform still demands a payload, so
       // the press is acknowledged and nothing else happens — unless the menu
       // has expired or belongs to another chat, which is the same refusal as
       // any other button on it.
       const menu = this.menus.get(id, update.chatId)
-      await this.answerCall(update.callbackId, menu?.kind === 'chats' ? undefined : messages.menuStale)
+      await this.answerCall(update.callbackId,
+        menu?.kind === 'chats' || menu?.kind === 'workspaces' ? undefined : messages.menuStale)
       return
     }
     if (kind === 'm') {
@@ -1718,6 +1884,56 @@ export class TelegramBot {
     const note = menu.archived === true ? messages.archiveRestored : messages.chosen
     await this.answerCall(callbackId, note)
     await this.replace(update, `${note}: ${shortTitle(picked.title, messages)}`)
+  }
+
+  /** Start a new chat in one workspace and bind this Telegram chat to it. */
+  async pickWorkspace (callbackId, update, menuId, index, messages) {
+    const menu = this.menus.get(menuId, update.chatId)
+    const entry = menu?.kind === 'workspaces' ? menu.items[Number(index)] : undefined
+    if (entry === undefined || typeof entry.id !== 'string') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const home = typeof menu.home === 'string' ? menu.home : homedir()
+    if (workspaceStatus(entry) === 'missing-dir') {
+      await this.answerCall(callbackId, messages.workspaceMissingDir)
+      await this.replace(update, messages.workspaceMissingDir)
+      return
+    }
+    const chatId = update.chatId
+    const bound = this.bindings.get(chatId)
+    if (
+      bound !== undefined
+      && Array.isArray(entry.sessionIds)
+      && entry.sessionIds.includes(bound)
+    ) {
+      const title = workspaceLabel(entry, home)
+      const path = shortPath(typeof entry.path === 'string' ? entry.path : '', home)
+      const line = `${messages.workspaceAlreadyHere}: ${title} — ${path}`
+      await this.answerCall(callbackId, messages.workspaceAlreadyHere)
+      await this.replace(update, line)
+      return
+    }
+    await this.answerCall(callbackId, messages.newCreating)
+    try {
+      const created = await this.ctx.sessionController.create({ workspaceId: entry.id })
+      this.workspaces.set(chatId, entry.id)
+      await this.bind(chatId, created.sessionId)
+      const title = workspaceLabel(entry, home)
+      const path = shortPath(typeof entry.path === 'string' ? entry.path : '', home)
+      const line = `${messages.workspaceChosen}: ${title} — ${path}`
+      await this.replace(update, line)
+    } catch (cause) {
+      const code = typeof cause?.code === 'string' ? cause.code : ''
+      if (code === 'session/workspace-attach-failed') {
+        await this.replace(update, messages.workspaceAttachFailed)
+        return
+      }
+      const reason = code === 'workspace/not-found'
+        ? messages.workspaceNotFound
+        : `${messages.workspaceCreateFailed}: ${firstLine(cause)}`
+      await this.replace(update, reason)
+    }
   }
 
   /**
@@ -2843,7 +3059,7 @@ export function createTelegramBot (options) {
  * @returns `{ chats, locales }`.
  */
 function knownOf (record) {
-  if (record === undefined) return { chats: {}, locales: {} }
+  if (record === undefined) return { chats: {}, locales: {}, workspaces: {} }
   const chats = record?.payload?.chats
   if (record.kind !== 'grant' || chats === null || typeof chats !== 'object') {
     throw new Error(`${CHAT_RECORD} holds a record in an unexpected format; delete it to start over`)
@@ -2859,7 +3075,14 @@ function knownOf (record) {
       if (typeof locale === 'string') locales[chatId] = locale
     }
   }
-  return { chats: valid, locales }
+  const storedWorkspaces = record?.payload?.workspaces
+  const workspaces = {}
+  if (storedWorkspaces !== null && typeof storedWorkspaces === 'object') {
+    for (const [chatId, workspaceId] of Object.entries(storedWorkspaces)) {
+      if (typeof workspaceId === 'string' && workspaceId !== '') workspaces[chatId] = workspaceId
+    }
+  }
+  return { chats: valid, locales, workspaces }
 }
 
 /**
