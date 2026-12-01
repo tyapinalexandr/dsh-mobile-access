@@ -46,7 +46,17 @@ const mutations = [
 \t\t\t\t\treturn;
 \t\t\t\t}`,
         `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\twheelState = null;
+\t\t\t\t\treturn;
+\t\t\t\t}`,
+      ).replace(
+        `if (scrollableAncestor(target, undefined) != null) {
 \t\t\t\t\tfeedQuiet(event);
+\t\t\t\t\treturn;
+\t\t\t\t}`,
+        `if (scrollableAncestor(target, undefined) != null) {
+\t\t\t\t\twheelState = null;
+\t\t\t\t\treturn;
 \t\t\t\t}`,
       )
       return src.slice(0, start) + chunk + src.slice(end)
@@ -65,21 +75,8 @@ const mutations = [
       const fqEnd = chunk.indexOf('};', fqStart) + 2
       if (fqStart < 0) return src
       chunk = chunk.slice(0, fqStart)
-        + `const feedQuiet = (event) => {
-\t\t\t\tif (wheelState?.quietUntil == null) return;
-\t\t\t\tconst time = sampleTime(event);
-\t\t\t\tif (time >= wheelState.quietUntil) return;
-\t\t\t};`
+        + `const feedQuiet = (_event) => {};`
         + chunk.slice(fqEnd)
-      chunk = chunk.replace(
-        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
-\t\t\t\t\tfeedQuiet(event);
-\t\t\t\t\treturn;
-\t\t\t\t}`,
-        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
-\t\t\t\t\tfeedQuiet(event);
-\t\t\t\t}`,
-      )
       return src.slice(0, start) + chunk + src.slice(end)
     },
     testHint: '5',
@@ -105,7 +102,7 @@ const mutations = [
   },
   {
     id: 'M26',
-    name: 'syncPlaceAfterSidebar skips applyRightbarPlace when service appears late',
+    name: 'applyNavigationPlace keeps sidebarRightSnap null (stale) so mounted subscribe never runs',
     apply (src) {
       return src.replace(
         'if (target != null) applyRightbarPlace(ctx, target);\n\t\t\t\tconst next = readNavigationPlace(ctx, view);',
@@ -148,16 +145,20 @@ for (const mut of mutations) {
   const result = runGestures()
   const failed = result.status !== 0
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
-  rows.push({ mutation: mut.id, failed, hint: mut.testHint, output: failed ? output.split('\n').slice(-4).join(' ') : 'ok' })
+  const assertLine = output.split('\n').find((line) => line.includes("AssertionError") || line.includes("'test "))
+  const failedTest = output.match(/test \d+[^\n']*/)?.[0]
+    ?? assertLine?.match(/'([^']+)'/)?.[1]
+    ?? (failed ? output.split('\n').slice(-3).join(' ') : 'ok')
+  rows.push({ mutation: mut.id, failed, hint: mut.testHint, output: failed ? failedTest : 'ok' })
 }
 
 await writeClient(original)
 
-console.log('mutation | fails tests | note')
+console.log('mutation | fails | failed assert')
 let bad = 0
 for (const row of rows) {
   if (!row.failed) bad += 1
-  console.log(`${row.mutation} | ${row.failed ? 'yes' : 'NO'} | ${row.output}`)
+  console.log(`${row.mutation}: ${row.failed ? `FAIL — ${row.output}` : 'pass (unexpected)'}`)
 }
 
 if (bad > 0) process.exit(1)

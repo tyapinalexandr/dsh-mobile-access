@@ -1038,6 +1038,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * there is left completely alone.
 		 */
 		const IOS_SYSTEM_EDGE_PX = 24;
+		/** iPhone/iPad Safari tab: app does not own drawer pulls in (24, 52). */
+		const IOS_DRAWER_INSET_END_PX = 52;
 
 		/** Horizontal run and lead over the vertical one, shared with the edge swipe. */
 		const TOUCH_MIN_RUN_PX = 56;
@@ -1509,6 +1511,24 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return startX >= 0 && startX <= IOS_SYSTEM_EDGE_PX;
 		}
 
+		/** @param {object | undefined} facts @param {number} startX */
+		function fromAppLeftDrawerEdge(facts, startX) {
+			const x = Number(startX);
+			if (leaveToSystemBack(facts, x)) return false;
+			if (isIosSafariTab(facts) && x > IOS_SYSTEM_EDGE_PX && x < IOS_DRAWER_INSET_END_PX) return false;
+			if (isIosSafariTab(facts)) {
+				return x >= IOS_DRAWER_INSET_END_PX && x < IOS_DRAWER_INSET_END_PX + DRAWER_EDGE_PX;
+			}
+			return x <= DRAWER_EDGE_PX;
+		}
+
+		/** @param {object | undefined} facts @param {number} startX */
+		function inIosDrawerDeadZone(facts, startX) {
+			if (!isIosSafariTab(facts)) return false;
+			const x = Number(startX);
+			return x > IOS_SYSTEM_EDGE_PX && x < IOS_DRAWER_INSET_END_PX;
+		}
+
 		/** How far from the right edge the iPhone Safari tab owns forward. */
 		const RIGHT_PANEL_EDGE_PX = 28;
 
@@ -1929,7 +1949,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (gestureOverlayActive(view.document, event.target)) return reset();
 				const touch = event.touches[0];
 				if (leaveToSystemBack(envFacts(), touch.clientX)) return reset();
-				fromEdge = edge === false && Number(touch.clientX) <= DRAWER_EDGE_PX;
+				if (inIosDrawerDeadZone(envFacts(), touch.clientX)) return reset();
+				fromEdge = edge === false && fromAppLeftDrawerEdge(envFacts(), touch.clientX);
 				if (textIsSelected(view)) return reset();
 				origin = event.target ?? touch.target ?? null;
 				if (isGestureVetoTarget(origin, view.document)) return reset();
@@ -2152,13 +2173,16 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (gestureOverlayActive(view.document, event.target)) return reset();
 				const touch = event.touches[0];
 				if (leaveToSystemBack(envFacts(), touch.clientX)) return reset();
+				if (inIosDrawerDeadZone(envFacts(), touch.clientX)) return reset();
 				if (leaveToSystemForward(envFacts(), touch.clientX, win.innerWidth)) return reset();
 				const state = readPanelGestureState(ctx, view.document);
 				if (state.L === "shut" && touch.clientX > DRAWER_EDGE_PX) {
-					const nearRight = touch.clientX >= win.innerWidth - DRAWER_EDGE_PX;
-					const trackRight = state.session && state.R !== "none";
-					const closeROpen = state.R === "open";
-					if (!(trackRight && (nearRight || closeROpen))) return reset();
+					if (!fromAppLeftDrawerEdge(envFacts(), touch.clientX)) {
+						const nearRight = touch.clientX >= win.innerWidth - DRAWER_EDGE_PX;
+						const trackRight = state.session && state.R !== "none";
+						const closeROpen = state.R === "open";
+						if (!(trackRight && (nearRight || closeROpen))) return reset();
+					}
 				}
 				origin = event.target ?? touch.target ?? null;
 				if (isGestureVetoTarget(origin, view.document)) return reset();
@@ -2807,7 +2831,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const startX = Number(input?.startX ?? 0);
 			const width = Number(input?.width ?? 0);
 			const mode = String(input?.mode ?? "anywhere");
-			const fromLeftEdge = startX <= DRAWER_EDGE_PX;
+			const facts = input?.envFacts;
+			const fromLeftEdge = facts != null ? fromAppLeftDrawerEdge(facts, startX) : startX <= DRAWER_EDGE_PX;
 			const fromRightEdge = width > 0 && startX >= width - RIGHT_PANEL_EDGE_PX;
 			const fromMiddle = !fromLeftEdge && !fromRightEdge;
 			if (input?.guaranteedStrip === true) {
@@ -3004,9 +3029,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				}
 			}
 			const tab = target.rightbarTab;
-			if (wantOpen && tab?.id != null && typeof service.focus === "function") {
+			if (wantOpen && tab?.id != null && tab.id !== "guide-id") {
 				try {
-					service.focus(tab.id);
+					if (tab.kind === "guide" && typeof service.openTab === "function") service.openTab(tab.id);
+					else if (tab.kind !== "guide" && typeof service.focus === "function") service.focus(tab.id);
 				} catch {
 					// Unknown tab id.
 				}
@@ -3076,6 +3102,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 */
 		function applyNavigationPlace(ctx, view, target, opts) {
 			if (target == null || typeof target !== "object") return;
+			const sidebarRightSnap = sidebarRightOf(ctx);
 			const gen = opts?.restoreGen;
 			const after = typeof opts?.after === "function" ? opts.after : null;
 			const runFinish = () => {
@@ -3083,7 +3110,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (typeof after !== "function") return;
 				const fresh = readNavigationPlace(ctx, view);
 				let merged = fresh;
-				const missingRight = sidebarRightOf(ctx) == null;
+				const missingRight = sidebarRightSnap == null;
 				if (missingRight && target.rightbar != null && target.rightbar !== "none") {
 					merged = {
 						...fresh,
@@ -3118,11 +3145,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				else activateSettingsSection(ctx, view?.document, target.settings);
 			}
 			if (now.rightbar !== target.rightbar || !sameRightbarTab(now.rightbarTab, target.rightbarTab)) {
-				const missingRight = sidebarRightOf(ctx) == null;
+				const missingRight = sidebarRightSnap == null;
 				if (!(missingRight && target.rightbar === "none")) applyRightbarPlace(ctx, target);
 			}
-			const service = sidebarRightOf(ctx);
-			const mounted = service?.mounted;
+			const mounted = sidebarRightOf(ctx)?.mounted;
 			if (mounted != null && typeof mounted.subscribe === "function" && target.rightbar !== "none") {
 				let seen = false;
 				try {
