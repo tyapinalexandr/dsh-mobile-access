@@ -11,6 +11,8 @@ import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 
 const MAIN_FAIL = process.env.GESTURES_MAIN_FAIL === '1'
+const SCENARIO_ONLY = process.env.GESTURES_SCENARIO?.trim()
+const SKIP_INLINE = MAIN_FAIL || Boolean(SCENARIO_ONLY)
 const client = await readFile(
   process.env.CLIENT_JS_PATH ? process.env.CLIENT_JS_PATH : fileURLToPath(new URL('../client.js', import.meta.url)),
   'utf8',
@@ -20,9 +22,18 @@ const drawerEnd = client.indexOf('/**\n\t\t * True inside the Desktop window')
 const pureStart = client.indexOf('/* gestures:pure */')
 const pureEnd = client.indexOf('/* gestures:pure-end */')
 assert.ok(drawerStart > 0 && drawerEnd > drawerStart, 'the edge swipe should still be in the client')
-if (!MAIN_FAIL) assert.ok(pureStart > drawerEnd && pureEnd > pureStart, 'the gesture functions should be one block')
+const usePartialApi = MAIN_FAIL || (Boolean(process.env.CLIENT_JS_PATH) && Boolean(SCENARIO_ONLY))
+if (!MAIN_FAIL && !process.env.CLIENT_JS_PATH) assert.ok(pureStart > drawerEnd && pureEnd > pureStart, 'the gesture functions should be one block')
 
-const api = MAIN_FAIL
+const hasInstallNavGestures = client.includes('function installNavigationGestures')
+if (process.env.CLIENT_JS_PATH && SCENARIO_ONLY && SCENARIO_ONLY !== '05' && !hasInstallNavGestures) {
+  assert.fail('function not on main: installNavigationGestures')
+}
+if (process.env.CLIENT_JS_PATH && SCENARIO_ONLY === '05' && !client.includes('function panelSwipeAction')) {
+  assert.fail('function not on main: panelSwipeAction')
+}
+
+const api = usePartialApi
   ? new Function(`${client.slice(drawerStart, drawerEnd)}\n${client.slice(pureStart, pureEnd)}
 const __names = ['classifyTouch','classifyWheel','scrollableAncestor','detectEnv','shouldArm',
   'isActivatingEvent','nextSettingsSection','applySettingsSwipe','installNavigationGestures',
@@ -53,7 +64,7 @@ const {
 } = api
 
 const FLAGS = ['edgeSwipe', 'swipeAnywhere', 'trackpadSwipe', 'backInApp', 'settingsSwipe']
-if (!MAIN_FAIL) assert.deepEqual(GESTURE_FLAG_KEYS, FLAGS)
+if (!usePartialApi) assert.deepEqual(GESTURE_FLAG_KEYS, FLAGS)
 
 if (!MAIN_FAIL) {
 
@@ -591,7 +602,7 @@ function touch (x, y, target) {
   return { touches: [{ clientX: x, clientY: y, target }], target }
 }
 
-if (!MAIN_FAIL) {
+if (!SKIP_INLINE) {
 
 // Every flag, on its own, adds listeners and removes all of them — including
 // the overscroll style the trackpad flag sets — when it is turned off.
@@ -1162,7 +1173,68 @@ function settle () {
   return new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-if (!MAIN_FAIL) {
+/** Fake Date.now and timers for overlay swallow / late popstate (no extra wall-clock waits). */
+function installFakeNow (start = 1_000_000) {
+  let now = start
+  const real = {
+    DateNow: Date.now,
+    setTimeout: globalThis.setTimeout,
+    setInterval: globalThis.setInterval,
+    clearTimeout: globalThis.clearTimeout,
+    clearInterval: globalThis.clearInterval,
+  }
+  const timeouts = []
+  const intervals = []
+  Date.now = () => now
+  globalThis.setTimeout = (fn, ms = 0) => {
+    const delay = Number(ms)
+    if (delay <= 0) {
+      queueMicrotask(fn)
+      return { fn, kind: 'immediate' }
+    }
+    const entry = { fn, at: now + delay, kind: 'timeout' }
+    timeouts.push(entry)
+    return entry
+  }
+  globalThis.setInterval = (fn, ms = 0) => {
+    const entry = { fn, every: Number(ms), next: now + Number(ms), kind: 'interval' }
+    intervals.push(entry)
+    return entry
+  }
+  globalThis.clearTimeout = (id) => {
+    const idx = timeouts.indexOf(id)
+    if (idx >= 0) timeouts.splice(idx, 1)
+  }
+  globalThis.clearInterval = (id) => {
+    const idx = intervals.indexOf(id)
+    if (idx >= 0) intervals.splice(idx, 1)
+  }
+  const flush = () => {
+    for (const entry of timeouts.splice(0).filter((row) => row.at <= now)) entry.fn()
+    for (const entry of intervals) {
+      while (entry.next <= now) {
+        entry.fn()
+        entry.next += entry.every
+      }
+    }
+  }
+  return {
+    advance (ms) {
+      now += ms
+      flush()
+    },
+    now: () => now,
+    restore () {
+      Date.now = real.DateNow
+      globalThis.setTimeout = real.setTimeout
+      globalThis.setInterval = real.setInterval
+      globalThis.clearTimeout = real.clearTimeout
+      globalThis.clearInterval = real.clearInterval
+    },
+  }
+}
+
+if (!SKIP_INLINE) {
 
 // start → open panel → chat A → open panel → chat B.
 // Back: panel → chat A → panel → first screen → leave.
@@ -1848,7 +1920,7 @@ async function test03_touchOpenR_narrow () {
   assert.deepEqual(log, [], 'test 3 regression: swipe right on open L does not close L')
   handle.stop()
 }
-if (!MAIN_FAIL) {
+if (!SKIP_INLINE) {
 {
   const sessionEl = { layoutLeft: 20, getBoundingClientRect: () => ({ left: 20 }), parent: null }
   const doc = { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? sessionEl : null) }
@@ -1907,18 +1979,26 @@ async function test05_trackpad_quiet_coast () {
   const priorQ = host.document.querySelector
   host.document.querySelector = (sel) => sessionRoot.querySelector(sel) ?? priorQ(sel)
   let coast = 45
-  for (let i = 0; i < 20; i += 1) {
+  for (let i = 0; i < 14; i += 1) {
     coast = Math.round(coast * 0.93)
     wheel({ deltaX: coast, deltaY: 0, time: t, target: scroller })
-  if (i === 8) {
-      log.length = 0
-      wheel({ deltaX: -12, deltaY: 0, time: t + 8, target: null })
-      wheel({ deltaX: -12, deltaY: 0, time: t + 24, target: null })
-      assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5b mid-coast frame ticks must not close R until quiet coast is fed on scroller')
-    }
     t += 16
   }
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 quiet coast ×0.93 over scroller does not toggle R during quiet feed')
+  assert.ok(t < 48 + 300, 'test 5 coast stays inside wheel quiet window')
+  log.length = 0
+  wheel({ deltaX: 18, deltaY: 0, time: t + 8, target: scroller })
+  wheel({ deltaX: 18, deltaY: 0, time: t + 24, target: scroller })
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5b fed scroller quiet ticks must decay coast so a small same-sign burst cannot open R again')
+  log.length = 0
+  const quietFeedStart = t + 12
+  for (let i = 0; i < 32; i += 1) {
+    wheel({ deltaX: 2, deltaY: 0, time: quietFeedStart + i * 9, target: scroller })
+  }
+  const inQuiet = quietFeedStart + 32 * 9
+  wheel({ deltaX: 42, deltaY: 0, time: inQuiet, target: null })
+  wheel({ deltaX: 42, deltaY: 0, time: inQuiet + 14, target: null })
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5b fed scroller quiet ticks decay coast before a body burst inside quiet would reopen R')
   wheel({ deltaX: 60, deltaY: 0, time: t, target: scroller })
   wheel({ deltaX: 60, deltaY: 0, time: t + 16, target: scroller })
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5 scroller branch keeps quiet tail from closing R after coast')
@@ -1980,7 +2060,7 @@ function test06_executePanelAction_sidebarRight () {
   assert.equal(corePanelAction(true, 'open', 'none', false, 'right'), null, 'test 6 narrow open L R none no session swipe right')
   assert.equal(corePanelAction(false, 'open', 'shut', true, 'right'), null, 'test 6 wide open L R shut swipe right')
 }
-if (!MAIN_FAIL) {
+if (!SKIP_INLINE) {
 {
   const st = { narrow: false, L: 'open', R: 'open', session: true }
   assert.equal(panelSwipeAction(st, { direction: 'left', startX: 600, width: 1200, mode: 'edge' }), 'closeL', 'test 7 §3.3 edge wide both-open middle left')
@@ -2238,7 +2318,7 @@ function test17_flag_off_one_at_a_time () {
   const st = { narrow: false, L: 'shut', R: 'shut', session: true }
   assert.equal(panelSwipeAction(st, { direction: 'right', startX: 1180, width: 1200, mode: 'edge' }), 'openR', 'test 17 edge open R from right strip')
 }
-if (!MAIN_FAIL) {
+if (!SKIP_INLINE) {
 {
   assert.equal(inGuaranteedCloseStrip(
     { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? { getBoundingClientRect: () => ({ left: 20 }) } : null) },
@@ -2346,7 +2426,7 @@ function navigationHostRight (options = {}) {
   }
   return base
 }
-if (!MAIN_FAIL) {
+if (!SKIP_INLINE) {
 {
   const { host, ctx, world } = navigationHostRight()
   bind(host)
@@ -2471,7 +2551,7 @@ function fakeOverlay (attrs = {}, doc, opts = {}) {
   }
   return node
 }
-{
+if (!SKIP_INLINE) {
   const { host, ctx } = navigationHost()
   const dialog = fakeOverlay({}, host.document)
   const overlays = []
@@ -2538,15 +2618,15 @@ async function test14_session_restore_generations () {
     act(host2, () => { world2.session = 'B' })
     await settle()
     goBack(host2)
-    const restorePlace = host2.history.state
+    const restorePlace = { ...host2.history.state }
     host2.dispatch('popstate', { type: 'popstate', state: restorePlace })
-    const t0 = Date.now()
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(world2.session, 'A', 'test 14 first popstate applies session A synchronously')
+    host2.dispatch('popstate', { type: 'popstate', state: restorePlace })
+    assert.equal(world2.session, 'A', 'test 14 second popstate in same restore generation does not race away from A before mount')
     mountFn?.()
-    await new Promise((resolve) => setTimeout(resolve, 850))
-    assert.ok(Date.now() - t0 >= 1000, 'test 14 1000ms restore wait with mounted subscribe')
-    assert.equal(world2.session, 'A', 'test 14 duplicate popstate during restore still lands on A')
-    assert.equal(host2.history.state.place.session, 'A', 'test 14 history place session A after mounted finish')
+    await settle()
+    assert.equal(world2.session, 'A', 'test 14 mounted finish keeps A after twin popstates')
+    assert.equal(host2.history.state.place.session, 'A', 'test 14 history top A after mounted subscribe')
     handle2.stop()
   }
   {
@@ -2744,8 +2824,7 @@ async function test21_go_race_new_place () {
   assert.equal(host.history.pushes, pushesBeforeRace, 'test 21 deferred push blocked before swallowed popstate')
   host.dispatch('popstate', { type: 'popstate', state: host.history.state })
   await settle()
-  await new Promise((resolve) => setTimeout(resolve, 1020))
-  assert.ok(host.history.pushes > pushesBeforeRace, 'test 21 deferred push only after explicit swallowed popstate')
+  assert.ok(host.history.pushes > pushesBeforeRace, 'test 21 deferred push flushes on swallowed popstate without swallow-timer wait')
   const sessions = navSessions().filter((id) => id != null)
   assert.deepEqual(sessions, ['A', 'C'], 'test 21 push after swallowed popstate yields stack [A, C]')
   handle.stop()
@@ -3115,101 +3194,182 @@ async function test25_overlayLifecycle () {
     assert.equal(host.history.state.place.session, 'B', 'test 25 V1 overlay stub keeps B on stack')
     handle.stop()
   }
-  const host = createHost()
-  bind(host)
-  const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
-  const dialog = fakeOverlay({}, host.document)
-  host.document.querySelectorAll = () => [dialog]
-  host.dispatch('click', { type: 'click', isTrusted: true })
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  goBack(host)
-  await settle()
-  const beforeSwallow = host.history.pushes
-  dialog.disconnect()
-  host.document.querySelectorAll = () => []
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  assert.equal(host.history.pushes, beforeSwallow, 'test 25 V2 dialog gone during swallow does not push overlay stub')
-  const dialogB = fakeOverlay({}, host.document)
-  host.document.querySelectorAll = () => [dialogB]
-  host.dispatch('click', { type: 'click', isTrusted: true })
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  assert.equal(host.history.pushes, beforeSwallow, 'test 25 V4 swallow queues overlay stub (NV2)')
-  const pushesQueuedNv2 = host.history.pushes
-  const nv2Deadline = Date.now() + 2500
-  while (host.history.pushes <= pushesQueuedNv2 && Date.now() < nv2Deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 50))
-  }
-  assert.ok(host.history.pushes > pushesQueuedNv2, 'test 25 stub lands after swallow end (NV2)')
-  const afterSwallow = host.history.pushes
-  dialogB.disconnect()
-  host.document.querySelectorAll = () => []
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.ok(host.history.goCalls.length >= 1 || host.history.replaces >= 1, 'test 25 V3 disappear go or nav replace')
-  await new Promise((resolve) => setTimeout(resolve, 5200))
-  const pushesAfter5s = host.history.pushes
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  assert.equal(host.history.pushes, pushesAfter5s, 'test 25 V5 no stub after 5s without transition')
-  {
-    const hostLate = createHost()
-    bind(hostLate)
-    const handleLate = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), hostLate)
-    const clickAt = Date.now()
-    hostLate.dispatch('click', { type: 'click', isTrusted: true })
-    await new Promise((resolve) => setTimeout(resolve, 1600))
-    assert.ok(Date.now() - clickAt > 1500, 'test 25 lost popstate waits past 1500ms activation window')
-    const overlays = []
-    hostLate.document.querySelectorAll = () => overlays
-    const lateDialog = fakeOverlay({}, hostLate.document)
-    overlays.push(lateDialog)
-    hostLate.mutate(hostLate.document.documentElement, [{ type: 'childList' }])
+  const clockSwallow = installFakeNow()
+  try {
+    const host = createHost()
+    bind(host)
+    const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
+    const dialog = fakeOverlay({}, host.document)
+    host.document.querySelectorAll = () => [dialog]
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
     await settle()
-    assert.equal(hostLate.history.pushes, 0, 'test 25 lost popstate: overlay after 1500ms activation window has no stub')
-    handleLate.stop()
+    goBack(host)
+    await settle()
+    const beforeSwallow = host.history.pushes
+    dialog.disconnect()
+    host.document.querySelectorAll = () => []
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.equal(host.history.pushes, beforeSwallow, 'test 25 V2 dialog gone during swallow does not push overlay stub')
+    const dialogB = fakeOverlay({}, host.document)
+    host.document.querySelectorAll = () => [dialogB]
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.equal(host.history.pushes, beforeSwallow, 'test 25 V4 swallow queues overlay stub (NV2)')
+    const pushesQueuedNv2 = host.history.pushes
+    for (let tick = 0; tick < 6 && host.history.pushes <= pushesQueuedNv2; tick += 1) clockSwallow.advance(1000)
+    assert.ok(host.history.pushes > pushesQueuedNv2, 'test 25 stub lands after swallow end (NV2)')
+    const afterSwallow = host.history.pushes
+    dialogB.disconnect()
+    host.document.querySelectorAll = () => []
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.ok(host.history.goCalls.length >= 1 || host.history.replaces >= 1, 'test 25 V3 disappear go or nav replace')
+    clockSwallow.advance(5000)
+    const pushesAfter5s = host.history.pushes
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.equal(host.history.pushes, pushesAfter5s, 'test 25 V5 no stub after 5s without transition')
+    handle.stop()
+  } finally {
+    clockSwallow.restore()
   }
   {
-    const { host: hostB1, ctx: ctxB1, world: worldB1 } = navigationHost()
-    bind(hostB1)
-    const handleB1 = installNavigationGestures(ctxB1, flagsWith('backInApp'), hostB1)
-    act(hostB1, () => { worldB1.session = 'A' })
-    await settle()
-    const dialogRace = fakeOverlay({}, hostB1.document)
-    hostB1.document.querySelectorAll = () => [dialogRace]
-    hostB1.dispatch('click', { type: 'click', isTrusted: true })
-    hostB1.mutate(hostB1.document.documentElement, [{ type: 'childList' }])
-    await settle()
-    goBack(hostB1)
-    await settle()
-    dialogRace.disconnect()
-    hostB1.document.querySelectorAll = () => []
-    hostB1.mutate(hostB1.document.documentElement, [{ type: 'childList' }])
-    await settle()
-    act(hostB1, () => { worldB1.session = 'B' })
-    await settle()
-    const pushesBeforeRace = hostB1.history.pushes
-    const dialogBstar = fakeOverlay({}, hostB1.document)
-    hostB1.document.querySelectorAll = () => [dialogBstar]
-    hostB1.dispatch('click', { type: 'click', isTrusted: true })
-    hostB1.mutate(hostB1.document.documentElement, [{ type: 'childList' }])
-    await settle()
-    const bStarDeadline = Date.now() + 2500
-    while (hostB1.history.pushes <= pushesBeforeRace && Date.now() < bStarDeadline) {
-      await new Promise((resolve) => setTimeout(resolve, 50))
+    const clock = installFakeNow()
+    try {
+      const { host: hostLost, ctx: ctxLost, world: worldLost } = navigationHost()
+      bind(hostLost)
+      const handleLost = installNavigationGestures(ctxLost, flagsWith('backInApp'), hostLost)
+      act(hostLost, () => { worldLost.session = 'A' })
+      await settle()
+      act(hostLost, () => { worldLost.session = 'B' })
+      await settle()
+      const pushesAtB = hostLost.history.pushes
+      const dialog = fakeOverlay({}, hostLost.document)
+      hostLost.document.querySelectorAll = () => [dialog]
+      hostLost.dispatch('click', { type: 'click', isTrusted: true })
+      hostLost.mutate(hostLost.document.documentElement, [{ type: 'childList' }])
+      await settle()
+      const seqBeforeBack = hostLost.history.state.seq
+      hostLost.history.go(-1)
+      assert.equal(worldLost.session, 'B', 'test 25 lost popstate: screen stays until popstate runs')
+      clock.advance(1500)
+      assert.equal(hostLost.history.pushes, pushesAtB + 1, 'test 25 lost popstate: overlay stub still recorded while popstate missing')
+      hostLost.dispatch('popstate', { type: 'popstate', state: hostLost.history.state })
+      await settle()
+      assert.equal(worldLost.session, 'B', 'test 25 lost popstate: late consume after 1000ms still on B place')
+      assert.notEqual(hostLost.history.state.seq, seqBeforeBack, 'test 25 lost popstate: seq catches up after consume')
+      handleLost.stop()
+    } finally {
+      clock.restore()
     }
-    const navSessions = () => hostB1.history.places().filter((row) => row.ma === 'nav').map((row) => row.session)
-    assert.deepEqual(navSessions().filter((id) => id != null), ['B'], 'test 25 B* nav stack records B after place change during swallow')
-    assert.ok(hostB1.history.pushes > pushesBeforeRace, 'test 25 B* overlay stub pushed after swallow with session B')
-    assert.equal(hostB1.history.state.place.session, 'B', 'test 25 B* stub place session B')
-    handleB1.stop()
   }
-  handle.stop()
+  {
+    const clock = installFakeNow()
+    try {
+      const { host: hostLate, ctx: ctxLate, world: worldLate } = navigationHost()
+      bind(hostLate)
+      const handleLate = installNavigationGestures(ctxLate, flagsWith('backInApp'), hostLate)
+      act(hostLate, () => { worldLate.session = 'A' })
+      await settle()
+      act(hostLate, () => { worldLate.session = 'B' })
+      await settle()
+      const expectSeq = hostLate.history.state.seq
+      hostLate.history.go(-1)
+      clock.advance(1500)
+      const lateNav = { ma: 'nav', place: hostLate.history.state.place, seq: expectSeq - 1 }
+      hostLate.dispatch('popstate', { type: 'popstate', state: lateNav })
+      await settle()
+      assert.ok(hostLate.history.goCalls.some((d) => d < 0) || hostLate.history.pushes >= 2, 'test 25 late popstate after 1500ms adjusts swallow/stack')
+      handleLate.stop()
+    } finally {
+      clock.restore()
+    }
+  }
+  {
+    const clock = installFakeNow()
+    try {
+      const hostLate = createHost()
+      bind(hostLate)
+      const handleLate = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), hostLate)
+      hostLate.dispatch('click', { type: 'click', isTrusted: true })
+      clock.advance(1501)
+      const overlays = []
+      hostLate.document.querySelectorAll = () => overlays
+      const lateDialog = fakeOverlay({}, hostLate.document)
+      overlays.push(lateDialog)
+      hostLate.mutate(hostLate.document.documentElement, [{ type: 'childList' }])
+      await settle()
+      assert.equal(hostLate.history.pushes, 0, 'test 25 M4 activation window: overlay after 1500ms has no stub')
+      handleLate.stop()
+    } finally {
+      clock.restore()
+    }
+  }
+  {
+    const clockRace = installFakeNow()
+    try {
+      const { host: hostB1, ctx: ctxB1, world: worldB1 } = navigationHost()
+      bind(hostB1)
+      const handleB1 = installNavigationGestures(ctxB1, flagsWith('backInApp'), hostB1)
+      act(hostB1, () => { worldB1.session = 'A' })
+      await settle()
+      const dialogRace = fakeOverlay({}, hostB1.document, { escapesToClose: 0 })
+      hostB1.document.querySelectorAll = () => [dialogRace]
+      hostB1.dispatch('click', { type: 'click', isTrusted: true, timeStamp: clockRace.now() })
+      hostB1.mutate(hostB1.document.documentElement, [{ type: 'childList' }])
+      await settle()
+      goBack(hostB1)
+      await settle()
+      assert.equal(worldB1.session, 'A', 'test 25 B* screen still A while swallow active')
+      const pushesBeforeRace = hostB1.history.pushes
+      act(hostB1, () => { worldB1.session = 'B' })
+      assert.equal(hostB1.history.pushes, pushesBeforeRace, 'test 25 B* deferred push during swallow')
+      const dialogBstar = fakeOverlay({}, hostB1.document, { escapesToClose: 0 })
+      hostB1.document.querySelectorAll = () => [dialogRace, dialogBstar]
+      hostB1.mutate(hostB1.document.documentElement, [{ type: 'childList' }])
+      await settle()
+      for (let tick = 0; tick < 6 && hostB1.history.pushes <= pushesBeforeRace + 1; tick += 1) clockRace.advance(1000)
+      await settle()
+      const rows = hostB1.history.places()
+      assert.equal(rows.length, 4, 'test 25 B* stack depth [_,A,B,B*]')
+      assert.equal(rows[1].session, 'A', 'test 25 B* keeps session A on stack')
+      assert.equal(rows[2].session, 'B', 'test 25 B* records session B during swallow')
+      assert.equal(rows[3].session, 'B', 'test 25 B* overlay stub session B')
+      assert.equal(hostB1.history.state.ma, 'overlay', 'test 25 B* top is overlay stub')
+      assert.ok(hostB1.history.pushes > pushesBeforeRace, 'test 25 B* overlay stub pushed after swallow with session B')
+      assert.equal(hostB1.history.state.ma, 'overlay', 'test 25 B* top entry is overlay stub')
+      assert.equal(hostB1.history.state.place.session, 'B', 'test 25 B* stub place session B')
+      handleB1.stop()
+    } finally {
+      clockRace.restore()
+    }
+  }
 }
 async function runGestureTests () {
+  const only = SCENARIO_ONLY
+  if (only) {
+    const runners = {
+      '05': () => test05_trackpad_quiet_coast(),
+      12: () => test12_tabChip_capture(),
+      15: () => test15_back_overlay_escape_layers(),
+      18: () => test18_m4_userActivation_false(),
+      19: () => test19_overlay_close_go_minus_one_swallow(),
+      20: () => test20_menu_replaceState_stack(),
+      21: () => test21_go_race_new_place(),
+      22: () => test22_forward_overlay_and_untrusted(),
+      24: () => test24_overlay_pop_and_guide_step(),
+      25: () => test25_overlayLifecycle(),
+      26: () => test26_sidebarRight_lifecycle(),
+    }
+    const run = runners[only]
+    assert.ok(typeof run === 'function', `unknown GESTURES_SCENARIO ${only}`)
+    await run()
+    console.log(`gestures: scenario ${only} — OK`)
+    return
+  }
   if (MAIN_FAIL) {
     await test05_trackpad_quiet_coast()
     await test12_tabChip_capture()

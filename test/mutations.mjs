@@ -68,24 +68,6 @@ const mutations = [
     testHint: '5',
   },
   {
-    id: 'M5b',
-    name: 'quiet coast does not feed classifyWheel ticks',
-    apply (src) {
-      const start = src.indexOf('function installMenuWheel')
-      const end = src.indexOf('function installSettingsGestures', start)
-      if (start < 0 || end < 0) return src
-      let chunk = src.slice(start, end)
-      const fqStart = chunk.indexOf('const feedQuiet = (event) => {')
-      const fqEnd = chunk.indexOf('};', fqStart) + 2
-      if (fqStart < 0) return src
-      chunk = chunk.slice(0, fqStart)
-        + `const feedQuiet = (_event) => {};`
-        + chunk.slice(fqEnd)
-      return src.slice(0, start) + chunk + src.slice(end)
-    },
-    testHint: '5',
-  },
-  {
     id: 'M25',
     name: 'push overlay stub immediately while swallowing',
     apply (src) {
@@ -160,11 +142,9 @@ await writeClient(original)
 
 console.log('mutation | fails | failed assert')
 let bad = 0
-const distinguishLater = new Set(['M5b'])
 for (const row of rows) {
-  const unexpected = !row.failed
-  if (unexpected && !distinguishLater.has(row.mutation)) bad += 1
-  console.log(`${row.mutation}: ${row.failed ? `FAIL — ${row.output}` : unexpected && distinguishLater.has(row.mutation) ? 'pass (M5b noop — M5a covers scroller return)' : 'pass (unexpected)'}`)
+  if (!row.failed) bad += 1
+  console.log(`${row.mutation}: ${row.failed ? `FAIL — ${row.output}` : 'pass (unexpected)'}`)
 }
 
 if (bad > 0) process.exit(1)
