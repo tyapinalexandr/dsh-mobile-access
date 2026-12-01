@@ -288,7 +288,6 @@ const EN = {
     'Window for {model}: {tier} — in every chat. ⚠️ Smaller than this chat\'s fill (~{used}); chats with long histories may be compacted.',
   contextPending: '{from} → {to} from the next request',
   contextUsed: '~{used} used',
-  contextMessages: '{n} messages',
   contextFailed: 'Could not change the context window',
   contextRefused:
     'Could not change the window: provider settings changed or are busy. Nothing was changed, try again',
@@ -491,7 +490,6 @@ const RU = {
     'Окно для {model}: {tier} — во всех чатах. ⚠️ Это меньше, чем занято в этом чате (~{used}); в чатах с большой историей DSH может её сжать.',
   contextPending: '{from} → {to} со следующего запроса',
   contextUsed: 'занято ~{used}',
-  contextMessages: '{n} сообщений',
   contextFailed: 'Не удалось изменить контекстное окно',
   contextRefused:
     'Не удалось изменить окно: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
@@ -1196,7 +1194,7 @@ export function resolvePreferredContextTier (tiers, preference) {
     }
     return typeof best.id === 'string' ? best.id : undefined
   }
-  const hit = normalized.find((row) => row.id === preference)
+  const hit = normalized.find((row) => typeof row.id === 'string' && row.id.toLowerCase() === pref)
   if (hit !== undefined) return hit.id
   let smallest = normalized[0]
   for (const row of normalized) {
@@ -1556,18 +1554,24 @@ export function renderSettings ({ facts, menuId, messages, offered = {}, context
  * @param options.messages - the sender's table.
  * @returns `{ text, markup, tiers }`.
  */
-export function renderContextTiersMenu ({ tiers, selected, fallbackId, menuId, messages, usedTokens, modelId }) {
+export function renderContextTiersMenu ({
+  tiers, selected, fallbackId, explicitTier, menuId, messages, usedTokens, modelId,
+}) {
   const list = normalizeContextTiers(tiers)
   const model = typeof modelId === 'string' && modelId !== '' ? modelId : messages.headerUnknown
   const lines = [messages.contextTitle.replace('{model}', model), '', messages.contextScope, '']
-  if (finiteTokens(usedTokens)) {
+  const anyTierBelowFill = finiteTokens(usedTokens) && list.some((tier) => {
+    const tierTokens = tier.tokens ?? tier.contextWindow
+    return finiteTokens(tierTokens) && tierTokens < usedTokens
+  })
+  if (anyTierBelowFill) {
     lines.push(messages.contextSmallWarn.replace('{used}', formatTokenCount(usedTokens)), '')
   }
   const rows = []
   if (typeof fallbackId === 'string' && fallbackId !== '') {
     const fbRow = list.find((row) => row.id === fallbackId)
     const fbLabel = tierLabelFromTokens(fbRow) ?? fallbackId
-    const defaultCurrent = selected === fallbackId
+    const defaultCurrent = explicitTier === undefined
     lines.splice(3, 0, `· ${messages.contextDefault.replace('{tier}', fbLabel)}${defaultCurrent ? ` · ${messages.current}` : ''}`, '')
     rows.push(button(
       `${messages.contextDefault.replace('{tier}', fbLabel)}${defaultCurrent ? ' ✓' : ''}`,
@@ -1578,7 +1582,7 @@ export function renderContextTiersMenu ({ tiers, selected, fallbackId, menuId, m
     const id = typeof tier.id === 'string' ? tier.id : ''
     if (id === '' && tier.default !== true) return
     const label = tierLabelFromTokens(tier) ?? id
-    const isCurrent = selected === id || (selected === undefined && tier.default === true)
+    const isCurrent = explicitTier === id
     const tierTokens = tier.tokens ?? tier.contextWindow
     const warn = finiteTokens(usedTokens) && finiteTokens(tierTokens) && tierTokens < usedTokens
     const prefix = warn ? '⚠️ ' : ''

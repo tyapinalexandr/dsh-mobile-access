@@ -1767,10 +1767,11 @@ export class TelegramBot {
       const saved = typeof merged?.context === 'string' && merged.context !== '' ? merged.context : undefined
       const preference = readContextFallback(pack.config)
       const fallback = resolvePreferredContextTier(tiers, preference)
-      const selected = saved !== undefined && tiers.some((candidate) => candidate.id === saved)
+      const explicit = saved !== undefined && tiers.some((candidate) => candidate.id === saved)
         ? saved
-        : fallback
-      return { offered: true, selected, fallback, tiers }
+        : undefined
+      const selected = explicit ?? fallback
+      return { offered: true, selected, explicit, fallback, tiers }
     } catch {
       return undefined
     }
@@ -2367,6 +2368,7 @@ export class TelegramBot {
       tiers: tier.tiers,
       selected: tier.selected,
       fallbackId: tier.fallback,
+      explicitTier: tier.explicit,
       menuId,
       messages,
       usedTokens: used,
