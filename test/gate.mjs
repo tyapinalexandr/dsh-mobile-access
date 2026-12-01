@@ -1763,6 +1763,7 @@ if (!SIGN_IN) assert.match(String(status.public.signInMessage), /MOBILE_ACCESS_G
   const premountOutbound = []
   const premountFetch = globalThis.fetch
   savedRefs.set(TOKEN_REF, TOKEN)
+  records.set('mobile-access/telegram-users', { kind: 'grant', payload: { version: 1, users: ['42'] } })
   globalThis.fetch = async (url, init) => {
     const target = String(url)
     const method = target.slice(target.lastIndexOf('/') + 1)
@@ -1782,9 +1783,10 @@ if (!SIGN_IN) assert.match(String(status.public.signInMessage), /MOBILE_ACCESS_G
     ctx.logger.warn = realWarn
     globalThis.fetch = premountFetch
     savedRefs.delete(TOKEN_REF)
+    records.delete('mobile-access/telegram-users')
   }
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /arrived before bot runtime mounted/)
+  assert.match(warnings[0], /mobile access: telegram bot:.*arrived before bot runtime mounted/)
   assert.match(String(premountOutbound.at(-1)?.body?.text ?? ''), /still loading|ещё загружается/i)
 
   // The internet gate lets this one path through, or Telegram would be redirected
@@ -2153,6 +2155,24 @@ async function pickerScenarios () {
   savedRefs.delete(REF)
 }
 
+// Cordis inject contexts are strict: an undeclared property read throws before
+// any handler runs. Plain objects in earlier gate blocks hid that behaviour.
+function cordisLikeInjectContext (shape) {
+  return new Proxy(shape, {
+    get (target, prop, receiver) {
+      if (typeof prop === 'symbol') return Reflect.get(target, prop, receiver)
+      if (Object.prototype.hasOwnProperty.call(target, prop)) return Reflect.get(target, prop, receiver)
+      throw new Error(`cannot get property "${String(prop)}" without inject`)
+    },
+    set (target, prop, value, receiver) {
+      if (typeof prop === 'symbol' || Object.prototype.hasOwnProperty.call(target, prop)) {
+        return Reflect.set(target, prop, value, receiver)
+      }
+      throw new Error(`cannot set property "${String(prop)}" without provide`)
+    },
+  })
+}
+
 // 16. The seam between the receiver and the bot behind it.
 //
 // Section 14 proved that a delivery is admitted, acknowledged and dropped while
@@ -2192,7 +2212,7 @@ async function pickerScenarios () {
     },
   })
   let disposeBot
-  const botCtx = {
+  const botCtx = cordisLikeInjectContext({
     credentials: ctx.credentials,
     sessionController: {
       async create () { controller.created += 1; return { sessionId: 'session-1' } },
@@ -2231,7 +2251,7 @@ async function pickerScenarios () {
       disposeBot = run()
       return () => {}
     },
-  }
+  })
 
   // The lifecycle tick registers a webhook as soon as a token is readable, and a
   // background `setWebhook` would land in the recorder below and in the
@@ -2298,6 +2318,26 @@ async function pickerScenarios () {
     assert.equal(published[0].body.language_code, undefined, 'the fallback list carries no language')
     assert.equal(published[1].body.language_code, 'ru')
     assert.equal(published[0].body.commands.length > 0, true, 'and it is not empty')
+
+    // Production must not read undeclared inject fields; /status and /settings must
+    // reach the bot with a Cordis-strict injected context.
+    outbound.length = 0
+    await deliver(message('/status'))
+    await settle()
+    assert.doesNotMatch(
+      sentTexts().join('\n'),
+      /Could not handle that|Не удалось обработать/,
+      '/status is not answered with the generic handle-failure line',
+    )
+    outbound.length = 0
+    await deliver(message('/settings'))
+    await settle()
+    assert.doesNotMatch(
+      sentTexts().join('\n'),
+      /Could not handle that|Не удалось обработать/,
+      '/settings is not answered with the generic handle-failure line',
+    )
+    outbound.length = 0
 
     // `/new` from the allowed owner reaches the Session controller, binds the
     // chat to the Session it created, and answers in Russian as the sender does.
@@ -2421,19 +2461,43 @@ async function pickerScenarios () {
       },
     })
 
-    // A thrown handler still answers the sender briefly, without leaking details.
-    botCtx.testBeforeHandle = () => {
+    // A thrown handler logs the error class on the same channel as the bot, and
+    // answers allowlisted private chats briefly without leaking details.
+    const { createTelegramBot } = await import('../bot-runtime.js')
+    const handleProto = Object.getPrototypeOf(createTelegramBot({
+      ctx: botCtx,
+      readToken: async () => TOKEN,
+      readUsers: async () => [String(CHAT)],
+      logger: ctx.logger,
+    }))
+    const realHandle = handleProto.handle
+    handleProto.handle = async function () {
       throw new Error(HANDLE_PROBE_MESSAGE)
     }
     outbound.length = 0
     warnings.length = 0
-    const failed = await deliver(message('/status'))
-    assert.equal(failed.status, 200)
-    await settle()
-    assert.match(warnings.join('\n'), /handle failed/)
-    assert.doesNotMatch(warnings.join('\n'), new RegExp(HANDLE_PROBE_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
-    assert.match(warnings.join('\n'), /error=Error/)
-    assert.match(sentTexts().join('\n'), /Could not handle that|Не удалось обработать/)
+    try {
+      const failed = await deliver(message('/status'))
+      assert.equal(failed.status, 200)
+      await settle()
+      assert.match(warnings.join('\n'), /mobile access: telegram bot:.*handle failed/)
+      assert.doesNotMatch(warnings.join('\n'), new RegExp(HANDLE_PROBE_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+      assert.match(warnings.join('\n'), /error=Error/)
+      assert.match(sentTexts().join('\n'), /Could not handle that|Не удалось обработать/)
+
+      outbound.length = 0
+      warnings.length = 0
+      await deliver(message('/status', { chatId: -100500, chatType: 'group' }))
+      await settle()
+      assert.equal(
+        sentTexts().some((line) => /Could not handle|Не удалось обработать/.test(line)),
+        false,
+        'handle failures stay silent in group chats',
+      )
+      assert.match(warnings.join('\n'), /handle failed/)
+    } finally {
+      handleProto.handle = realHandle
+    }
 
     // Unmounting clears the seam before it stops the bot: a delivery that arrives
     // afterwards is queued and the sender is told to wait.
@@ -2446,6 +2510,28 @@ async function pickerScenarios () {
     await settle()
     assert.equal(controller.created, 1, 'and nothing reaches the Session controller')
     assert.match(sentTexts().join('\n'), /still loading|ещё загружается/i)
+    assert.match(warnings.join('\n'), /mobile access: telegram bot:.*arrived before bot runtime mounted/)
+
+    outbound.length = 0
+    warnings.length = 0
+    await deliver(message('/new', { chatId: -100500, chatType: 'group' }))
+    await settle()
+    assert.equal(
+      sentTexts().some((line) => /still loading|ещё загружается|Could not handle|Не удалось обработать/.test(line)),
+      false,
+      'premount brief replies stay silent in group chats',
+    )
+    assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
+
+    outbound.length = 0
+    warnings.length = 0
+    await deliver(message('/new', { userId: 43 }))
+    await settle()
+    assert.equal(
+      sentTexts().some((line) => /still loading|ещё загружается|Could not handle|Не удалось обработать/.test(line)),
+      false,
+      'premount brief replies stay silent outside the allowlist',
+    )
     assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
   } finally {
     globalThis.fetch = realFetch

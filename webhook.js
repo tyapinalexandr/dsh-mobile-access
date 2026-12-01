@@ -163,6 +163,7 @@ export function readUpdate (update) {
       callbackId: typeof query.id === 'string' ? query.id : '',
       data: typeof query.data === 'string' ? query.data : '',
       chatId: chatId === undefined ? '' : String(chatId),
+      chatType: typeof query.message?.chat?.type === 'string' ? query.message.chat.type : '',
       messageId: query.message?.message_id,
       userId: String(query.from?.id ?? ''),
       locale: localeOf(query.from),

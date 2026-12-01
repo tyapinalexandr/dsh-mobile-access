@@ -1903,6 +1903,24 @@ function errorKind (cause) {
 }
 
 /**
+ * Write through the same logger line shape as the Telegram bot runtime.
+ *
+ * On DSH hosts the plugin `ctx.logger` and the bot’s own operational lines
+ * share this channel; plain `mobile access: Telegram …` lines did not show up in
+ * host logs during live runs.
+ *
+ * @param logger - host logger from `apply` or the injected bot context.
+ * @param message - single-line payload; never includes secrets or error text.
+ */
+function logTelegramBot (logger, message) {
+  try {
+    logger?.warn?.(`mobile access: telegram bot: ${message}`)
+  } catch {
+    // Best effort and must not break delivery handling.
+  }
+}
+
+/**
  * Install the tailnet and public publications, the sign-in, the entry document
  * and the Settings route.
  *
@@ -2766,6 +2784,16 @@ export async function apply (ctx) {
    */
   const briefWebhookReply = async (update, path) => {
     if (update.kind !== 'message' && update.kind !== 'callback') return
+    const chatType = update.chatType || ''
+    if (chatType !== 'private') {
+      logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} chat=${update.chatId} user=${update.userId} reason=not-private`)
+      return
+    }
+    const allowed = await readTelegramUsers(ctx.credentials).catch(() => [])
+    if (!isAllowedUser(update.userId, allowed)) {
+      logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} chat=${update.chatId} user=${update.userId} reason=not-allowlisted`)
+      return
+    }
     const state = await telegramState().catch(() => undefined)
     const token = state?.token
     if (token === undefined) return
@@ -2802,12 +2830,6 @@ export async function apply (ctx) {
       ctx: botCtx,
       readToken: async () => (await telegramState()).token,
       readUsers: () => readTelegramUsers(ctx.credentials),
-      beforeHandle: () => {
-        const hook = botCtx.testBeforeHandle
-        if (typeof hook !== 'function') return
-        botCtx.testBeforeHandle = undefined
-        hook()
-      },
       // Read on every prompt and every finished turn, so a switch flipped in
       // Settings takes effect without a restart. Never rejects: an unreadable
       // setting leaves the bot quiet rather than costing an answer.
@@ -2880,22 +2902,14 @@ export async function apply (ctx) {
     if (update_.kind === 'ignored') return
     const runtime = botRuntime
     if (runtime === undefined) {
-      try {
-        ctx.logger.warn(`mobile access: Telegram update ${update_.kind} chat=${update_.chatId} user=${update_.userId} arrived before bot runtime mounted`)
-      } catch {
-        // Logging is best effort and must not break the receiver.
-      }
+      logTelegramBot(ctx.logger, `Telegram update ${update_.kind} chat=${update_.chatId} user=${update_.userId} arrived before bot runtime mounted`)
       await briefWebhookReply(update_, 'premount')
       return
     }
     try {
       await runtime.handle(update_)
     } catch (cause) {
-      try {
-        ctx.logger.warn(`mobile access: Telegram update handle failed path=handle chat=${update_.chatId} user=${update_.userId} error=${errorKind(cause)}`)
-      } catch {
-        // Logging is best effort.
-      }
+      runtime.warn(`Telegram update handle failed path=handle chat=${update_.chatId} user=${update_.userId} error=${errorKind(cause)}`)
       await briefWebhookReply(update_, 'handle')
     }
   }
