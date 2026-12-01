@@ -60,6 +60,9 @@ import {
   formatContextStatusLine,
   formatTokenCount,
   tierLabelFromTokens,
+  normalizeContextTiers,
+  resolvePreferredContextTier,
+  contextPressureUsed,
   shortPath,
   shortTitle,
   turnEndNote,
@@ -1637,9 +1640,6 @@ export class TelegramBot {
       contextTierLabel = formatTokenCount(contextWindow)
     }
     const pressure = values?.contextPressure
-    const messageCount = typeof pressure?.messages === 'number'
-      ? pressure.messages
-      : (typeof values?.messageCount === 'number' ? values.messageCount : undefined)
     let selectedTokens
     if (contextTier?.selected !== undefined && Array.isArray(contextTier.tiers)) {
       const row = contextTier.tiers.find((candidate) => candidate?.id === contextTier.selected)
@@ -1651,7 +1651,6 @@ export class TelegramBot {
       selectedTokens,
       measured: isTokenCount(pressure?.contextWindow) ? pressure.contextWindow : contextWindow,
       used: pressure,
-      messages: messageCount,
     }, messages)
     const facts = {
       session,
@@ -1757,7 +1756,8 @@ export class TelegramBot {
       const catalog = Array.isArray(pack.config?.liveCatalog) ? pack.config.liveCatalog : undefined
       if (catalog === undefined) return undefined
       const row = catalog.find((candidate) => candidate?.id === selection.model)
-      const tiers = Array.isArray(row?.contextTiers) ? row.contextTiers : []
+      const rawTiers = Array.isArray(row?.contextTiers) ? row.contextTiers : []
+      const tiers = normalizeContextTiers(rawTiers)
       if (tiers.length === 0) return { offered: false }
       const baseRoot = pack.baseRoot
       const userRoot = pack.userRoot
@@ -1765,9 +1765,12 @@ export class TelegramBot {
       const baseOptions = baseRoot !== null && typeof baseRoot === 'object' ? baseRoot.modelOptions : undefined
       const merged = mergedModelLayer(userOptions, baseOptions, selection.model)
       const saved = typeof merged?.context === 'string' && merged.context !== '' ? merged.context : undefined
-      const fallback = readContextFallback(pack.config)
-      const selected = saved ?? fallback
-      return { offered: true, selected, tiers }
+      const preference = readContextFallback(pack.config)
+      const fallback = resolvePreferredContextTier(tiers, preference)
+      const selected = saved !== undefined && tiers.some((candidate) => candidate.id === saved)
+        ? saved
+        : fallback
+      return { offered: true, selected, fallback, tiers }
     } catch {
       return undefined
     }
@@ -2313,6 +2316,11 @@ export class TelegramBot {
       await this.answerCall(update.callbackId, messages.menuStale)
       return
     }
+    const boundSettings = this.bindings.get(update.chatId)
+    if (menu.sessionId !== undefined && menu.sessionId !== boundSettings) {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
     await this.answerCall(update.callbackId, undefined)
     if (action === 'a') {
       await this.showAccess(update.chatId, messages)
@@ -2347,16 +2355,18 @@ export class TelegramBot {
       return
     }
     const values = await this.projectionValues(sessionId)
-    const used = values?.contextPressure?.usedTokens ?? values?.contextPressure?.used
+    const used = contextPressureUsed(values?.contextPressure)
     const menuId = this.menus.put(chatId, {
       kind: 'context-tiers',
       sessionId,
       selection: model,
       tiers: tier.tiers,
+      fallbackId: tier.fallback,
     })
     const view = renderContextTiersMenu({
       tiers: tier.tiers,
       selected: tier.selected,
+      fallbackId: tier.fallback,
       menuId,
       messages,
       usedTokens: used,
@@ -2396,6 +2406,13 @@ export class TelegramBot {
     await this.deliver(chatId, view.text, view.markup, options.edit)
   }
 
+  /** Claim the per-chat settings busy flag; returns false when already taken. */
+  claimSettingsBusy (busyKey) {
+    if (this.settingsBusy.has(busyKey)) return false
+    this.settingsBusy.add(busyKey)
+    return true
+  }
+
   /** Write one context tier for the model in the context-tier menu. */
   async pickContextTier (callbackId, update, menuId, index, messages) {
     if (index === 'nav') {
@@ -2404,7 +2421,7 @@ export class TelegramBot {
       return
     }
     const busyKey = `${update.chatId}:k`
-    if (this.settingsBusy.has(busyKey)) {
+    if (!this.claimSettingsBusy(busyKey)) {
       await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
@@ -2425,18 +2442,31 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    const tier = menu.tiers[Number(index)]
+    let tier
+    let tierId
+    if (index === 'd') {
+      const fallbackId = typeof menu.fallbackId === 'string' ? menu.fallbackId : undefined
+      if (fallbackId === undefined) {
+        await this.answerCall(callbackId, messages.menuStale)
+        return
+      }
+      tier = menu.tiers.find((row) => row.id === fallbackId) ?? { id: fallbackId }
+      tierId = null
+    } else {
+      tier = menu.tiers[Number(index)]
+      tierId = tier?.default === true
+        ? null
+        : (typeof tier?.id === 'string' && tier.id !== '' ? tier.id : null)
+      if (tier === undefined || (tier.default !== true && typeof tier.id !== 'string')) {
+        await this.answerCall(callbackId, messages.menuStale)
+        return
+      }
+    }
     const selection = menu.selection
-    if (tier === undefined || selection === undefined) {
+    if (selection === undefined) {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    const tierId = tier.default === true ? null : (typeof tier.id === 'string' && tier.id !== '' ? tier.id : null)
-    if (tier.default !== true && typeof tier.id !== 'string') {
-      await this.answerCall(callbackId, messages.menuStale)
-      return
-    }
-    this.settingsBusy.add(busyKey)
     try {
       const outcome = await this.setContextTier(selection, tierId, messages)
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
@@ -2445,7 +2475,7 @@ export class TelegramBot {
         ? (tierLabelFromTokens(tier) ?? messages.headerDefault)
         : (tierTokens(menu.tiers, tierId) ?? tierId)
       const values = bound === undefined ? undefined : await this.projectionValues(bound)
-      const used = values?.contextPressure?.usedTokens ?? values?.contextPressure?.used
+      const used = contextPressureUsed(values?.contextPressure)
       const tierTokensCount = tier.tokens ?? tier.contextWindow
       const small = isTokenCount(used) && isTokenCount(tierTokensCount) && tierTokensCount < used
       const modelName = typeof selection?.model === 'string' ? selection.model : messages.headerUnknown
@@ -2466,12 +2496,21 @@ export class TelegramBot {
   /** Apply one agent preset to the bound chat. */
   async pickAgentPreset (callbackId, update, menuId, index, messages) {
     const busyKey = `${update.chatId}:e`
-    if (this.settingsBusy.has(busyKey)) {
+    if (!this.claimSettingsBusy(busyKey)) {
       await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
     const menu = this.menus.get(menuId, update.chatId)
-    const preset = menu?.kind === 'agent-presets' ? menu.presets[Number(index)] : undefined
+    if (menu?.kind !== 'agent-presets') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const boundPreset = this.bindings.get(update.chatId)
+    if (menu.sessionId !== undefined && menu.sessionId !== boundPreset) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const preset = menu.presets[Number(index)]
     if (preset === undefined || typeof preset.id !== 'string') {
       await this.answerCall(callbackId, messages.menuStale)
       return
@@ -2484,7 +2523,6 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    this.settingsBusy.add(busyKey)
     try {
       const outcome = await this.applyAgentPreset(update.chatId, preset.id, messages, { started: menu.started === true })
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
@@ -2503,7 +2541,7 @@ export class TelegramBot {
       return
     }
     const busyKey = `${update.chatId}:t`
-    if (this.settingsBusy.has(busyKey)) {
+    if (!this.claimSettingsBusy(busyKey)) {
       await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
@@ -2512,8 +2550,12 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
+    const boundTeam = this.bindings.get(update.chatId)
+    if (menu.sessionId !== undefined && menu.sessionId !== boundTeam) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
     const wanted = index === '1'
-    this.settingsBusy.add(busyKey)
     try {
       const outcome = await this.setTeamEnabled(update.chatId, wanted, messages)
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
@@ -2574,6 +2616,7 @@ export class TelegramBot {
         ? { op: 'unset', path: modelOptionsPath }
         : { op: 'set', path: modelOptionsPath, value: sparse }
       await settings.mutate(entry.settingsNs, [op], row.revision)
+      this.headerWindows.delete(`${selection.provider}\u0000${selection.model}`)
       const after = settings.describe({ redactSecrets: true })
       const afterRow = (Array.isArray(after) ? after : []).find((candidate) => candidate?.ns === entry.settingsNs)
       const merged = pathOf(afterRow?.value, entry.settingsPath)
@@ -2581,15 +2624,15 @@ export class TelegramBot {
       const entryOpts = mergedOptions !== null && typeof mergedOptions === 'object'
         ? mergedOptions[selection.model]
         : undefined
+      const tierState = this.contextTierOf(selection)
+      const fallbackId = tierState?.fallback
       const actual = entryOpts !== null && typeof entryOpts === 'object' && typeof entryOpts.context === 'string'
         ? entryOpts.context
-        : readContextFallback(merged)
+        : fallbackId
       if (wanted !== null && actual !== wanted) {
         const label = tierTokens(this.contextTierOf(selection)?.tiers, actual) ?? actual
         return { ok: false, text: `${messages.contextUnchanged}: ${label}` }
       }
-      const key = `${selection.provider}\u0000${selection.model}`
-      this.headerWindows.delete(key)
       return { ok: true }
     }
     try {
@@ -2631,27 +2674,16 @@ export class TelegramBot {
     }
     const blankAtPress = summary?.blank === true
     const mode = agentPresetDisplayName(presetId, messages)
-    let workspaceId = typeof summary?.workspaceId === 'string' && summary.workspaceId !== ''
-      ? summary.workspaceId
-      : this.workspaceForBoundSession(sessionId)
-    const cwd = typeof summary?.cwd === 'string' && summary.cwd !== '' ? summary.cwd : undefined
-    if (workspaceId === undefined && cwd === undefined && blankAtPress !== true) {
+    const workspaceId = this.workspaceForBoundSession(sessionId)
+    const cwd = workspaceId === undefined && typeof summary?.cwd === 'string' && summary.cwd !== ''
+      ? summary.cwd
+      : undefined
+    if (workspaceId === undefined && cwd === undefined) {
       return { ok: false, text: messages.presetNoPlace }
     }
-    try {
-      const state = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(READ_TIMEOUT_MS))
-      if (state?.running === true) {
-        return {
-          ok: false,
-          text: messages.presetNotApplied
-            .replace('{mode}', mode)
-            .replace('{actual}', messages.statusRunning.replace(/\.$/, '')),
-        }
-      }
-    } catch { /* cold or unreadable */ }
     const createRequest = { agentPreset: presetId }
     if (workspaceId !== undefined) createRequest.workspaceId = workspaceId
-    if (cwd !== undefined) createRequest.cwd = cwd
+    else if (cwd !== undefined) createRequest.cwd = cwd
     if (blankAtPress === true) createRequest.sessionId = sessionId
     let created
     try {
@@ -2713,32 +2745,28 @@ export class TelegramBot {
       return { ok: false, text: messages.teamFailed }
     }
     let found
+    const signal = AbortSignal.timeout(READ_TIMEOUT_MS)
     try {
       if (typeof this.ctx.sessionController?.resolveAgent === 'function') {
-        found = await this.ctx.sessionController.resolveAgent(
-          { sessionId },
-          AbortSignal.timeout(READ_TIMEOUT_MS),
-        )
+        found = await this.ctx.sessionController.resolveAgent(sessionId, signal)
       } else {
         const resolver = this.lookup('resolveAgent')
         if (typeof resolver?.resolveAgent === 'function') {
-          found = await Promise.resolve(resolver.resolveAgent({ sessionId }))
+          found = await Promise.resolve(resolver.resolveAgent(sessionId))
         }
       }
     } catch (cause) {
       return { ok: false, text: `${messages.teamFailed}: ${firstLine(cause)}` }
     }
-    const agentId = typeof found === 'string'
-      ? found
-      : (typeof found?.agent === 'string' ? found.agent : undefined)
     if (found !== null && typeof found === 'object' && 'error' in found) {
       return { ok: false, text: `${messages.teamFailed}: ${firstLine(found.error)}` }
     }
-    if (typeof agentId !== 'string' || agentId === '') {
+    const agent = found !== null && typeof found === 'object' ? found.agent : undefined
+    if (agent === undefined || agent === null) {
       return { ok: false, text: messages.teamFailed }
     }
     try {
-      await Promise.resolve(teams.setEnabled(agentId, on === true))
+      await Promise.resolve(teams.setEnabled(agent, on === true))
       return { ok: true }
     } catch (cause) {
       return { ok: false, text: `${messages.teamFailed}: ${firstLine(cause)}` }

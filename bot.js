@@ -1137,16 +1137,87 @@ function finiteTokens (value) {
  * @param tiers - raw catalog tiers.
  * @returns normalized tier rows.
  */
+/**
+ * Token count for a provider context tier id such as `200k` or `1m`.
+ *
+ * @param id - tier id.
+ * @returns tokens, or undefined when unknown.
+ */
+export function contextTierIdToTokens (id) {
+  if (typeof id !== 'string' || id === '') return undefined
+  const match = /^(\d+(?:\.\d+)?)([km])?$/i.exec(id)
+  if (match === null) return undefined
+  let amount = Number(match[1])
+  if (!Number.isFinite(amount)) return undefined
+  const suffix = match[2]?.toLowerCase()
+  if (suffix === 'k') amount *= 1000
+  else if (suffix === 'm') amount *= 1_000_000
+  return Math.round(amount)
+}
+
 export function normalizeContextTiers (tiers) {
   const list = Array.isArray(tiers) ? tiers : []
   const out = []
   for (const tier of list) {
+    if (typeof tier === 'string' && tier !== '') {
+      const tokens = contextTierIdToTokens(tier)
+      out.push({
+        id: tier,
+        ...(tokens !== undefined ? { tokens } : {}),
+        label: tier,
+      })
+      continue
+    }
     if (tier === null || typeof tier !== 'object') continue
     const id = typeof tier.id === 'string' ? tier.id : ''
     if (id === '' && tier.default !== true) continue
     out.push(tier)
   }
   return out
+}
+
+/**
+ * Pick the tier the provider would use for one preference (`max`, an id, or unknown).
+ *
+ * @param tiers - raw or normalized catalog tiers.
+ * @param preference - config or environment preference.
+ * @returns tier id, or undefined when the catalog is empty.
+ */
+export function resolvePreferredContextTier (tiers, preference) {
+  const normalized = normalizeContextTiers(tiers)
+  if (normalized.length === 0) return undefined
+  const pref = typeof preference === 'string' && preference !== '' ? preference.toLowerCase() : 'max'
+  if (pref === 'max') {
+    let best = normalized[0]
+    for (const row of normalized) {
+      const rowTok = row.tokens ?? 0
+      const bestTok = best.tokens ?? 0
+      if (rowTok > bestTok) best = row
+    }
+    return typeof best.id === 'string' ? best.id : undefined
+  }
+  const hit = normalized.find((row) => row.id === preference)
+  if (hit !== undefined) return hit.id
+  let smallest = normalized[0]
+  for (const row of normalized) {
+    const rowTok = row.tokens ?? Number.POSITIVE_INFINITY
+    const smallTok = smallest.tokens ?? Number.POSITIVE_INFINITY
+    if (rowTok < smallTok) smallest = row
+  }
+  return typeof smallest.id === 'string' ? smallest.id : undefined
+}
+
+/**
+ * Fill level from DSH `contextPressure` (alpha.2 projection).
+ *
+ * @param pressure - `values.contextPressure`.
+ * @returns token count, or undefined.
+ */
+export function contextPressureUsed (pressure) {
+  if (pressure === null || typeof pressure !== 'object') return undefined
+  const raw = pressure.projectedTokens ?? pressure.pressureTokens
+    ?? pressure.usedTokens ?? pressure.used
+  return finiteTokens(raw) ? raw : undefined
 }
 
 /**
@@ -1193,11 +1264,9 @@ export function formatContextStatusLine (
   } else if (measLabel !== undefined) {
     parts.push(measLabel)
   }
-  let usedTok
-  if (used !== null && typeof used === 'object') {
-    usedTok = used.usedTokens ?? used.used
-    if (!finiteTokens(usedTok)) usedTok = undefined
-  }
+  const usedTok = used !== null && typeof used === 'object'
+    ? contextPressureUsed(used)
+    : (finiteTokens(used) ? used : undefined)
   if (finiteTokens(usedTok)) {
   const usedLabel = formatTokenCount(usedTok)
   const usedPart = messages.contextUsed.replace('{used}', usedLabel)
@@ -1210,9 +1279,6 @@ export function formatContextStatusLine (
       const pct = (usedTok / cap) * 100
       if (Number.isFinite(pct)) parts.push(`(${Math.round(pct)}%)`)
     }
-  }
-  if (typeof messageCount === 'number' && messageCount > 0) {
-    parts.push(messages.contextMessages.replace('{n}', String(messageCount)))
   }
   return parts.length > 0 ? parts.join(' · ') : messages.headerUnknown
 }
@@ -1491,7 +1557,7 @@ export function renderSettings ({ facts, menuId, messages, offered = {}, context
  * @param options.messages - the sender's table.
  * @returns `{ text, markup, tiers }`.
  */
-export function renderContextTiersMenu ({ tiers, selected, menuId, messages, usedTokens, modelId }) {
+export function renderContextTiersMenu ({ tiers, selected, fallbackId, menuId, messages, usedTokens, modelId }) {
   const list = normalizeContextTiers(tiers)
   const model = typeof modelId === 'string' && modelId !== '' ? modelId : messages.headerUnknown
   const lines = [messages.contextTitle.replace('{model}', model), '', messages.contextScope, '']
@@ -1499,6 +1565,16 @@ export function renderContextTiersMenu ({ tiers, selected, menuId, messages, use
     lines.push(messages.contextSmallWarn.replace('{used}', formatTokenCount(usedTokens)), '')
   }
   const rows = []
+  if (typeof fallbackId === 'string' && fallbackId !== '') {
+    const fbRow = list.find((row) => row.id === fallbackId)
+    const fbLabel = tierLabelFromTokens(fbRow) ?? fallbackId
+    const defaultCurrent = selected === fallbackId
+    lines.splice(3, 0, `· ${messages.contextDefault.replace('{tier}', fbLabel)}${defaultCurrent ? ` · ${messages.current}` : ''}`, '')
+    rows.push(button(
+      `${messages.contextDefault.replace('{tier}', fbLabel)}${defaultCurrent ? ' ✓' : ''}`,
+      `k:${menuId}:d`,
+    ))
+  }
   list.forEach((tier, index) => {
     const id = typeof tier.id === 'string' ? tier.id : ''
     if (id === '' && tier.default !== true) return
