@@ -26,16 +26,23 @@ export const CORDIS_CTX_MIXIN_METHODS = [
 
 const mixinSet = new Set(CORDIS_CTX_MIXIN_METHODS)
 
+/**
+ * Cordis installs each mixin name as a callable on ctx
+ * (`vendor/cordis/src/reflect.ts:255-258`); tests use the same default.
+ *
+ * @param prop - mixin method name.
+ * @returns a noop function when the shape does not override it.
+ */
 function defaultMixin (prop) {
   if (prop === 'get') return () => undefined
-  if (prop === 'on') return () => () => {}
+  if (prop === 'on' || prop === 'once') return () => () => {}
   if (prop === 'effect') {
     return (run) => {
       const result = run()
       return typeof result === 'function' ? result : () => {}
     }
   }
-  return undefined
+  return () => undefined
 }
 
 /**
@@ -59,20 +66,11 @@ export function cordisLikeInjectContext (shape) {
     set (target, prop, value, receiver) {
       if (typeof prop === 'symbol') return Reflect.set(target, prop, value, receiver)
       const name = String(prop)
-      if (
-        Object.prototype.hasOwnProperty.call(target, prop)
-        || mixinSet.has(name)
-      ) {
-        return Reflect.set(target, prop, value, receiver)
+      // Service writes go through `provide` in Cordis (`vendor/cordis/src/reflect.ts:210+`).
+      if (!mixinSet.has(name)) {
+        throw new Error(`cannot set property "${name}" without provide`)
       }
-      throw new Error(`cannot set property "${name}" without provide`)
+      return Reflect.set(target, prop, value, receiver)
     },
   })
-}
-
-/**
- * @param shape - plain ctx record before the bot is constructed.
- */
-export function cordisLikeBotContext (shape) {
-  return cordisLikeInjectContext(shape)
 }

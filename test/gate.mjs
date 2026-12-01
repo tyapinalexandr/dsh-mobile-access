@@ -2261,9 +2261,20 @@ async function pickerScenarios () {
     })
   }
 
+  const LOG_HYGIENE_CMD = 'GATE_LOG_HYGIENE_CMD_X9Z'
   const warnings = []
+  const allLoggerLines = []
   const realWarn = ctx.logger.warn
-  ctx.logger.warn = (line) => warnings.push(String(line))
+  const realInfo = ctx.logger.info
+  const realError = ctx.logger.error
+  const recordLoggerLine = (line) => { allLoggerLines.push(String(line)) }
+  ctx.logger.warn = (line) => {
+    const text = String(line)
+    recordLoggerLine(text)
+    warnings.push(text)
+  }
+  ctx.logger.info = (line) => { recordLoggerLine(line); realInfo(line) }
+  ctx.logger.error = (line) => { recordLoggerLine(line); realError(line) }
 
   // One delivery, shaped as Telegram sends it: a live body stream and the secret
   // header the route admits.
@@ -2510,9 +2521,7 @@ async function pickerScenarios () {
     // is told to wait (nothing is queued for later replay).
     //
     // Brief-reply and premount log asserts below hit the same `ctx.logger` the bot
-    // receives from `index.js:2844`: `logTelegramBot` and `runtime.warn`
-    // (`bot-runtime.js:3862`) differ only in message prefix (`mobile access: telegram bot:`
-    // vs legacy `mobile access: Telegram …` on the same object).
+    // receives from `index.js:2844` (`logTelegramBot` and `runtime.warn`, `bot-runtime.js:3862`).
     assert.equal(typeof disposeBot, 'function', 'the runtime hands back a disposer')
     disposeBot()
     outbound.length = 0
@@ -2523,6 +2532,76 @@ async function pickerScenarios () {
     assert.equal(controller.created, 1, 'and nothing reaches the Session controller')
     assert.match(sentTexts().join('\n'), /still loading|ещё загружается/i)
     assert.match(warnings.join('\n'), /mobile access: telegram bot:.*arrived before bot runtime mounted/)
+
+    outbound.length = 0
+    warnings.length = 0
+    await deliver({
+      update_id: (counter += 1),
+      callback_query: {
+        id: 'cb-premount-private',
+        data: 'k:0',
+        from: from(CHAT, 'ru'),
+        message: { message_id: counter, chat: { id: CHAT, type: 'private' } },
+      },
+    })
+    await settle()
+    assert.equal(
+      outbound.some((call) => (
+        call.method === 'answerCallbackQuery'
+        && /still loading|ещё загружается/i.test(String(call.body?.text ?? ''))
+      )),
+      true,
+      'cb-premount-private: premount brief callback answers allowlisted private chats',
+    )
+    assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
+
+    const briefLoadingText = (call) => {
+      const text = String(call.body?.text ?? '')
+      return /still loading|ещё загружается|Could not handle|Не удалось обработать/i.test(text)
+    }
+
+    const realReadRecord = ctx.credentials.readRecord
+    outbound.length = 0
+    warnings.length = 0
+    ctx.credentials.readRecord = async (key) => {
+      if (key === 'mobile-access/telegram-users') throw new Error('grant store cold')
+      return realReadRecord(key)
+    }
+    try {
+      await deliver(message('/status'))
+      await settle()
+      assert.equal(
+        outbound.some((call) => call.method === 'sendMessage' && briefLoadingText(call)),
+        false,
+        'grant-store-cold: allowlisted owner gets no reply when the allowlist is unreadable',
+      )
+      assert.match(warnings.join('\n'), /allowlist unreadable/)
+      outbound.length = 0
+      warnings.length = 0
+      await deliver(message('/status', { userId: 43 }))
+      await settle()
+      assert.equal(
+        outbound.some((call) => call.method === 'sendMessage' && briefLoadingText(call)),
+        false,
+        'grant-store-cold-stranger: stranger gets no reply when the allowlist is unreadable',
+      )
+      assert.match(warnings.join('\n'), /allowlist unreadable/)
+    } finally {
+      ctx.credentials.readRecord = realReadRecord
+    }
+
+    outbound.length = 0
+    warnings.length = 0
+    savedRefs.delete(REF)
+    await deliver(message('/status'))
+    await settle()
+    assert.equal(
+      outbound.some((call) => call.method === 'sendMessage' && briefLoadingText(call)),
+      false,
+      'premount-no-token: no reply when the bot token is not configured',
+    )
+    assert.match(warnings.join('\n'), /reason=no-token/)
+    savedRefs.set(REF, TOKEN)
 
     outbound.length = 0
     warnings.length = 0
@@ -2570,9 +2649,124 @@ async function pickerScenarios () {
       'premount brief replies stay silent outside the allowlist',
     )
     assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
+
+    // Lifecycle probes for log lines the webhook receiver does not hit on its own:
+    // settleMenu runs from the Settings save handler even while the web port is
+    // parked for this block.
+    process.env.MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE = 'https://hook.example'
+    const TELEGRAM_BOT_ME = { id: 424242, is_bot: true, first_name: 'Mobile', username: 'mobile_access_bot' }
+    const botApiOk = (result) => ({ ok: true, result })
+    const botApiFail = (description) => ({ ok: false, description })
+    const botApiReplies = []
+    const fetchWithBotApi = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      const target = String(url)
+      if (target.includes('api.telegram.org')) {
+        const reply = botApiReplies.shift()
+        if (reply === undefined) throw new Error(`unexpected Bot API call: ${target}`)
+        return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return fetchWithBotApi(url, init)
+    }
+    try {
+      botApiReplies.push(botApiOk(TELEGRAM_BOT_ME), botApiOk(true), botApiFail('gate-menu-button-refused'))
+      const menuArrangement = await (await telegramRoute.fetch(telegramRequest({ action: 'save', token: TOKEN }))).json()
+      assert.equal(menuArrangement.ok, true, 'telegram-log-hygiene: menu-button probe save succeeds')
+      const menuRefusedLine = allLoggerLines.find((line) => (
+        /refused the command menu button:/.test(line) && !/in one chat/.test(line)
+      ))
+      assert.ok(menuRefusedLine, 'telegram-log-hygiene: command menu button refused logged (index.js:2666)')
+      assert.match(menuRefusedLine, /^mobile access: telegram bot:/, 'telegram-log-hygiene: inherited menu button refused uses new prefix (index.js:2666)')
+
+      const readRecordSettle = ctx.credentials.readRecord
+      ctx.credentials.readRecord = async (key) => {
+        if (key === 'mobile-access/telegram-users') throw new Error('settle-allowlist-probe')
+        return readRecordSettle(key)
+      }
+      botApiReplies.push(botApiOk(TELEGRAM_BOT_ME))
+      const allowlistArrangement = await (await telegramRoute.fetch(telegramRequest({ action: 'save', token: TOKEN }))).json()
+      assert.equal(allowlistArrangement.ok, true, 'telegram-log-hygiene: settleMenu allowlist probe save succeeds')
+      ctx.credentials.readRecord = readRecordSettle
+      const allowlistLine = allLoggerLines.find((line) => /could not read the allowed Telegram accounts/i.test(line))
+      assert.ok(allowlistLine, 'telegram-log-hygiene: settleMenu allowlist read failed logged (index.js:2654)')
+      assert.match(allowlistLine, /^mobile access: telegram bot:/, 'telegram-log-hygiene: settleMenu allowlist line uses new prefix (index.js:2654)')
+    } finally {
+      globalThis.fetch = fetchWithBotApi
+      delete process.env.MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE
+    }
+
+    outbound.length = 0
+    await deliver(message(LOG_HYGIENE_CMD))
+    await settle()
+
+    const signInitDataHygiene = (token, fields, authDate = Math.floor(Date.now() / 1000)) => {
+      const all = { ...fields, auth_date: String(authDate) }
+      const dataCheckString = Object.keys(all).sort().map((key) => `${key}=${all[key]}`).join('\n')
+      const key = createHmac('sha256', 'WebAppData').update(token).digest()
+      const hash = createHmac('sha256', key).update(dataCheckString).digest('hex')
+      return new URLSearchParams({ ...all, hash }).toString()
+    }
+    const checkMiniHygiene = async (initData) => {
+      const stream = (async function * () { yield Buffer.from(initData, 'utf8') })()
+      const response = makeResponse()
+      await miniAppCheckRoute.handler({
+        method: 'POST',
+        headers: { 'content-type': 'text/plain' },
+        [Symbol.asyncIterator]: () => stream,
+      }, response)
+      return response
+    }
+    savedRefs.set(REF, TOKEN)
+    await checkMiniHygiene(signInitDataHygiene('999:other', { user: JSON.stringify({ id: 42 }) }))
+    const readRecordMenu = ctx.credentials.readRecord
+    ctx.credentials.readRecord = async (key) => {
+      if (key === 'mobile-access/telegram-users') throw new Error('miniapp-allowlist-probe')
+      return readRecordMenu(key)
+    }
+    await checkMiniHygiene(signInitDataHygiene(TOKEN, { user: JSON.stringify({ id: 42 }) }))
+    ctx.credentials.readRecord = readRecordMenu
+
+    const isTelegramBotPluginLog = (line) => (
+      !/^mobile access: serving /i.test(line) && /telegram/i.test(line)
+    )
+    const telegramBotLogLines = allLoggerLines.filter(isTelegramBotPluginLog)
+    const blob = allLoggerLines.join('\n')
+    const cmdMarkerRe = new RegExp(LOG_HYGIENE_CMD.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    const probeRe = new RegExp(HANDLE_PROBE_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    assert.ok(telegramBotLogLines.length > 0, 'telegram-log-hygiene: telegram bot paths logged during §16')
+    for (const line of telegramBotLogLines) {
+      assert.doesNotMatch(line, /^mobile access: Telegram /, `telegram-log-hygiene: legacy prefix on bot path: ${line.slice(0, 100)}`)
+      assert.match(line, /^mobile access: telegram bot:/, `telegram-log-hygiene: new prefix on bot path: ${line.slice(0, 100)}`)
+    }
+    assert.doesNotMatch(blob, /^mobile access: Telegram /m, 'telegram-log-hygiene-C24: no legacy Telegram prefix in any logger line')
+    assert.doesNotMatch(blob, /chat=\S|user=\S/, 'telegram-log-hygiene: no chat or user ids in logs')
+    assert.doesNotMatch(blob, /(?:^|\s)token=/i, 'telegram-log-hygiene-C12: no token= in logs')
+    assert.doesNotMatch(blob, /\d{6,}:[A-Za-z0-9_-]{10,}/, 'telegram-log-hygiene-C12: no bot-token-shaped value in logs')
+    assert.equal(blob.includes(TOKEN), false, 'telegram-log-hygiene-C12: no configured test token in logs')
+    assert.doesNotMatch(blob, probeRe, 'telegram-log-hygiene: no raw handle-probe error text in logs')
+    assert.doesNotMatch(blob, cmdMarkerRe, 'telegram-log-hygiene-C6: no distinctive user command text in logs')
+    assert.doesNotMatch(blob, /\/status\b/, 'telegram-log-hygiene-C6: no /status echoed in logs')
+    assert.doesNotMatch(blob, /\b42\b/, 'telegram-log-hygiene: no numeric chat id in logs')
+    assert.ok(
+      allLoggerLines.some((line) => /brief webhook reply skipped path=premount reason=no-token/.test(line)),
+      'telegram-log-hygiene: no-token premount path logged (index.js:2810)',
+    )
+    assert.ok(
+      allLoggerLines.some((line) => /Mini App launch refused reason=/.test(line)),
+      'telegram-log-hygiene: Mini App launch refused logged (index.js:3948)',
+    )
+    const miniAllowlistLine = allLoggerLines.find((line) => /Mini App allowlist unreadable:/.test(line))
+    assert.ok(miniAllowlistLine, 'telegram-log-hygiene: Mini App allowlist unreadable logged (index.js:3960)')
+    assert.match(
+      miniAllowlistLine,
+      /^mobile access: telegram bot: Mini App allowlist unreadable:/,
+      'telegram-log-hygiene: Mini App allowlist unreadable exact line (index.js:3960)',
+    )
   } finally {
     globalThis.fetch = realFetch
     ctx.logger.warn = realWarn
+    ctx.logger.info = realInfo
+    ctx.logger.error = realError
     ctx.webServer.port = parkedPort
     optionalServices.delete('workspaceRegistry')
     savedRefs.delete(REF)

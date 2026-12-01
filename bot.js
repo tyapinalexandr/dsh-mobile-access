@@ -1568,13 +1568,12 @@ export function renderSettings ({ facts, menuId, messages, offered = {}, context
   lines.push('', messages.settingsScopeNote)
   const rows = []
   rows.push(button(messages.settingsModelButton, `s:${menuId}:m`))
-  if (offered.context === true) {
+  if (offered.context === true && typeof contextMenuId === 'string' && contextMenuId !== '') {
     const tier = typeof facts?.contextTierLabel === 'string' && facts.contextTierLabel !== ''
       ? facts.contextTierLabel
       : messages.headerUnknown
     const label = messages.contextButton.replace('{tier}', tier)
-    const target = typeof contextMenuId === 'string' && contextMenuId !== '' ? contextMenuId : menuId
-    rows.push(button(label, `k:${target}:nav`))
+    rows.push(button(label, `k:${contextMenuId}:nav`))
   }
   if (offered.agentPreset === true) {
     const mode = typeof facts?.agentPreset === 'string' && facts.agentPreset !== ''
@@ -2072,6 +2071,24 @@ export class MenuStore {
     const value = this.get(id, chatId)
     if (value !== undefined) this.byId.delete(id)
     return value
+  }
+
+  /**
+   * `offered` from the newest live settings menu in one chat.
+   *
+   * @param chatId - chat being edited in place.
+   * @returns the flags stored with that message, or undefined.
+   */
+  latestSettingsOffered (chatId) {
+    let best
+    const at = this.now()
+    for (const entry of this.byId.values()) {
+      if (entry.chatId !== chatId || entry.value?.kind !== 'settings') continue
+      if (at - entry.at > this.ttlMs) continue
+      if (best === undefined || entry.at > best.at) best = entry
+    }
+    const offered = best?.value?.offered
+    return offered !== undefined && typeof offered === 'object' ? { ...offered } : undefined
   }
 
   /** Drop expired menus, then the oldest ones above the cap, for one chat. */
