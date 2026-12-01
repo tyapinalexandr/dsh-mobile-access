@@ -191,9 +191,9 @@ window.__ModuleLoader__.load({
 			gesturesAnywhereLabel: "Swipe anywhere",
 			gesturesAnywhereHint: "A right swipe that starts anywhere on the screen opens the chat list. A wide table or a code block keeps its own horizontal scroll, and the leftmost strip in iPhone Safari is left to the system.",
 			gesturesTrackpadLabel: "Trackpad swipe",
-			gesturesTrackpadHint: "Two fingers to the right open the sidebar, two fingers to the left close it. An ordinary vertical scroll of the chat is not cancelled.",
+			gesturesTrackpadHint: "Two fingers to the right open the sidebar, two fingers to the left close it. The next swipe does not wait out the previous flick or a vertical scroll. An ordinary vertical scroll of the chat is not cancelled.",
 			gesturesBackLabel: "Back inside the app",
-			gesturesBackHint: "In an installed app, or in a phone browser, Back closes Settings, then the chat list, then returns to the conversation, and only then leaves the app. A wide browser tab and the Desktop window keep the ordinary Back.",
+			gesturesBackHint: "In an installed app, or in a phone browser, Back undoes each step — the panel, a chat, a Settings section — and leaves the app only from the first screen. A wide browser tab and the Desktop window keep the ordinary Back.",
 			gesturesSettingsLabel: "Settings sections",
 			gesturesSettingsHint: "While Settings is open, a horizontal swipe moves to the next or previous section. Plugins is skipped. The first and last sections stop there, and the chat list does not open. If the section list and the buttons disagree, the swipe does nothing.",
 			fileDownload: "Download",
@@ -345,9 +345,9 @@ window.__ModuleLoader__.load({
 			gesturesAnywhereLabel: "Свайп в любом месте",
 			gesturesAnywhereHint: "Свайп вправо из любого места экрана открывает список чатов. Широкая таблица и блок кода сохраняют свою горизонтальную прокрутку, а узкая полоса у левого края в Safari на iPhone остаётся системе.",
 			gesturesTrackpadLabel: "Свайп на тачпаде",
-			gesturesTrackpadHint: "Два пальца вправо открывают боковую панель, два пальца влево закрывают её. Обычная вертикальная прокрутка чата не отменяется.",
+			gesturesTrackpadHint: "Два пальца вправо открывают боковую панель, два пальца влево закрывают её. Следующий свайп не ждёт, пока затихнет предыдущий взмах или вертикальная прокрутка. Обычная вертикальная прокрутка чата не отменяется.",
 			gesturesBackLabel: "«Назад» внутри приложения",
-			gesturesBackHint: "В установленном приложении и в браузере телефона «Назад» закрывает настройки, затем список чатов, затем возвращает к беседе, и только потом выходит из приложения. Широкая вкладка и окно Desktop оставляют обычный «Назад».",
+			gesturesBackHint: "В установленном приложении и в браузере телефона «Назад» отменяет каждый шаг — панель, чат, раздел настроек — и выходит из приложения только с первого экрана. Широкая вкладка и окно Desktop оставляют обычный «Назад».",
 			gesturesSettingsLabel: "Разделы настроек",
 			gesturesSettingsHint: "Пока открыты настройки, горизонтальный свайп переходит к следующему или предыдущему разделу. «Плагины» пропускаются. На первом и последнем разделе жест останавливается и не открывает список чатов. Если список разделов и кнопки не сходятся, свайп ничего не делает.",
 			fileDownload: "Скачать",
@@ -1099,8 +1099,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * How far from the left edge an iPhone Safari tab owns the swipe.
 		 *
 		 * That strip is the system's Back. Taking it would swallow the gesture
-		 * the trap in {@link installBackInApp} is meant to answer, so a touch
-		 * that starts there is left completely alone.
+		 * {@link installBackInApp} is meant to answer, so a touch that starts
+		 * there is left completely alone.
 		 */
 		const IOS_SYSTEM_EDGE_PX = 24;
 
@@ -1110,14 +1110,16 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 
 		/**
 		 * Trackpad: pixel deltas only, summed for a quarter second. 80px of
-		 * horizontal travel, and at least twice the vertical, is one gesture;
-		 * the following 300ms of horizontal tail is inertia and must not become
-		 * a second one.
+		 * horizontal travel, and at least twice the vertical, is one gesture.
+		 * A decaying horizontal tail is that gesture's coast, not a new one.
+		 * A tick at least this large that grows past that coast, or reverses,
+		 * is the next swipe and is allowed to start at once.
 		 */
 		const WHEEL_WINDOW_MS = 250;
 		const WHEEL_MIN_X = 80;
 		const WHEEL_AXIS_RATIO = 2;
 		const WHEEL_QUIET_MS = 300;
+		const WHEEL_COAST_MIN = 12;
 
 		/**
 		 * Fill every switch, defaulting each one on.
@@ -1168,8 +1170,21 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * Two fingers moving right under natural scrolling report a negative
 		 * `deltaX`; that direction opens the sidebar. `prevent` is true only
 		 * once the sample is part of a gesture that has already crossed the
-		 * line, so a vertical scroll of the feed is never cancelled and is not
-		 * held back waiting for a decision.
+		 * line, or part of that gesture's horizontal coast, so a vertical
+		 * scroll of the feed is never cancelled and is not held back waiting
+		 * for a decision.
+		 *
+		 * The coast used to push its quiet window forward on every horizontal
+		 * tick, and a vertical run stayed in the sum. A Mac trackpad coasts for
+		 * a second or two, so the next swipe was dropped until that stopped,
+		 * and a swipe straight after a vertical scroll lost the ratio to the
+		 * pixels still in the sum. A tick that is smaller than the coast, and
+		 * one that merely holds the level the flick just fired at, is still
+		 * that coast. One that grows past it, or reverses, and is at least
+		 * {@link WHEEL_COAST_MIN}, starts a new sum immediately; the ticks
+		 * that follow may hold that new level. A horizontal tick after a
+		 * vertical sum starts its own sum too. One sample on its own never
+		 * finishes that new sum: a single inertia spike stays the coast.
 		 *
 		 * @param {object | null} state - the accumulator returned last time.
 		 * @param {{ deltaX?: number, deltaY?: number, deltaMode?: number, ctrlKey?: boolean, time?: number }} sample
@@ -1185,11 +1200,72 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (state?.quietUntil && time < state.quietUntil) return { state, fire: null, prevent: false };
 				return { state: null, fire: null, prevent: false };
 			}
+			const absX = Math.abs(deltaX);
+			const absY = Math.abs(deltaY);
+			const horizontal = deltaX !== 0 && absX >= absY;
 			if (state?.quietUntil && time < state.quietUntil) {
-				const horizontal = deltaX !== 0 && Math.abs(deltaX) >= Math.abs(deltaY);
 				if (!horizontal) return { state, fire: null, prevent: false };
+				const coast = Number(state.coast ?? absX);
+				const sign = Math.sign(deltaX);
+				const sameWay = state.coastSign == null || sign === state.coastSign;
+				let burst = Number(state.burst ?? 0);
+				let burstY = Number(state.burstY ?? 0);
+				let burstN = Number(state.burstN ?? 0);
+				let nextCoast = coast;
+				// Equals right after the flick are the rest of that flick.
+				// A tick that grows past the coast, or reverses, starts the
+				// next swipe; later ticks of that swipe may hold the new level.
+				const growing = sameWay && absX > coast + 0.5 && absX >= WHEEL_COAST_MIN;
+				const reversing = !sameWay && absX >= WHEEL_COAST_MIN;
+				const continuing = burstN > 0 && sameWay && absX >= WHEEL_COAST_MIN && absX + 0.5 >= coast * 0.6;
+				if (reversing || growing) {
+					burst = deltaX;
+					burstY = deltaY;
+					burstN = 1;
+					nextCoast = absX;
+				} else if (continuing) {
+					burst += deltaX;
+					burstY += deltaY;
+					burstN += 1;
+					nextCoast = Math.max(coast, absX);
+				} else {
+					burst = 0;
+					burstY = 0;
+					burstN = 0;
+					nextCoast = absX;
+				}
+				const burstAbs = Math.abs(burst);
+				if (burstN >= 2 && burstAbs >= WHEEL_MIN_X && burstAbs >= WHEEL_AXIS_RATIO * Math.abs(burstY)) {
+					return {
+						state: {
+							quietUntil: time + WHEEL_QUIET_MS,
+							sumX: 0,
+							sumY: 0,
+							startedAt: time,
+							coast: absX,
+							coastSign: Math.sign(burst) || sign,
+							burst: 0,
+							burstY: 0,
+							burstN: 0,
+							peak: absX,
+						},
+						fire: { direction: burst < 0 ? "right" : "left" },
+						prevent: true,
+					};
+				}
 				return {
-					state: { quietUntil: time + WHEEL_QUIET_MS, sumX: 0, sumY: 0, startedAt: time },
+					state: {
+						quietUntil: time + WHEEL_QUIET_MS,
+						sumX: 0,
+						sumY: 0,
+						startedAt: time,
+						coast: nextCoast,
+						coastSign: sign,
+						burst,
+						burstY,
+						burstN,
+						peak: Number(state.peak ?? 0),
+					},
 					fire: null,
 					prevent: true,
 				};
@@ -1197,23 +1273,48 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let startedAt = state?.startedAt ?? time;
 			let sumX = state?.sumX ?? 0;
 			let sumY = state?.sumY ?? 0;
+			let peak = Number(state?.peak ?? 0);
 			if (state == null || time - startedAt > WHEEL_WINDOW_MS) {
 				startedAt = time;
 				sumX = 0;
 				sumY = 0;
+				peak = 0;
+			}
+			// The vertical run is not part of the swipe that follows it.
+			if (horizontal && Math.abs(sumY) > Math.abs(sumX)) {
+				startedAt = time;
+				sumX = 0;
+				sumY = 0;
+				peak = 0;
 			}
 			sumX += deltaX;
 			sumY += deltaY;
-			const absX = Math.abs(sumX);
-			const absY = Math.abs(sumY);
-			if (absX >= WHEEL_MIN_X && absX >= WHEEL_AXIS_RATIO * absY) {
+			peak = Math.max(peak, absX);
+			const totalX = Math.abs(sumX);
+			const totalY = Math.abs(sumY);
+			if (totalX >= WHEEL_MIN_X && totalX >= WHEEL_AXIS_RATIO * totalY) {
 				return {
-					state: { quietUntil: time + WHEEL_QUIET_MS, sumX: 0, sumY: 0, startedAt: time },
+					state: {
+						quietUntil: time + WHEEL_QUIET_MS,
+						sumX: 0,
+						sumY: 0,
+						startedAt: time,
+						coast: peak,
+						coastSign: Math.sign(sumX) || Math.sign(deltaX),
+						burst: 0,
+						burstY: 0,
+						burstN: 0,
+						peak,
+					},
 					fire: { direction: sumX < 0 ? "right" : "left" },
 					prevent: true,
 				};
 			}
-			return { state: { startedAt, sumX, sumY, quietUntil: 0 }, fire: null, prevent: false };
+			return {
+				state: { startedAt, sumX, sumY, quietUntil: 0, peak, coast: 0, coastSign: 0, burst: 0, burstY: 0, burstN: 0 },
+				fire: null,
+				prevent: false,
+			};
 		}
 
 		/** @param {object | null | undefined} node */
@@ -1345,75 +1446,44 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * `isTrusted` is required: the Escape we dispatch to close Settings is a
 		 * `keydown` too, and where `navigator.userActivation` is missing a mere
-		 * "not false" check would arm the trap on that synthetic key. Escape
-		 * itself is excluded even when trusted, so a real Escape that closed
-		 * Settings does not immediately re-arm. A touch `pointerdown` does not
-		 * activate, and is not treated as if it did; the `pointerup` and
-		 * `touchend` that follow it do.
+		 * "not false" check would record that synthetic key as a step. Escape
+		 * itself is excluded even when trusted, so closing Settings from Back
+		 * does not record the close as a further step. A touch `pointerdown`
+		 * does not activate, and is not treated as if it did; the `pointerup`,
+		 * `click` and `touchend` that follow it do.
 		 *
 		 * @param {object | null | undefined} event
 		 */
 		function isActivatingEvent(event) {
 			if (event == null || event.isTrusted !== true) return false;
 			const type = event.type;
-			if (type === "keydown") return event.key !== "Escape";
-			if (type === "mousedown" || type === "touchend" || type === "pointerup") return true;
+			if (type === "keydown" || type === "keyup") return event.key !== "Escape";
+			if (type === "mousedown" || type === "click" || type === "touchend" || type === "pointerup") return true;
 			if (type === "pointerdown") return event.pointerType === "mouse";
 			return false;
 		}
 
 		/**
-		 * Whether this event may push the one Back trap.
+		 * Whether this event may record one navigation step.
 		 *
-		 * No event — a `popstate` — never arms: pushing from inside `popstate`
-		 * is the case the browser drops, and the next Back would then leave the
-		 * app straight from the chat. A second arm while one is already up
-		 * would grow the stack. Electron and a wide tab are not our Back at all.
+		 * No event — a `popstate` — never records: pushing from inside
+		 * `popstate` is the case the browser drops. How many steps are already
+		 * on the stack does not matter; each new screen is its own entry.
+		 * Electron and a wide tab are not our Back at all.
 		 *
 		 * `activationActive` is `navigator.userActivation.isActive` when that
 		 * API exists. `false` refuses the push. `undefined` (no API) falls
 		 * through to the event itself, which is why {@link isActivatingEvent}
 		 * has to be strict on its own.
 		 *
-		 * @param {{ env?: string, flagOn?: boolean, armed?: boolean, event?: object | null, activationActive?: boolean }} input
+		 * @param {{ env?: string, flagOn?: boolean, event?: object | null, activationActive?: boolean }} input
 		 */
 		function shouldArm(input) {
 			if (input?.flagOn !== true) return false;
 			if (input.env === "electron" || input.env === "tab-wide") return false;
-			if (input.armed === true) return false;
 			if (!isActivatingEvent(input.event)) return false;
 			if (input.activationActive === false) return false;
 			return true;
-		}
-
-		/**
-		 * What one Back does. First match wins, and the rows are written so that
-		 * exactly one of them matches any combination of the inputs.
-		 *
-		 * Row 0 is the environments where this component is not installed; the
-		 * row exists so a caller can ask anyway and be told to leave the browser
-		 * alone. Rows 6 and 7 both do nothing, and they stay distinct so a test
-		 * can see which one fired: 6 is "the wide sidebar is already open, let
-		 * the next Back leave", 7 is everything else (no conversation to return
-		 * to).
-		 *
-		 * @param {{ env?: string, settingsOpen?: boolean, layout?: string, drawerOpen?: boolean, screen?: string }} input
-		 * @returns {{ rule: number, action: string }}
-		 */
-		function decideBack(input) {
-			const env = input?.env;
-			const settings = input?.settingsOpen === true;
-			const layout = input?.layout;
-			const open = input?.drawerOpen === true;
-			const screen = input?.screen;
-			if (env === "electron" || env === "tab-wide") return { rule: 0, action: "browser" };
-			if (settings) return { rule: 1, action: "close-settings" };
-			if (layout === "narrow" && open) return { rule: 2, action: "close-drawer" };
-			if (layout === "narrow" && !open && screen === "chat") return { rule: 3, action: "open-drawer" };
-			if (layout === "narrow" && !open && screen === "other") return { rule: 4, action: "show-chat" };
-			if (layout === "wide" && !open && screen === "chat") return { rule: 5, action: "open-sidebar" };
-			if (layout === "wide" && open) return { rule: 6, action: "none" };
-			return { rule: 7, action: "none" };
 		}
 
 		/**
@@ -1630,8 +1700,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * Escape is what the shell's modal layer listens for. It is dispatched,
 		 * not believed: if the dialog is still mounted afterwards, the mask
 		 * (the dialog element itself) is clicked, which is the shell's other
-		 * close path. The event is untrusted and is an Escape, so it cannot arm
-		 * the Back trap.
+		 * close path. The event is untrusted and is an Escape, so it is not
+		 * recorded as a Back step.
 		 *
 		 * @param {Document | object | null | undefined} doc
 		 */
@@ -1716,17 +1786,6 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return false;
 		}
 
-		/** @param {object} ctx */
-		function showConversation(ctx) {
-			let service;
-			try {
-				service = ctx.get("layout");
-			} catch {
-				return;
-			}
-			if (service !== undefined && typeof service.selectPanel === "function") service.selectPanel(null);
-		}
-
 		/**
 		 * Whether the sidebar column is shut.
 		 *
@@ -1776,50 +1835,6 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (shut === true) return direction === "right";
 			if (shut === false) return direction === "left";
 			return false;
-		}
-
-		/**
-		 * What the center of the window is showing, as {@link decideBack} asks
-		 * for it.
-		 *
-		 * MainPanel (`AppFrame.tsx`) sets `data-global-panel` only when
-		 * `activePanelId !== null`, which is a panel other than the
-		 * conversation. The conversation leaves the attribute off. The shell
-		 * frame (`data-rightbar-col`, or the drawer flag on a phone) is what
-		 * tells a chat apart from a page that has no shell yet. Calling that
-		 * `none` would swallow Back.
-		 *
-		 * @param {Document | object | null | undefined} doc
-		 * @returns {"chat" | "other" | "none"}
-		 */
-		function readScreen(doc) {
-			if (doc == null || typeof doc.querySelector !== "function") return "none";
-			if (doc.querySelector("[data-global-panel]") !== null) return "other";
-			if (doc.querySelector("[data-rightbar-col]") !== null) return "chat";
-			if (doc.querySelector("[data-sidebar-drawer]") !== null) return "chat";
-			if (doc.querySelector("[data-sidebar-collapsed]") !== null) return "chat";
-			return "none";
-		}
-
-		/** @param {object} view */
-		function readGestureState(view) {
-			if (typeof view.backState === "function") return view.backState();
-			const width = Number(view.window?.innerWidth ?? 0);
-			const shut = sidebarShut(view.document);
-			return {
-				settingsOpen: settingsRoot(view.document) != null,
-				layout: width < 768 ? "narrow" : "wide",
-				drawerOpen: shut === false,
-				screen: readScreen(view.document),
-			};
-		}
-
-		/** @param {object} ctx @param {object} view @param {{ action?: string }} decision */
-		function performBack(ctx, view, decision) {
-			const action = decision?.action;
-			if (action === "close-settings") closeSettings(view.document);
-			else if (action === "close-drawer" || action === "open-drawer" || action === "open-sidebar") toggleSidebar(ctx);
-			else if (action === "show-chat") showConversation(ctx);
 		}
 
 		/** @param {object} view */
@@ -2037,20 +2052,220 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return () => { for (const stop of stops) stop(); };
 		}
 
+		/** @param {object | null | undefined} ctx @param {string} name */
+		function serviceOf(ctx, name) {
+			if (typeof ctx?.get !== "function") return undefined;
+			try {
+				return ctx.get(name);
+			} catch {
+				return undefined;
+			}
+		}
+
 		/**
-		 * The in-app Back trap. Installed only for an installed app or a phone
-		 * tab: Electron and a wide tab keep the browser's Back, because taking
-		 * it there would trap a desktop user inside the page.
+		 * The session the main view is showing, from the sessions list.
+		 * `retainedBy.mainView` is the shell's own mark for that view. No mark
+		 * is the start screen, before a chat is open.
 		 *
-		 * The stack is `[base]` or `[base, trap]`. The trap is one `pushState`
-		 * of `{ ma: "trap" }` at the current URL, so the address bar and any
-		 * query string do not change. It is armed only from an activating
-		 * event, and `popstate` never pushes — it only runs {@link decideBack}
-		 * and leaves the trap down until the next activation.
+		 * @param {object | null | undefined} ctx
+		 * @returns {string | null}
+		 */
+		function readMainSession(ctx) {
+			const byId = serviceOf(ctx, "sessions")?.list?.getSnapshot?.()?.byId;
+			if (byId == null || typeof byId !== "object") return null;
+			for (const row of Object.values(byId)) {
+				if ((row?.retainedBy?.mainView ?? 0) > 0 && row.id != null && row.id !== "") return String(row.id);
+			}
+			return null;
+		}
+
+		/**
+		 * The global panel, or null for the conversation.
 		 *
-		 * A page that loads with the trap already in `history.state` is treated
-		 * as armed: the entry under it is the base, and pushing another would
-		 * stack two traps.
+		 * `layout.panelInfo` is the shell's own value. Without it, MainPanel
+		 * sets `data-global-panel` only while a panel other than the
+		 * conversation is open; an empty attribute still means one is open.
+		 *
+		 * @param {object | null | undefined} ctx
+		 * @param {Document | object | null | undefined} doc
+		 * @returns {string | null}
+		 */
+		function readPanelId(ctx, doc) {
+			const snap = serviceOf(ctx, "layout")?.panelInfo?.getSnapshot?.();
+			if (snap != null && typeof snap === "object" && Object.prototype.hasOwnProperty.call(snap, "activePanelId")) {
+				return snap.activePanelId == null || snap.activePanelId === "" ? null : String(snap.activePanelId);
+			}
+			if (typeof doc?.querySelector !== "function") return null;
+			const node = doc.querySelector("[data-global-panel]");
+			if (node == null) return null;
+			if (typeof node.getAttribute === "function") {
+				const value = node.getAttribute("data-global-panel");
+				if (typeof value === "string" && value !== "") return value;
+			}
+			return "open";
+		}
+
+		/**
+		 * @param {Document | object | null | undefined} doc
+		 * @returns {"open" | "shut" | "unknown"}
+		 */
+		function readPanelOpen(doc) {
+			const shut = sidebarShut(doc);
+			if (shut === true) return "shut";
+			if (shut === false) return "open";
+			return "unknown";
+		}
+
+		/**
+		 * The open Settings section, skipping `plugins`, or null when Settings
+		 * is closed. A count mismatch records `""`: Back then has nothing to click.
+		 *
+		 * @param {object | null | undefined} ctx
+		 * @param {Document | object | null | undefined} doc
+		 * @returns {string | null}
+		 */
+		function readSettingsId(ctx, doc) {
+			if (settingsRoot(doc) == null) return null;
+			const buttons = collectSettingsButtons(doc);
+			const rows = settingsSectionRows(ctx);
+			const walk = settingsWalk(buttons, rows);
+			if (walk == null) return "";
+			const index = walk.findIndex((button) => buttonCurrent(button));
+			if (index < 0) return "";
+			if (rows == null) return String(index);
+			const ids = [];
+			for (const row of rows) {
+				if (row?.id === PLUGINS_SECTION_ID) continue;
+				ids.push(row.id);
+			}
+			return ids[index] ?? "";
+		}
+
+		/** @param {object | null | undefined} ctx @param {object | null | undefined} view */
+		function readNavigationPlace(ctx, view) {
+			const doc = view?.document;
+			return {
+				panel: readPanelOpen(doc),
+				session: readMainSession(ctx),
+				panelId: readPanelId(ctx, doc),
+				settings: readSettingsId(ctx, doc),
+			};
+		}
+
+		/** @param {object | null | undefined} left @param {object | null | undefined} right */
+		function sameNavigationPlace(left, right) {
+			if (left == null || right == null) return false;
+			return left.panel === right.panel
+				&& left.session === right.session
+				&& left.panelId === right.panelId
+				&& left.settings === right.settings;
+		}
+
+		/**
+		 * Put the main view back on `sessionId`.
+		 *
+		 * An id goes through `uiWorkspace.openSession`. No id is the start
+		 * screen: the workspace service drops that view with `clearMain`, the
+		 * same call it uses when a new session has nowhere to open. A shell
+		 * without that method keeps the chat.
+		 *
+		 * @param {object | null | undefined} ctx
+		 * @param {string | null} sessionId
+		 */
+		function showSession(ctx, sessionId) {
+			const workspace = serviceOf(ctx, "uiWorkspace");
+			if (workspace == null) return;
+			const run = sessionId ? workspace.openSession : workspace.clearMain;
+			if (typeof run !== "function") return;
+			try {
+				run.call(workspace, sessionId);
+			} catch {
+				// The shell refused. The rest of the step still applies.
+			}
+		}
+
+		/**
+		 * Click the Settings section `id` names. `plugins` is not in the walk,
+		 * so Back cannot land on it.
+		 *
+		 * @param {object | null | undefined} ctx
+		 * @param {Document | object | null | undefined} doc
+		 * @param {string} id
+		 */
+		function activateSettingsSection(ctx, doc, id) {
+			const buttons = collectSettingsButtons(doc);
+			const rows = settingsSectionRows(ctx);
+			const walk = settingsWalk(buttons, rows);
+			if (walk == null || walk.length === 0) return;
+			let index = -1;
+			if (rows == null) {
+				index = Number(id);
+			} else {
+				const ids = [];
+				for (const row of rows) {
+					if (row?.id === PLUGINS_SECTION_ID) continue;
+					ids.push(row.id);
+				}
+				index = ids.indexOf(id);
+			}
+			if (!Number.isInteger(index) || index < 0 || index >= walk.length) return;
+			const button = walk[index];
+			if (typeof button?.click === "function") button.click();
+		}
+
+		/**
+		 * Make the screen match a place Back landed on. Each part is applied
+		 * only when it differs, so a step that changed one thing does not
+		 * toggle the others.
+		 *
+		 * @param {object | null | undefined} ctx
+		 * @param {object | null | undefined} view
+		 * @param {object | null | undefined} target
+		 */
+		function applyNavigationPlace(ctx, view, target) {
+			if (target == null || typeof target !== "object") return;
+			const now = readNavigationPlace(ctx, view);
+			if (now.session !== target.session) showSession(ctx, target.session ?? null);
+			if (now.panelId !== target.panelId) {
+				const layout = serviceOf(ctx, "layout");
+				if (typeof layout?.selectPanel === "function") {
+					const next = target.panelId == null || target.panelId === "open" ? null : target.panelId;
+					const closing = target.panelId == null && now.panelId != null;
+					const opening = target.panelId != null && target.panelId !== "open";
+					if (closing || opening) {
+						try {
+							layout.selectPanel(opening ? next : null);
+						} catch {
+							// An id the shell does not know is left as it is.
+						}
+					}
+				}
+			}
+			if (now.panel !== target.panel && now.panel !== "unknown" && target.panel !== "unknown") {
+				toggleSidebar(ctx);
+			}
+			if (now.settings !== target.settings) {
+				if (target.settings == null) closeSettings(view?.document);
+				else activateSettingsSection(ctx, view?.document, target.settings);
+			}
+		}
+
+		/**
+		 * In-app Back. Installed only for an installed app or a phone tab:
+		 * Electron and a wide tab keep the browser's Back.
+		 *
+		 * Each screen the user reaches is one history entry at the current
+		 * URL: the panel opening or closing, a chat, another panel, a Settings
+		 * section. The entry that was current when this was installed is the
+		 * first screen, labeled in place so it does not add a step. Back
+		 * restores the entry it lands on and does not push — pushing from
+		 * inside `popstate` is the case the browser drops. The Back after the
+		 * first screen leaves the app. Forward restores the later entry and
+		 * does not add one either.
+		 *
+		 * A click is read on the way back up, after the shell has applied it.
+		 * `pointerdown` only notes the time, so a session list that updates in
+		 * the same turn can still record the step.
 		 *
 		 * @param {object} ctx
 		 * @param {object} view
@@ -2059,40 +2274,80 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const env = detectEnv(readEnvFacts(view));
 			if (env === "electron" || env === "tab-wide") return () => {};
 			const history = view.history;
-			let armed = history?.state?.ma === "trap";
-			const onActivate = (event) => {
-				if (!shouldArm({ env, flagOn: true, armed, event, activationActive: activationOf(view) })) return;
+			let place = readNavigationPlace(ctx, view);
+			let restoring = false;
+			let activatedAt = 0;
+			const remember = (next, method) => {
+				const fn = history?.[method];
+				if (typeof fn !== "function") return;
 				try {
-					history.pushState({ ma: "trap" }, "", view.location?.href ?? "");
-					armed = true;
+					fn.call(history, { ma: "nav", place: next }, "", view.location?.href ?? "");
+					place = next;
 				} catch {
-					// The browser refused the entry. Leaving it down is safer
-					// than believing we trapped a Back we did not.
-					armed = false;
+					// The browser refused the entry. The screen stays, and the
+					// next Back is the browser's.
 				}
 			};
+			const stored = history?.state;
+			if (!(stored?.ma === "nav" && sameNavigationPlace(stored.place, place))) remember(place, "replaceState");
+			const commit = (event) => {
+				if (restoring) return;
+				if (!shouldArm({ env, flagOn: true, event, activationActive: activationOf(view) })) return;
+				activatedAt = Date.now();
+				const next = readNavigationPlace(ctx, view);
+				if (sameNavigationPlace(next, place)) return;
+				remember(next, "pushState");
+			};
+			const note = (event) => {
+				if (event?.isTrusted !== true) return;
+				if (activationOf(view) === false) return;
+				if (event.type === "keydown" && event.key === "Escape") return;
+				activatedAt = Date.now();
+			};
+			const onStore = () => {
+				if (restoring) return;
+				if (activationOf(view) === false) return;
+				if (!(Date.now() - activatedAt <= 1500)) return;
+				const next = readNavigationPlace(ctx, view);
+				if (sameNavigationPlace(next, place)) return;
+				remember(next, "pushState");
+			};
 			const onPop = (event) => {
-				// Forward lands on the trap again. That is not a Back: running
-				// the action and dropping `armed` would let the next tap push a
-				// second entry on top of the one we just returned to.
 				const arrived = event?.state ?? history?.state;
-				if (arrived?.ma === "trap") {
-					armed = true;
-					return;
+				if (arrived?.ma !== "nav" || arrived.place == null) return;
+				restoring = true;
+				try {
+					applyNavigationPlace(ctx, view, arrived.place);
+					place = arrived.place;
+				} finally {
+					restoring = false;
 				}
-				armed = false;
-				performBack(ctx, view, decideBack({ env, ...readGestureState(view) }));
 			};
 			const win = view.window;
 			const capture = { capture: true, passive: true };
 			const stops = [
-				listen(win, "keydown", onActivate, capture),
-				listen(win, "mousedown", onActivate, capture),
-				listen(win, "pointerup", onActivate, capture),
-				listen(win, "touchend", onActivate, capture),
-				listen(win, "pointerdown", onActivate, capture),
+				listen(win, "pointerdown", note, capture),
+				listen(win, "mousedown", note, capture),
+				listen(win, "touchstart", note, capture),
+				listen(win, "keydown", note, capture),
+				listen(win, "keydown", commit),
+				listen(win, "keyup", commit),
+				listen(win, "click", commit),
+				listen(win, "pointerup", commit),
+				listen(win, "touchend", commit),
 				listen(win, "popstate", onPop),
 			];
+			const watch = (source) => {
+				if (typeof source?.subscribe !== "function") return;
+				try {
+					const stop = source.subscribe(onStore);
+					if (typeof stop === "function") stops.push(stop);
+				} catch {
+					// A store that refuses a listener just does not extend the step.
+				}
+			};
+			watch(serviceOf(ctx, "sessions")?.list);
+			watch(serviceOf(ctx, "layout")?.panelInfo);
 			return () => { for (const stop of stops) stop(); };
 		}
 

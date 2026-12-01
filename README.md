@@ -374,7 +374,7 @@ saving the bot token or the account list cannot change them.
   apply. A code block, a table, or any other horizontal scroller that still has
   room in that direction keeps the gesture, and so does a text field or a text
   selection. In an iPhone Safari tab the leftmost 24px is left to the system,
-  whose Back the in-app trap answers. On a wide window the same swipe opens and
+  whose Back the in-app history answers. On a wide window the same swipe opens and
   closes the sidebar. The frame carries `data-sidebar-collapsed` only while that
   column is shut; an open column is the frame around `data-rightbar-col`. The
   shell has no `data-sidebar` attribute.
@@ -382,20 +382,20 @@ saving the bot token or the account list cannot change them.
   fingers moving left close it. The listener calls `preventDefault` only once
   that horizontal gesture has been recognised, so an ordinary vertical scroll
   of the feed is not cancelled. One flick is one gesture: the inertial tail is
-  ignored. While the switch is on, `overscroll-behavior-x: none` is set on the
+  ignored, and the next swipe is recognised straight away, including straight
+  after a vertical scroll. While the switch is on, `overscroll-behavior-x: none` is set on the
   document so the browser does not treat the same flick as its own Back; it is
   removed when the switch goes off.
 - **Back inside the app** is installed only in an installed app (a home-screen
   icon, a standalone window) and in a phone browser narrower than 768px. The
-  Desktop window and a wide browser tab keep the ordinary Back. The page holds
-  at most one history entry, at the current URL, and only pushes it after a
-  real user activation — a tap, a click, or a key. Forward back onto that entry
-  does not run Back and does not push a second one. Back then closes Settings if
-  they are open, otherwise closes an open drawer, otherwise opens the chat list
-  from a chat, otherwise returns from another panel to the conversation. Another
-  panel is the main column's `data-global-panel`, which the shell sets only
-  while that panel is open.
-  Opening Settings' sections is not what Back does; Back closes the dialog.
+  Desktop window and a wide browser tab keep the ordinary Back. Each screen the
+  user reaches is one history entry at the current URL: opening or closing the
+  panel, opening a chat, opening another panel, and each Settings section.
+  Closing the panel is a step of its own, so Back reopens it. Back undoes those
+  steps in reverse and leaves the app only from the first screen. Forward
+  restores the later step and does not add an entry. A change the page makes
+  by itself is not a step. Back moves through Settings one section at a time
+  and closes the dialog when it reaches the step from before Settings opened.
 - **Settings sections**, while Settings is open, moves to the next section on a
   left swipe and to the previous one on a right swipe, including the trackpad.
   The first and last sections stop there. The chat list does not open underneath
@@ -989,10 +989,9 @@ network gets its Wi-Fi link back without pressing **Try again**.
 - The Mini App checks the signed launch and the allowlist, then hands you back
   to the chat: it is a launcher, not a second client, so there is no chat UI to
   keep in sync in two places.
-- In-app Back is armed only by a real user action. If nothing has been activated
-  since the app was opened, or since the previous Back — reading and scrolling
-  do not always count, and that depends on the browser — Back from a chat leaves
-  the app. That is expected. The browser will not keep a Back trap that was
-  pushed without a user activation, and a trap pushed from inside Back itself
-  would be dropped, so the next Back would leave from the chat anyway. The
-  Escape the page sends to close Settings is not an activation either.
+- In-app Back records a step only from a real user action (a tap, a click, or a
+  key). A change the page makes on its own is not a step, and Back from the
+  first screen leaves the app. The browser drops a history entry pushed from
+  inside Back itself, so the handler restores the screen it landed on and does
+  not push another. The Escape the page sends to close Settings is not a user
+  action, so that close is not recorded as a new step.

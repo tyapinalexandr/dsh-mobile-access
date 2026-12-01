@@ -19,15 +19,15 @@ assert.ok(pureStart > drawerEnd && pureEnd > pureStart, 'the gesture functions s
 
 const api = new Function(`${client.slice(drawerStart, drawerEnd)}\n${client.slice(pureStart, pureEnd)}
 return {
-  classifyTouch, classifyWheel, scrollableAncestor, detectEnv, decideBack, shouldArm,
+  classifyTouch, classifyWheel, scrollableAncestor, detectEnv, shouldArm,
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
-  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut, readScreen,
+  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
 };`)()
 
 const {
-  classifyTouch, classifyWheel, scrollableAncestor, detectEnv, decideBack, shouldArm,
+  classifyTouch, classifyWheel, scrollableAncestor, detectEnv, shouldArm,
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
-  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut, readScreen,
+  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
 } = api
 
 const FLAGS = ['edgeSwipe', 'swipeAnywhere', 'trackpadSwipe', 'backInApp', 'settingsSwipe']
@@ -99,6 +99,52 @@ assert.deepEqual(classifyTouch({ dx: 80, dy: 0 }), { kind: 'swipe', direction: '
   const later = classifyWheel(first.state, { deltaX: -40, deltaY: 0, deltaMode: 0, ctrlKey: false, time: 400 })
   assert.equal(later.fire, null)
   assert.equal(later.prevent, false)
+}
+
+// The coast used to slide its quiet window forward on every horizontal tick,
+// and a vertical run stayed in the sum. Either one ate the next swipe until
+// the events stopped. A decaying tail is still one gesture. A series that
+// holds level, and a horizontal series straight after a vertical scroll,
+// each open the panel with no pause. A vertical series never does.
+{
+  let state = null
+  for (let i = 0; i < 2; i += 1) {
+    const result = classifyWheel(state, { deltaX: -50, deltaY: 0, deltaMode: 0, ctrlKey: false, time: i * 16 })
+    state = result.state
+  }
+  assert.equal(state.quietUntil > 0, true, 'the first flick has already fired')
+  let coastFired = false
+  const coast = [-24, -18, -12, -8, -5, -3]
+  for (let i = 0; i < coast.length; i += 1) {
+    const result = classifyWheel(state, { deltaX: coast[i], deltaY: 0, deltaMode: 0, ctrlKey: false, time: 40 + i * 16 })
+    state = result.state
+    coastFired = coastFired || result.fire != null
+  }
+  assert.equal(coastFired, false, 'a decaying coast is not a second gesture')
+  let followed = null
+  for (let i = 0; i < 4; i += 1) {
+    const result = classifyWheel(state, { deltaX: -40, deltaY: 0, deltaMode: 0, ctrlKey: false, time: 160 + i * 16 })
+    state = result.state
+    if (result.fire != null) followed = result.fire
+  }
+  assert.deepEqual(followed, { direction: 'right' }, 'the next swipe fires during the coast, with no pause')
+}
+
+{
+  let state = null
+  for (let i = 0; i < 10; i += 1) {
+    const result = classifyWheel(state, { deltaX: 1, deltaY: 48, deltaMode: 0, ctrlKey: false, time: i * 16 })
+    state = result.state
+    assert.equal(result.fire, null, 'vertical scrolling is not a swipe')
+    assert.equal(result.prevent, false, 'vertical scrolling is not cancelled')
+  }
+  let opened = null
+  for (let i = 0; i < 4; i += 1) {
+    const result = classifyWheel(state, { deltaX: -40, deltaY: 1, deltaMode: 0, ctrlKey: false, time: 200 + i * 16 })
+    state = result.state
+    if (result.fire != null) opened = result.fire
+  }
+  assert.deepEqual(opened, { direction: 'right' }, 'a swipe immediately after a vertical scroll fires')
 }
 
 // --- scrollableAncestor: fields, and horizontal room in the finger's direction
@@ -173,77 +219,6 @@ assert.equal(isIosSafariTab({
   displayModeStandalone: true,
 }), false, 'an installed app is not the Safari tab')
 
-// --- decideBack: every row, then every combination --------------------------------
-
-const rows = [
-  [{ env: 'electron', settingsOpen: true, layout: 'narrow', drawerOpen: true, screen: 'chat' }, 0, 'browser'],
-  [{ env: 'tab-wide', settingsOpen: false, layout: 'wide', drawerOpen: false, screen: 'chat' }, 0, 'browser'],
-  [{ env: 'tab-mobile', settingsOpen: true, layout: 'narrow', drawerOpen: true, screen: 'chat' }, 1, 'close-settings'],
-  [{ env: 'standalone', settingsOpen: true, layout: 'wide', drawerOpen: false, screen: 'other' }, 1, 'close-settings'],
-  [{ env: 'tab-mobile', settingsOpen: false, layout: 'narrow', drawerOpen: true, screen: 'chat' }, 2, 'close-drawer'],
-  [{ env: 'tab-mobile', settingsOpen: false, layout: 'narrow', drawerOpen: true, screen: 'none' }, 2, 'close-drawer'],
-  [{ env: 'tab-mobile', settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'chat' }, 3, 'open-drawer'],
-  [{ env: 'standalone', settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'other' }, 4, 'show-chat'],
-  [{ env: 'standalone', settingsOpen: false, layout: 'wide', drawerOpen: false, screen: 'chat' }, 5, 'open-sidebar'],
-  [{ env: 'standalone', settingsOpen: false, layout: 'wide', drawerOpen: true, screen: 'chat' }, 6, 'none'],
-  [{ env: 'standalone', settingsOpen: false, layout: 'wide', drawerOpen: true, screen: 'none' }, 6, 'none'],
-  [{ env: 'tab-mobile', settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'none' }, 7, 'none'],
-  [{ env: 'standalone', settingsOpen: false, layout: 'wide', drawerOpen: false, screen: 'other' }, 7, 'none'],
-]
-for (const [input, rule, action] of rows) {
-  assert.deepEqual(decideBack(input), { rule, action }, `row ${rule}`)
-}
-
-/**
- * The table, written again here on purpose: this is the check that decideBack
- * and the specification pick the same row, not a copy of the function pasted
- * back into the test.
- */
-function rulesMatched (input) {
-  const skip = input.env === 'electron' || input.env === 'tab-wide'
-  const settings = input.settingsOpen === true
-  const narrow = input.layout === 'narrow'
-  const wide = input.layout === 'wide'
-  const open = input.drawerOpen === true
-  const chat = input.screen === 'chat'
-  const other = input.screen === 'other'
-  const flags = [
-    skip,
-    !skip && settings,
-    !skip && !settings && narrow && open,
-    !skip && !settings && narrow && !open && chat,
-    !skip && !settings && narrow && !open && other,
-    !skip && !settings && wide && !open && chat,
-    !skip && !settings && wide && open,
-  ]
-  flags.push(!flags.some(Boolean))
-  return flags
-}
-
-const envs = ['electron', 'standalone', 'tab-mobile', 'tab-wide']
-const layouts = ['narrow', 'wide']
-const screens = ['chat', 'other', 'none']
-let combinations = 0
-for (const env of envs) {
-  for (const settingsOpen of [true, false]) {
-    for (const layout of layouts) {
-      for (const drawerOpen of [true, false]) {
-        for (const screen of screens) {
-          const input = { env, settingsOpen, layout, drawerOpen, screen }
-          const matched = rulesMatched(input)
-          const winners = matched.flatMap((on, index) => (on ? [index] : []))
-          assert.deepEqual(winners, [winners[0]], `exactly one row for ${JSON.stringify(input)}`)
-          assert.equal(winners.length, 1)
-          const decision = decideBack(input)
-          assert.equal(decision.rule, winners[0], JSON.stringify(input))
-          combinations += 1
-        }
-      }
-    }
-  }
-}
-assert.equal(combinations, 4 * 2 * 2 * 2 * 3)
-
 // --- shouldArm ----------------------------------------------------------------------
 
 const arm = (event, extra = {}) => shouldArm({
@@ -263,7 +238,8 @@ assert.equal(arm({ type: 'pointerup', isTrusted: true }, { activationActive: fal
 assert.equal(arm({ type: 'pointerup', isTrusted: true }, { activationActive: undefined }), true, 'no activation API falls through to the event')
 assert.equal(arm(undefined), false, 'popstate has no event and does not arm')
 assert.equal(arm(null), false)
-assert.equal(arm({ type: 'pointerup', isTrusted: true }, { armed: true }), false, 'a trap that is already up is not pushed again')
+assert.equal(arm({ type: 'click', isTrusted: true }), true, 'a click is a user action')
+assert.equal(arm({ type: 'pointerup', isTrusted: true }, { armed: true }), true, 'a step already recorded does not block the next one')
 assert.equal(arm({ type: 'pointerup', isTrusted: true }, { flagOn: false }), false)
 assert.equal(arm({ type: 'pointerup', isTrusted: true }, { env: 'electron' }), false)
 assert.equal(arm({ type: 'pointerup', isTrusted: true }, { env: 'tab-wide' }), false)
@@ -331,12 +307,18 @@ function createHistory (initial) {
     get state () { return stack[index].state },
     get length () { return index + 1 },
     pushes: 0,
+    replaces: 0,
     lastHref: undefined,
     pushState (state, _title, href) {
       history.pushes += 1
       history.lastHref = href
       index += 1
       stack.length = index
+      stack[index] = { state }
+    },
+    replaceState (state, _title, href) {
+      history.replaces += 1
+      history.lastHref = href
       stack[index] = { state }
     },
     back () {
@@ -717,6 +699,45 @@ for (const key of FLAGS) {
   assert.equal(host.document.documentElement.style.getPropertyValue('overscroll-behavior-x'), '')
 }
 
+// A swipe straight after a vertical scroll, and straight after the previous
+// flick's coast, opens the shut sidebar. The scroll itself does not.
+{
+  const frame = makeShell({ collapsed: true, drawer: false })
+  const prevented = []
+  const log = []
+  const host = createHost({
+    width: 1200,
+    coarse: false,
+    query: (sel) => frame.query(sel),
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('trackpadSwipe'), host)
+  const wheel = (partial) => {
+    host.dispatch('wheel', {
+      deltaX: partial.deltaX,
+      deltaY: partial.deltaY ?? 0,
+      deltaMode: 0,
+      ctrlKey: false,
+      timeStamp: partial.time,
+      target: null,
+      preventDefault () { prevented.push(partial.time) },
+    })
+  }
+  for (let i = 0; i < 8; i += 1) wheel({ deltaX: 1, deltaY: 50, time: i * 16 })
+  assert.deepEqual(log, [], 'ordinary vertical scrolling does not open the sidebar')
+  assert.deepEqual(prevented, [], 'and it is not cancelled')
+  for (let i = 0; i < 3; i += 1) wheel({ deltaX: -45, deltaY: 1, time: 140 + i * 16 })
+  assert.deepEqual(log, ['toggle'], 'a swipe immediately after that scroll opens the sidebar')
+  log.length = 0
+  for (const [deltaX, time] of [[-20, 220], [-14, 236], [-8, 252], [-4, 268]]) {
+    wheel({ deltaX, deltaY: 0, time })
+  }
+  assert.deepEqual(log, [], 'the coast of that swipe does not open it again')
+  for (let i = 0; i < 4; i += 1) wheel({ deltaX: -40, deltaY: 0, time: 284 + i * 16 })
+  assert.deepEqual(log, ['toggle'], 'the next swipe opens it again with no pause')
+  handle.stop()
+}
+
 // Settings open: the list gesture does not run, and the section gesture clicks
 // the next button once. A right swipe on the first section does nothing.
 {
@@ -884,171 +905,293 @@ function settingsLedgerHost (rows, activeIndex, buttonCount = rows.length) {
   handle.stop()
 }
 
-// Back. The fake history counts pushState; a second Back with nothing armed
-// leaves the page, which is the browser exiting.
-{
-  const state = { settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'chat' }
+// Back walks the screens the user actually visited, newest first, and leaves
+// only from the first one. Closing the panel is a screen of its own.
+function goBack (host) {
+  const step = host.history.back()
+  if (step.exited !== true) host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  return step
+}
+
+function navigationHost (options = {}) {
   const log = []
-  const history = createHistory()
-  const host = createHost({
-    history,
-    backState: () => state,
-    userActivation: { isActive: true },
+  const frame = makeShell({
+    collapsed: options.collapsed !== false,
+    drawer: options.drawer !== false,
   })
-  bind(host)
-  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: false })
-  assert.equal(history.pushes, 0, 'an untrusted pointerup does not arm')
-  host.dispatch('keydown', { type: 'keydown', key: 'Escape', isTrusted: true })
-  assert.equal(history.pushes, 0, 'a trusted Escape does not arm')
-  host.dispatch('pointerdown', { type: 'pointerdown', pointerType: 'touch', isTrusted: true })
-  assert.equal(history.pushes, 0, 'a touch pointerdown does not arm')
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
-  assert.equal(history.pushes, 1, 'a trusted pointerup arms')
-  assert.equal(history.lastHref, 'https://example.test/app?x=1', 'the trap keeps the current URL')
-  assert.equal(history.state.ma, 'trap')
-  const first = history.back()
-  assert.equal(first.exited, false)
-  host.dispatch('popstate', { type: 'popstate' })
-  assert.deepEqual(log, ['toggle'], 'Back from a chat opens the list')
-  assert.equal(history.pushes, 1, 'popstate does not push another trap')
-  const second = history.back()
-  assert.equal(second.exited, true, 'Back again, with no new activation, leaves the app')
-  assert.equal(history.pushes, 1)
-  handle.stop()
-}
-
-// Forward returns to the trap. That arrival is not another Back, and the trap
-// stays armed so the next tap does not stack a second same-URL entry.
-{
-  const state = { settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'chat' }
-  const log = []
-  const history = createHistory()
-  const host = createHost({ history, backState: () => state, userActivation: { isActive: true } })
-  bind(host)
-  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
-  assert.equal(history.pushes, 1)
-  history.back()
-  host.dispatch('popstate', { type: 'popstate', state: history.state })
-  assert.deepEqual(log, ['toggle'], 'Back from the trap opens the list')
-  history.forward()
-  host.dispatch('popstate', { type: 'popstate', state: history.state })
-  assert.deepEqual(log, ['toggle'], 'Forward onto the trap does not run Back again')
-  assert.equal(history.state.ma, 'trap')
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
-  assert.equal(history.pushes, 1, 'the restored trap stays armed, so a tap does not push another')
-  history.back()
-  host.dispatch('popstate', { type: 'popstate', state: history.state })
-  assert.deepEqual(log, ['toggle', 'toggle'], 'Back from the restored trap still runs')
-  assert.equal(history.pushes, 1)
-  handle.stop()
-}
-
-{
-  const state = { settingsOpen: false, layout: 'narrow', drawerOpen: true, screen: 'chat' }
-  const log = []
-  const history = createHistory()
-  const host = createHost({ history, backState: () => state, userActivation: { isActive: true } })
-  bind(host)
-  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
-  // The button that opened the drawer is itself an activation.
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
-  assert.equal(history.pushes, 1)
-  const step = history.back()
-  assert.equal(step.exited, false, 'this Back stays inside the app')
-  host.dispatch('popstate', { type: 'popstate' })
-  assert.deepEqual(log, ['toggle'], 'Back closes the drawer the button opened')
-  assert.equal(history.pushes, 1)
-  handle.stop()
-}
-
-{
-  const state = { settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'other' }
-  const log = []
-  const history = createHistory()
-  const host = createHost({ history, backState: () => state, userActivation: { isActive: true } })
-  bind(host)
-  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
-  host.dispatch('mousedown', { type: 'mousedown', isTrusted: true })
-  history.back()
-  host.dispatch('popstate', { type: 'popstate' })
-  assert.deepEqual(log, [['panel', null]], 'Back from another panel returns to the conversation')
-  handle.stop()
-}
-
-{
+  const world = { session: null, panelId: null, settings: false }
+  const buttons = options.buttons ?? []
   const dialog = {
-    querySelector: () => null,
-    querySelectorAll: () => [],
     clicks: 0,
-    click () { this.clicks += 1 },
+    querySelector: (sel) => (sel === 'nav' ? { querySelectorAll: (q) => (q === 'button[type="button"]' ? buttons : []) } : null),
+    querySelectorAll: () => [],
+    click () { this.clicks += 1; world.settings = false },
   }
-  const state = { settingsOpen: true, layout: 'narrow', drawerOpen: false, screen: 'chat' }
-  const log = []
-  const history = createHistory()
   const host = createHost({
-    history,
-    backState: () => state,
-    userActivation: { isActive: true },
-    query: (sel) => (String(sel).includes('settings') ? dialog : undefined),
+    history: options.history ?? createHistory(),
+    width: options.width ?? 390,
+    coarse: options.coarse,
+    displayMode: options.displayMode,
+    userAgent: options.userAgent,
+    userActivation: options.userActivation === undefined ? { isActive: true } : options.userActivation,
+    query (sel) {
+      const text = String(sel)
+      if (text.includes('settings')) return world.settings ? dialog : null
+      return frame.query(sel)
+    },
+  })
+  const ctx = {
+    get (name) {
+      if (name === 'layout') {
+        return {
+          toggleSidebar () {
+            log.push('toggle')
+            frame.collapsed = !frame.collapsed
+          },
+          selectPanel (id) {
+            log.push(['panel', id])
+            world.panelId = id
+          },
+          panelInfo: {
+            getSnapshot: () => ({ activePanelId: world.panelId }),
+            subscribe () { return () => {} },
+          },
+        }
+      }
+      if (name === 'sessions') {
+        return {
+          list: {
+            getSnapshot () {
+              if (world.session == null) return { byId: {} }
+              return { byId: { [world.session]: { id: world.session, retainedBy: { mainView: 1 } } } }
+            },
+            subscribe () { return () => {} },
+          },
+        }
+      }
+      if (name === 'uiWorkspace') {
+        return {
+          openSession (id) { log.push(['session', id]); world.session = id },
+          clearMain () { log.push(['session', null]); world.session = null },
+        }
+      }
+      return undefined
+    },
+    slots: options.slots ?? { entries () { return [] } },
+  }
+  return { log, frame, world, host, ctx, dialog, buttons }
+}
+
+function act (host, change) {
+  if (typeof change === 'function') change()
+  host.dispatch('click', { type: 'click', isTrusted: true })
+}
+
+// start → open panel → chat A → open panel → chat B.
+// Back: panel → chat A → panel → first screen → leave.
+{
+  const { log, frame, world, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  assert.equal(host.history.pushes, 0, 'the first screen is labeled in place')
+  assert.equal(host.history.state.ma, 'nav')
+  act(host, () => { frame.collapsed = false })
+  act(host, () => { frame.collapsed = true; world.session = 'A' })
+  act(host, () => { frame.collapsed = false })
+  act(host, () => { frame.collapsed = true; world.session = 'B' })
+  assert.equal(host.history.pushes, 4, 'each screen is one history entry')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log.splice(0), [['session', 'A'], 'toggle'])
+  assert.equal(frame.collapsed, false, 'Back from chat B opens the panel')
+  assert.equal(world.session, 'A')
+  step = goBack(host)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Back from that panel returns to chat A')
+  assert.equal(world.session, 'A')
+  step = goBack(host)
+  assert.deepEqual(log.splice(0), [['session', null], 'toggle'])
+  assert.equal(frame.collapsed, false, 'Back from chat A opens the panel')
+  assert.equal(world.session, null)
+  step = goBack(host)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Back from that panel is the first screen')
+  assert.equal(world.session, null)
+  step = goBack(host)
+  assert.equal(step.exited, true, 'the next Back leaves the app')
+  assert.deepEqual(log, [])
+  assert.equal(host.history.pushes, 4, 'Back does not push another entry')
+  handle.stop()
+}
+
+// Opening and then closing the panel. Closing is a step, so the first Back
+// reopens it. Forward returns to the closed panel without a new entry.
+{
+  const { log, frame, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { frame.collapsed = false })
+  act(host, () => { frame.collapsed = true })
+  assert.equal(host.history.pushes, 2, 'closing the panel is its own step')
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  assert.equal(host.history.pushes, 2, 'a click that changes nothing adds no step')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, false, 'Back reopens the panel')
+  host.history.forward()
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Forward closes the panel again')
+  assert.equal(host.history.pushes, 2, 'Forward does not push')
+  goBack(host)
+  goBack(host)
+  assert.equal(frame.collapsed, true, 'Back from the reopened panel is the first screen')
+  step = goBack(host)
+  assert.equal(step.exited, true, 'the next Back leaves the app')
+  handle.stop()
+}
+
+// Settings sections, including one the swipe skips. Back walks the real
+// sections and then closes Settings.
+{
+  const rows = [
+    { id: 'mobile-access', order: 30 },
+    { id: 'plugins', order: 15 },
+    { id: 'general', order: 0 },
+    { id: 'models', order: 10 },
+  ]
+  const order = ['general', 'models', 'plugins', 'mobile-access']
+  const buttons = order.map((id) => ({
+    id,
+    clicks: 0,
+    current: id === 'general' ? 'true' : null,
+    getAttribute (name) {
+      if (name === 'aria-current') return this.current
+      if (name === 'type') return 'button'
+      return null
+    },
+    click () {
+      for (const button of buttons) button.current = button === this ? 'true' : null
+      this.clicks += 1
+    },
+  }))
+  const { log, world, host, ctx, dialog } = navigationHost({
+    buttons,
+    slots: {
+      entries (name) {
+        if (name !== 'settings.section') return []
+        return rows.map((row) => ({ options: { id: row.id, order: row.order } }))
+      },
+    },
   })
   bind(host)
-  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
-  host.dispatch('touchend', { type: 'touchend', isTrusted: true })
-  history.back()
-  const before = history.pushes
-  host.dispatch('popstate', { type: 'popstate' })
-  assert.equal(dialog.clicks, 1, 'Back closes Settings')
-  assert.deepEqual(log, [], 'and does not also toggle the list')
-  assert.equal(history.pushes, before, 'the synthetic close does not arm a new trap')
+  const handle = installNavigationGestures(ctx, {
+    edgeSwipe: false, swipeAnywhere: false, trackpadSwipe: false, backInApp: true, settingsSwipe: true,
+  }, host)
+  act(host, () => { world.settings = true })
+  assert.equal(host.history.state.place.settings, 'general')
+  const swipeLeft = (y) => {
+    host.dispatch('touchstart', touch(220, y))
+    host.dispatch('touchmove', touch(80, y + 2))
+    host.dispatch('touchend', { type: 'touchend', isTrusted: true, touches: [] })
+  }
+  swipeLeft(80)
+  assert.equal(buttons[1].clicks, 1, 'the first swipe lands on Models')
+  assert.equal(buttons[2].clicks, 0, 'and does not open Plugins')
+  swipeLeft(120)
+  assert.equal(buttons[3].clicks, 1, 'the next swipe reaches the section after Plugins')
+  assert.equal(host.history.pushes, 3, 'opening Settings and each section are steps')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(buttons[1].clicks, 2, 'Back returns to Models')
+  assert.equal(buttons[2].clicks, 0, 'Back does not open Plugins either')
+  step = goBack(host)
+  assert.equal(buttons[0].clicks, 1, 'Back returns to General')
+  step = goBack(host)
+  assert.equal(dialog.clicks, 1, 'Back from the first section closes Settings')
+  assert.equal(world.settings, false)
+  assert.deepEqual(log, [], 'closing Settings does not toggle the panel')
+  step = goBack(host)
+  assert.equal(step.exited, true, 'the next Back leaves the app')
+  assert.equal(host.history.pushes, 3, 'those Backs do not push')
+  handle.stop()
+}
+
+// Another panel is a step. Back returns to the conversation.
+{
+  const { log, world, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.panelId = 'plugins' })
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log, [['panel', null]], 'Back from another panel returns to the conversation')
+  assert.equal(world.panelId, null)
+  handle.stop()
+}
+
+// A wide installed app keeps Back, but only for steps the user took.
+{
+  const { log, frame, host, ctx } = navigationHost({
+    width: 1200,
+    coarse: false,
+    drawer: false,
+    displayMode: 'standalone',
+    userAgent: 'Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
+  })
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  assert.equal(sidebarShut(host.document), true)
+  let step = goBack(host)
+  assert.equal(step.exited, true, 'Back on the first screen leaves')
+  assert.deepEqual(log, [], 'it does not open a sidebar the user did not open')
+  act(host, () => { frame.collapsed = false })
+  step = goBack(host)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Back closes the sidebar the user opened')
+  step = goBack(host)
+  assert.equal(step.exited, true)
+  handle.stop()
+}
+{
+  const { host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const history = host.history
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: false })
+  assert.equal(history.pushes, 0, 'an untrusted pointerup does not record a step')
+  host.dispatch('keydown', { type: 'keydown', key: 'Escape', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a trusted Escape that changes nothing is not a step')
+  host.dispatch('pointerdown', { type: 'pointerdown', pointerType: 'touch', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a touch pointerdown does not record a step')
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a pointerup that changes nothing adds no step')
+  assert.equal(history.state.ma, 'nav', 'the first screen keeps the current URL entry')
   handle.stop()
 }
 
 {
-  // No userActivation at all: a trusted pointerup still arms, a synthetic
-  // Escape still does not.
-  const history = createHistory()
-  const host = createHost({
-    history,
-    backState: () => ({ settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'chat' }),
-  })
+  const { frame, host, ctx } = navigationHost({ userActivation: { isActive: false } })
   bind(host)
-  const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
-  host.dispatch('keydown', { type: 'keydown', key: 'Escape', isTrusted: false })
-  assert.equal(history.pushes, 0)
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
-  assert.equal(history.pushes, 1)
-  handle.stop()
-}
-
-{
-  const history = createHistory()
-  const host = createHost({
-    history,
-    userActivation: { isActive: false },
-    backState: () => ({ settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'none' }),
-  })
-  bind(host)
-  const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
-  assert.equal(history.pushes, 0, 'an idle user activation does not arm')
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { frame.collapsed = false })
+  assert.equal(host.history.pushes, 0, 'an idle user activation does not record a step')
   handle.stop()
 }
 
 {
   const history = createHistory({ ma: 'trap' })
-  const host = createHost({
-    history,
-    userActivation: { isActive: true },
-    backState: () => ({ settingsOpen: false, layout: 'narrow', drawerOpen: false, screen: 'chat' }),
-  })
+  const { host, ctx } = navigationHost({ history })
   bind(host)
-  const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
   host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
-  assert.equal(history.pushes, 0, 'a page that loaded on the trap is already armed')
+  assert.equal(history.pushes, 0, 'a pointerup that changes nothing adds no step')
+  assert.equal(history.replaces, 1)
+  assert.equal(history.state.ma, 'nav', 'a page that loaded on the old trap is relabeled with the live screen')
   handle.stop()
 }
+
 
 {
   const normalized = normalizeGestureFlags(undefined)
@@ -1087,61 +1230,6 @@ function settingsLedgerHost (rows, activeIndex, buttonCount = rows.length) {
   host.dispatch('touchstart', touch(10, 80))
   host.dispatch('touchmove', touch(90, 82))
   assert.deepEqual(log, [], 'a right swipe from the strip still does not open it')
-  handle.stop()
-}
-
-function armAndBack (host) {
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
-  host.history.back()
-  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
-}
-
-// Rule 4: a phone with another panel open returns to the conversation.
-{
-  const frame = makeShell({ collapsed: true, drawer: true, globalPanel: true })
-  const log = []
-  const history = createHistory()
-  const host = createHost({
-    history,
-    width: 390,
-    displayMode: 'standalone',
-    userActivation: { isActive: true },
-    query: (sel) => frame.query(sel),
-  })
-  bind(host)
-  assert.equal(readScreen(host.document), 'other')
-  assert.equal(sidebarShut(host.document), true)
-  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
-  armAndBack(host)
-  assert.deepEqual(log, [['panel', null]], 'Back from another panel selects the conversation')
-  handle.stop()
-}
-
-// Rules 5 and 6 on a wide installed app: the frame has no data-sidebar.
-{
-  const frame = makeShell({ collapsed: true, drawer: false })
-  const log = []
-  const history = createHistory()
-  const host = createHost({
-    history,
-    width: 1200,
-    coarse: false,
-    displayMode: 'standalone',
-    userAgent: 'Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
-    userActivation: { isActive: true },
-    query: (sel) => frame.query(sel),
-  })
-  bind(host)
-  assert.equal(frame.query('[data-sidebar]'), null)
-  assert.equal(readScreen(host.document), 'chat')
-  assert.equal(sidebarShut(host.document), true)
-  const handle = installNavigationGestures(layoutCtx(log), flagsWith('backInApp'), host)
-  armAndBack(host)
-  assert.deepEqual(log, ['toggle'], 'Back on a wide shut sidebar opens it')
-  frame.collapsed = false
-  armAndBack(host)
-  assert.deepEqual(log, ['toggle'], 'Back on a wide open sidebar does nothing')
-  assert.equal(sidebarShut(host.document), false)
   handle.stop()
 }
 
