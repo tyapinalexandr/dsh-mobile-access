@@ -272,6 +272,8 @@ const EN = {
   settingsRefresh: '🔄 Refresh',
   settingsBusy: 'The previous tap is still being handled.',
   settingsServicesLoading: 'Services are still loading. Try again in a few seconds.',
+  botRuntimeLoading: 'The bot is still loading. Try again in a moment.',
+  settingsHandleFailed: 'Could not handle that. Try again in a moment.',
   settingsModelButton: '🧠 Model and thinking',
   contextButton: '🪟 Window: {tier} ⌄ (all chats)',
   presetButton: '🤖 Mode: {mode} ⌄',
@@ -476,6 +478,8 @@ const RU = {
   settingsRefresh: '🔄 Обновить',
   settingsBusy: 'Предыдущее нажатие ещё выполняется.',
   settingsServicesLoading: 'Сервисы ещё загружаются. Повторите через несколько секунд.',
+  botRuntimeLoading: 'Бот ещё загружается. Повторите чуть позже.',
+  settingsHandleFailed: 'Не удалось обработать запрос. Повторите чуть позже.',
   settingsModelButton: '🧠 Модель и размышление',
   contextButton: '🪟 Окно: {tier} ⌄ (все чаты)',
   presetButton: '🤖 Режим: {mode} ⌄',
@@ -1189,6 +1193,7 @@ export function resolvePreferredContextTier (tiers, preference) {
   const normalized = normalizeContextTiers(tiers)
   if (normalized.length === 0) return undefined
   const pref = typeof preference === 'string' && preference !== '' ? preference.toLowerCase() : 'max'
+  // Same end state as an unknown tier id: walk to the smallest catalog row (provider default for `min`).
   if (pref === 'min') {
     let smallest = normalized[0]
     for (const row of normalized) {

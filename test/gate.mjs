@@ -1756,9 +1756,22 @@ if (!SIGN_IN) assert.match(String(status.public.signInMessage), /MOBILE_ACCESS_G
   const ignored = await send(delivery({ update_id: 2 }, good))
   assert.equal(ignored.status, 200)
 
-  // A message is acknowledged before it is handled, and dropped loudly while no
-  // runtime is mounted — an acknowledged update is never redelivered, so the
-  // loss has to be visible in the log.
+  // A message is acknowledged before it is handled; while no runtime is mounted
+  // the sender is told to wait — not left in silence.
+  const TOKEN = '424242:TEST-TOKEN-NOT-A-REAL-BOT-SECRET'
+  const TOKEN_REF = 'MOBILE_ACCESS_TELEGRAM_BOT_TOKEN'
+  const premountOutbound = []
+  const premountFetch = globalThis.fetch
+  savedRefs.set(TOKEN_REF, TOKEN)
+  globalThis.fetch = async (url, init) => {
+    const target = String(url)
+    const method = target.slice(target.lastIndexOf('/') + 1)
+    premountOutbound.push({ method, body: JSON.parse(String(init?.body ?? '{}')) })
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
   const warnings = []
   const realWarn = ctx.logger.warn
   ctx.logger.warn = (line) => warnings.push(String(line))
@@ -1767,9 +1780,12 @@ if (!SIGN_IN) assert.match(String(status.public.signInMessage), /MOBILE_ACCESS_G
     assert.equal(accepted.status, 200)
   } finally {
     ctx.logger.warn = realWarn
+    globalThis.fetch = premountFetch
+    savedRefs.delete(TOKEN_REF)
   }
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /before the bot runtime was mounted/)
+  assert.match(warnings[0], /arrived before bot runtime mounted/)
+  assert.match(String(premountOutbound.at(-1)?.body?.text ?? ''), /still loading|ещё загружается/i)
 
   // The internet gate lets this one path through, or Telegram would be redirected
   // into a sign-in page it cannot use.
@@ -2404,8 +2420,18 @@ async function pickerScenarios () {
       },
     })
 
+    // A thrown handler still answers the sender briefly, without leaking details.
+    globalThis.__mobileAccessThrowOnHandle = true
+    outbound.length = 0
+    warnings.length = 0
+    const failed = await deliver(message('/status'))
+    assert.equal(failed.status, 200)
+    await settle()
+    assert.match(warnings.join('\n'), /handle failed/)
+    assert.match(sentTexts().join('\n'), /Could not handle that|Не удалось обработать/)
+
     // Unmounting clears the seam before it stops the bot: a delivery that arrives
-    // afterwards is dropped loudly rather than handed to a half-disposed bot.
+    // afterwards is queued and the sender is told to wait.
     assert.equal(typeof disposeBot, 'function', 'the runtime hands back a disposer')
     disposeBot()
     outbound.length = 0
@@ -2414,8 +2440,8 @@ async function pickerScenarios () {
     assert.equal(afterDisposal.status, 200, 'the receiver keeps acknowledging')
     await settle()
     assert.equal(controller.created, 1, 'and nothing reaches the Session controller')
-    assert.equal(outbound.length, 0, 'and nothing is sent to the chat')
-    assert.match(warnings.join('\n'), /before the bot runtime was mounted/)
+    assert.match(sentTexts().join('\n'), /still loading|ещё загружается/i)
+    assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
   } finally {
     globalThis.fetch = realFetch
     ctx.logger.warn = realWarn

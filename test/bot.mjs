@@ -13,7 +13,7 @@ import { homedir } from 'node:os'
 
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
 import {
-  MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
+  MENU_CAP, MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
   renderAccessMenu, renderFastMenu, renderStatus, renderStatusFacts, renderSettings, renderContextTiersMenu,
   renderAgentPresetsMenu, agentPresetDisplayName, formatTokenCount, formatContextStatusLine, resolvePreferredContextTier,
   readContextPreference, formatContextDefaultLabel,
@@ -4558,10 +4558,7 @@ function tieredProviderSettings (layers = {}) {
   const catalog = [{
     id: 'deepseek-flash',
     hasFast: true,
-    contextTiers: [
-      { id: '256k', tokens: 256000 },
-      { id: '500k', tokens: 500000 },
-    ],
+    contextTiers: ['256k', '500k'],
   }]
   const llm = {
     listConfigurableProviders: () => [{
@@ -4712,29 +4709,31 @@ scenario('context-status-untrusted-preference', () => {
   assert.doesNotMatch(line, /→/)
 })
 
-scenario('context-preference-min-user-layer', async () => {
-  const tiered = tieredProviderSettings({ user: { context: 'min' } })
-  const { world } = settingsContextWorld({
-    userModelOptions: { 'deepseek-flash': { fast: false } },
-    baseModelOptions: {},
-    services: { ...tiered },
+scenario('context-menu-explicit-tier', async () => {
+  const tiered = tieredProviderSettings({
+    user: { modelOptions: { 'deepseek-flash': { fast: false, context: '256k' } } },
   })
+  const { world } = settingsContextWorld({ services: { ...tiered } })
   world.bot.start()
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
-  const button = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':d'))
-  assert.ok(button !== undefined)
-  assert.match(String(button.text), /Default \(256k\)/)
-  assert.doesNotMatch(String(button.text), /500k/)
+  const rows = lastKeyboard(world.api).flat()
+  const tier256 = rows.find((row) => /256k/.test(String(row.text)))
+  const tier500 = rows.find((row) => /500k/.test(String(row.text)))
+  assert.match(String(tier256?.text ?? ''), /✓/)
+  assert.doesNotMatch(String(tier500?.text ?? ''), /✓/)
 })
 
-scenario('context-preference-min-base-layer', async () => {
-  const tiered = tieredProviderSettings({ base: { context: 'min' } })
+scenario('context-default-unreliable-ack', async () => {
+  const messages = botMessages('en')
+  const tiered = tieredProviderSettings()
   const { world } = settingsContextWorld({
     userModelOptions: { 'deepseek-flash': { fast: false } },
-    baseModelOptions: {},
+    projectionValues: {
+      contextPressure: { contextWindow: 500000, projectedTokens: 400000 },
+    },
     services: { ...tiered },
   })
   world.bot.start()
@@ -4742,10 +4741,73 @@ scenario('context-preference-min-base-layer', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
-  const button = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':d'))
-  assert.ok(button !== undefined)
-  assert.match(String(button.text), /Default \(256k\)/)
-  assert.doesNotMatch(String(button.text), /500k/)
+  const defaultBtn = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':d'))
+  assert.ok(defaultBtn !== undefined)
+  assert.doesNotMatch(String(defaultBtn.text), /500k/)
+  await world.bot.handle(readUpdate(press('42', '42', defaultBtn.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  const plainDefault = messages.contextSet
+    .replace('{model}', 'deepseek-flash')
+    .replace('{tier}', messages.contextDefaultPlain)
+  assert.ok(text.startsWith(plainDefault), `expected plain default ack, got: ${text.slice(0, 140)}`)
+  assert.doesNotMatch(text.slice(0, plainDefault.length + 40), /500k|⚠️/)
+})
+
+scenario('stale-k-nav-foreign-kind', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const settingsId = lastKeyboard(world.api).flat().find((row) => row.callback_data.startsWith('s:')).callback_data.split(':')[1]
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  await world.bot.handle(readUpdate(press('42', '42', `k:${settingsId}:nav`)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+  assert.match(
+    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)?.params?.text ?? ''),
+    /out of date|устарел/i,
+  )
+})
+
+scenario('stale-k-nav-expired', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const nav = settingsContextButton(world.api)
+  const menuId = nav.callback_data.split(':')[1]
+  world.bot.menus.byId.get(menuId).at = Date.now() - MENU_TTL_MS - 1
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  await world.bot.handle(readUpdate(press('42', '42', nav.callback_data)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+  assert.match(
+    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)?.params?.text ?? ''),
+    /out of date|устарел/i,
+  )
+})
+
+scenario('stale-k-nav-evicted', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const nav = settingsContextButton(world.api)
+  const contextMenuId = nav.callback_data.split(':')[1]
+  assert.ok(world.bot.menus.byId.has(contextMenuId))
+  for (let i = 0; i < MENU_CAP; i += 1) {
+    world.bot.menus.put('42', { kind: 'eviction-probe', i })
+  }
+  assert.equal(world.bot.menus.byId.has(contextMenuId), false)
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  await world.bot.handle(readUpdate(press('42', '42', nav.callback_data)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+  assert.match(
+    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)?.params?.text ?? ''),
+    /out of date|устарел/i,
+  )
 })
 
 scenario('context-unknown-no-guessed-tier', async () => {
@@ -4884,6 +4946,25 @@ scenario('settings-late-services', async () => {
   servicesReady = true
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   assert.match(sentTexts(world.api).at(-1), /Chat settings|Настройки чата/)
+})
+
+scenario('settings-late-services-keeps-banner', async () => {
+  const messages = botMessages('en')
+  const { world } = settingsContextWorld()
+  const originalGet = world.bot.ctx.get.bind(world.bot.ctx)
+  world.bot.ctx.get = (name) => {
+    if (name === 'settings' || name === 'llm') return undefined
+    return originalGet(name)
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const banner = messages.contextSet.replace('{model}', 'deepseek-flash').replace('{tier}', '500k')
+  await world.bot.refreshSettings('42', messages, 77, banner)
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  assert.match(text, new RegExp(`^${banner.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  assert.match(text, /still loading|Services are still loading/i)
 })
 
 scenario('stale-binding-k-nav', async () => {

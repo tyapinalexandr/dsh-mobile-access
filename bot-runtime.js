@@ -332,6 +332,10 @@ export class TelegramBot {
    * @param update - a classified update from `readUpdate`.
    */
   async handle (update) {
+    if (globalThis.__mobileAccessThrowOnHandle === true) {
+      globalThis.__mobileAccessThrowOnHandle = false
+      throw new Error('handle probe')
+    }
     // A start that could not reach Telegram leaves the note. The next update
     // is the retry: waiting for another process start would usually outlive
     // the ten-minute note.
@@ -1170,7 +1174,11 @@ export class TelegramBot {
       return
     }
     if (!this.settingsServicesReady()) {
-      await this.say(chatId, messages.settingsServicesLoading)
+      const loading = messages.settingsServicesLoading
+      const text = typeof options.banner === 'string' && options.banner !== ''
+        ? `${options.banner}\n\n${loading}`
+        : loading
+      await this.deliver(chatId, text, undefined, options.edit)
       return
     }
     const facts = await this.collectFacts(chatId, messages)
@@ -1184,6 +1192,9 @@ export class TelegramBot {
         sessionId,
         selection: model,
         tiers: tier.tiers,
+        fallbackId: tier.fallback,
+        fallbackLabelReliable: tier.fallbackLabelReliable,
+        explicitTier: tier.explicit,
       })
     }
     const menuId = this.menus.put(chatId, { kind: 'settings', sessionId, offered, contextMenuId })
@@ -1831,15 +1842,7 @@ export class TelegramBot {
     if (config === null || typeof config !== 'object') return undefined
     const userRoot = pathOf(row?.user, entry.settingsPath)
     const baseRoot = pathOf(row?.base, entry.settingsPath)
-    const mergedContext = (userRoot !== null && typeof userRoot === 'object'
-      && typeof userRoot.context === 'string' && userRoot.context !== '')
-      ? userRoot.context
-      : (baseRoot !== null && typeof baseRoot === 'object'
-        && typeof baseRoot.context === 'string' && baseRoot.context !== ''
-        ? baseRoot.context
-        : (typeof config.context === 'string' && config.context !== '' ? config.context : undefined))
-    const mergedConfig = mergedContext !== undefined ? { ...config, context: mergedContext } : config
-    return { entry, row, config: mergedConfig, userRoot, baseRoot }
+    return { entry, row, config, userRoot, baseRoot }
   }
 
   /**
@@ -2401,6 +2404,8 @@ export class TelegramBot {
       selection: model,
       tiers: tier.tiers,
       fallbackId: tier.fallback,
+      fallbackLabelReliable: tier.fallbackLabelReliable,
+      explicitTier: tier.explicit,
     })
     const view = renderContextTiersMenu({
       tiers: tier.tiers,
@@ -2458,8 +2463,12 @@ export class TelegramBot {
   async pickContextTier (callbackId, update, menuId, index, messages) {
     if (index === 'nav') {
       const menu = this.menus.get(menuId, update.chatId)
+      if (menu?.kind !== 'context-tiers') {
+        await this.answerCall(callbackId, messages.menuStale)
+        return
+      }
       const boundNav = this.bindings.get(update.chatId)
-      if (menu?.sessionId !== undefined && menu.sessionId !== boundNav) {
+      if (menu.sessionId !== undefined && menu.sessionId !== boundNav) {
         await this.answerCall(callbackId, messages.menuStale)
         return
       }
@@ -2518,13 +2527,18 @@ export class TelegramBot {
       const outcome = await this.setContextTier(selection, tierId, messages)
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
+      const reliableDefault = menu.fallbackLabelReliable !== false
       const label = tierId === null
-        ? (tierLabelFromTokens(tier) ?? messages.headerDefault)
+        ? (reliableDefault
+          ? (tierLabelFromTokens(tier) ?? messages.headerDefault)
+          : messages.contextDefaultPlain)
         : (tierTokens(menu.tiers, tierId) ?? tierId)
       const values = bound === undefined ? undefined : await this.projectionValues(bound)
       const used = contextPressureUsed(values?.contextPressure)
       const tierTokensCount = tier.tokens ?? tier.contextWindow
-      const small = isTokenCount(used) && isTokenCount(tierTokensCount) && tierTokensCount < used
+      const small = tierId === null
+        ? (reliableDefault && isTokenCount(used) && isTokenCount(tierTokensCount) && tierTokensCount < used)
+        : (isTokenCount(used) && isTokenCount(tierTokensCount) && tierTokensCount < used)
       const modelName = typeof selection?.model === 'string' ? selection.model : messages.headerUnknown
       const fill = { model: modelName, tier: label }
       const line = small
@@ -2533,7 +2547,6 @@ export class TelegramBot {
           .replace('{tier}', fill.tier)
           .replace('{used}', isTokenCount(used) ? formatTokenCount(used) : String(used))
         : messages.contextSet.replace('{model}', fill.model).replace('{tier}', fill.tier)
-      await this.replace(update, line)
       await this.refreshSettings(update.chatId, messages, update.messageId, line)
     } finally {
       this.settingsBusy.delete(busyKey)
@@ -2575,7 +2588,6 @@ export class TelegramBot {
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
       const ack = outcome.text ?? messages.presetSetHere
-      await this.replace(update, ack)
       await this.refreshSettings(update.chatId, messages, update.messageId, ack)
     } finally {
       this.settingsBusy.delete(busyKey)
@@ -2618,7 +2630,6 @@ export class TelegramBot {
           if (run?.running === true) line += `\n${messages.teamNextStep}`
         } catch { /* state unknown */ }
       }
-      await this.replace(update, line)
       await this.refreshSettings(update.chatId, messages, update.messageId, line)
     } finally {
       this.settingsBusy.delete(busyKey)

@@ -160,6 +160,8 @@ import {
   normaliseBotToken,
   readBotIdentity,
   setWebhook,
+  sendMessage,
+  answerCallbackQuery,
 } from './telegram.js'
 import {
   MINI_APP_BODY_LIMIT,
@@ -2745,6 +2747,31 @@ export async function apply (ctx) {
   let botRuntime
 
   /**
+   * Tell the sender something went wrong without details — used when the runtime
+   * is not mounted yet or `handle` threw before answering.
+   *
+   * @param update - classified update from {@link readUpdate}.
+   * @param path - log tag: `premount` or `handle`.
+   */
+  const briefWebhookReply = async (update, path) => {
+    if (update.kind !== 'message' && update.kind !== 'callback') return
+    const state = await telegramState().catch(() => undefined)
+    const token = state?.token
+    if (token === undefined) return
+    const messages = botMessages(update.locale)
+    const text = path === 'premount' ? messages.botRuntimeLoading : messages.settingsHandleFailed
+    try {
+      if (update.kind === 'callback' && update.callbackId !== '') {
+        await answerCallbackQuery({ token, callbackId: update.callbackId, text })
+      } else if (update.kind === 'message' && update.chatId !== '') {
+        await sendMessage({ token, chatId: update.chatId, text })
+      }
+    } catch {
+      // Best effort: the HTTP response is already acknowledged.
+    }
+  }
+
+  /**
    * The bot runtime, mounted once the services it talks to exist.
    *
    * It needs the Session controller (prompt, cancel, model selection), the file
@@ -2837,20 +2864,22 @@ export async function apply (ctx) {
     const runtime = botRuntime
     if (runtime === undefined) {
       try {
-        ctx.logger.warn('mobile access: a Telegram update arrived before the bot runtime was mounted; it was acknowledged and dropped')
+        ctx.logger.warn(`mobile access: Telegram update ${update_.kind} chat=${update_.chatId} user=${update_.userId} arrived before bot runtime mounted`)
       } catch {
         // Logging is best effort and must not break the receiver.
       }
+      await briefWebhookReply(update_, 'premount')
       return
     }
     try {
       await runtime.handle(update_)
     } catch (cause) {
       try {
-        ctx.logger.warn(`mobile access: a Telegram update failed: ${firstLine(cause)}`)
+        ctx.logger.warn(`mobile access: Telegram update handle failed chat=${update_.chatId} user=${update_.userId}: ${firstLine(cause)}`)
       } catch {
         // Logging is best effort.
       }
+      await briefWebhookReply(update_, 'handle')
     }
   }
 
