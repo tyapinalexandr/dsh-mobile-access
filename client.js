@@ -3182,7 +3182,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						if (onMountedWait != null) onMountedWait(null);
 						queueMicrotask(runFinish);
 					});
-					if (onMountedWait != null) onMountedWait(stop);
+					if (onMountedWait != null && !seen) onMountedWait(stop);
 				} catch {
 					queueMicrotask(runFinish);
 				}
@@ -3497,6 +3497,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			watch(serviceOf(ctx, "layout")?.panelInfo);
 			return () => {
 				disposed = true;
+				dropPendingRestoreMount();
 				sidebarPollStopped = true;
 				if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
 				if (onUserGesture === onGesture) onUserGesture = null;

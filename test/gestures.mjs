@@ -2680,13 +2680,111 @@ async function test14_session_restore_generations () {
     assert.deepEqual(mountStops, [1, 2], 'test 14 superseded gen 1 dropped then gen 2 after notify')
     const focusAfterWinner = focusTargets.length
     const pushesAfterWinner = host2.history.pushes
+    const replacesAfterWinner = host2.history.replaces
     mountNotifies[1]?.()
     await settle()
     assert.equal(world2.session, 'B', 'test 14 stale gen-1 mount notify does not change session away from B')
     assert.equal(focusTargets.length, focusAfterWinner, 'test 14 stale gen-1 mount notify does not focus again')
-    assert.equal(host2.history.pushes, pushesAfterWinner, 'test 14 stale gen-1 mount notify does not replace history')
+    assert.equal(host2.history.pushes, pushesAfterWinner, 'test 14 stale gen-1 mount notify does not push history')
+    assert.equal(host2.history.replaces, replacesAfterWinner, 'test 14 stale gen-1 mount notify does not replaceState')
     assert.equal(host2.history.state.place.session, 'B', 'test 14 history reflects winning place B after mount')
     handle2.stop()
+  }
+  {
+    let subscribeGens = 0
+    const mountStops = []
+    const mountNotifies = {}
+    const focusTargets = []
+    const base = navigationHostRight({ rightOpen: true, tabId: 'dock-b', tabKind: 'file' })
+    const { host: hostD, ctx: ctxD, world: worldD } = base
+    const prior = ctxD.get.bind(ctxD)
+    ctxD.get = (name) => {
+      const v = prior(name)
+      if (name === 'sidebarRight' && v) {
+        return {
+          ...v,
+          focus (id) { focusTargets.push(id); v.focus?.(id) },
+          mounted: {
+            getSnapshot: () => false,
+            subscribe (fn) {
+              const gen = subscribeGens += 1
+              const stop = () => { mountStops.push(gen) }
+              mountNotifies[gen] = fn
+              return stop
+            },
+          },
+        }
+      }
+      return v
+    }
+    bind(hostD)
+    const handleD = installNavigationGestures(ctxD, flagsWith('backInApp'), hostD)
+    act(hostD, () => { worldD.session = 'A' })
+    await settle()
+    act(hostD, () => { worldD.session = 'B' })
+    await settle()
+    const placeRestore = {
+      ...hostD.history.state.place,
+      session: 'A',
+      rightbar: 'open',
+      rightbarTab: { id: 'dock-c', kind: 'file' },
+    }
+    const navRestore = { ma: 'nav', place: placeRestore, seq: hostD.history.state.seq }
+    hostD.dispatch('popstate', { type: 'popstate', state: navRestore })
+    assert.equal(subscribeGens, 1, 'test 14 dispose while mount waits on one subscription')
+    assert.deepEqual(mountStops, [], 'test 14 mount stop not called before dispose')
+    const sessionBefore = worldD.session
+    const focusBefore = focusTargets.length
+    const pushesBefore = hostD.history.pushes
+    const replacesBefore = hostD.history.replaces
+    handleD.stop()
+    assert.deepEqual(mountStops, [1], 'test 14 dispose drops pending restore mount subscription')
+    mountNotifies[1]?.()
+    await settle()
+    assert.equal(worldD.session, sessionBefore, 'test 14 post-dispose mount notify does not change session')
+    assert.equal(focusTargets.length, focusBefore, 'test 14 post-dispose mount notify does not focus')
+    assert.equal(hostD.history.pushes, pushesBefore, 'test 14 post-dispose mount notify does not push history')
+    assert.equal(hostD.history.replaces, replacesBefore, 'test 14 post-dispose mount notify does not replaceState')
+  }
+  {
+    let subscribeGens = 0
+    const mountStops = []
+    const base = navigationHostRight({ rightOpen: true, tabId: 'dock-b', tabKind: 'file' })
+    const { host: hostS, ctx: ctxS, world: worldS } = base
+    const prior = ctxS.get.bind(ctxS)
+    ctxS.get = (name) => {
+      const v = prior(name)
+      if (name === 'sidebarRight' && v) {
+        return {
+          ...v,
+          mounted: {
+            getSnapshot: () => true,
+            subscribe (fn) {
+              const gen = subscribeGens += 1
+              const stop = () => { mountStops.push(gen) }
+              fn()
+              return stop
+            },
+          },
+        }
+      }
+      return v
+    }
+    bind(hostS)
+    const handleS = installNavigationGestures(ctxS, flagsWith('backInApp'), hostS)
+    act(hostS, () => { worldS.session = 'A' })
+    await settle()
+    const placeRestore = {
+      ...hostS.history.state.place,
+      session: 'A',
+      rightbar: 'open',
+      rightbarTab: { id: 'dock-c', kind: 'file' },
+    }
+    hostS.dispatch('popstate', { type: 'popstate', state: { ma: 'nav', place: placeRestore, seq: hostS.history.state.seq } })
+    await settle()
+    assert.deepEqual(mountStops, [], 'test 14 synchronous mounted notify leaves no pending wait handle')
+    handleS.stop()
+    assert.deepEqual(mountStops, [], 'test 14 stop after sync mount does not double-unsubscribe pending handle')
   }
   {
     const { host: host3, ctx: ctx3, world: world3 } = navigationHost()
