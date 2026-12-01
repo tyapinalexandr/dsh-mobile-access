@@ -6,6 +6,12 @@ import { readFile } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
+function extractAssertTail (output) {
+  const at = output.indexOf('AssertionError')
+  if (at < 0) return output.trim().split('\n').slice(-3).join(' ').trim()
+  return output.slice(at, at + 240).replace(/\s+/g, ' ').trim()
+}
+
 const clientPath = fileURLToPath(new URL('../client.js', import.meta.url))
 const gesturesPath = fileURLToPath(new URL('./gestures.mjs', import.meta.url))
 const original = await readFile(clientPath, 'utf8')
@@ -117,11 +123,11 @@ const mutations = [
   },
   {
     id: 'M26',
-    name: 'applyNavigationPlace keeps sidebarRightSnap null (stale) so mounted subscribe never runs',
+    name: 'applyNavigationPlace re-reads sidebarRight for mounted subscribe',
     apply (src) {
       return src.replace(
-        'if (target != null) applyRightbarPlace(ctx, target);\n\t\t\t\tconst next = readNavigationPlace(ctx, view);',
-        'const next = readNavigationPlace(ctx, view);',
+        'const mounted = sidebarRightSnap?.mounted;',
+        'const mounted = sidebarRightOf(ctx)?.mounted; /* M26 */',
       )
     },
     testHint: '26',
@@ -160,10 +166,10 @@ for (const mut of mutations) {
   const result = runGestures()
   const failed = result.status !== 0
   const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
-  const assertLine = output.split('\n').find((line) => line.includes("AssertionError") || line.includes("'test "))
-  const failedTest = output.match(/test \d+[^\n']*/)?.[0]
-    ?? assertLine?.match(/'([^']+)'/)?.[1]
-    ?? (failed ? output.split('\n').slice(-3).join(' ') : 'ok')
+  const failedTest = output.match(/AssertionError[^\n]*\n+([^\n]+)/)?.[1]?.trim()
+    ?? output.match(/'((?:test \d+)[^']*)'/)?.[1]
+    ?? output.match(/'([^']+)'/)?.[1]
+    ?? (failed ? extractAssertTail(output) : 'ok')
   rows.push({ mutation: mut.id, failed, hint: mut.testHint, output: failed ? failedTest : 'ok' })
 }
 

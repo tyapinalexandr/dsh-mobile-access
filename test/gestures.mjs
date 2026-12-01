@@ -2920,6 +2920,53 @@ async function test26_sidebarRight_lifecycle () {
     assert.equal(polls, pollsAtStop, 'test 26 stop() ends polling before service appears')
   }
   {
+    let sidebarGets = 0
+    let mountedSubscribeCalls = 0
+    const lateService = {
+      isExpanded: () => false,
+      toggleExpanded () {},
+      active: () => ({ id: 'dock', kind: 'file' }),
+      mounted: {
+        getSnapshot: () => true,
+        subscribe (fn) { mountedSubscribeCalls += 1; fn(); return () => {} },
+      },
+    }
+    const placeLate = {
+      panel: 'open', session: 'B', panelId: null, settings: null, rightbar: 'open', rightbarTab: { id: 'dock', kind: 'file' },
+    }
+    const historyLate = createHistory({ ma: 'nav', place: placeLate, seq: 2 })
+    historyLate.pushState({ ma: 'nav', place: { ...placeLate, session: 'B' }, seq: 3 }, '', 'https://example.test/app')
+    const frameLate = makeShell({ collapsed: false, drawer: false })
+    const hostLate = createHost({
+      history: historyLate,
+      width: 390,
+      coarse: true,
+      displayMode: 'standalone',
+      query: (sel) => frameLate.query(sel),
+    })
+    const ctxLate = {
+      get (name) {
+        if (name === 'layout') return { toggleSidebar () {} }
+        if (name === 'sidebarRight') {
+          sidebarGets += 1
+          if (sidebarGets < 5) return undefined
+          return lateService
+        }
+        if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { B: { id: 'B', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+        if (name === 'uiWorkspace') return { openSession () {} }
+        return undefined
+      },
+    }
+    bind(hostLate)
+    historyLate.pushState({ ma: 'nav', place: { ...placeLate, session: 'A' }, seq: 4 }, '', historyLate.lastHref)
+    const handleLate = installNavigationGestures(ctxLate, flagsWith('backInApp'), hostLate)
+    goBack(hostLate)
+    assert.equal(mountedSubscribeCalls, 0, 'test 26 applyNavigationPlace mounts subscribe from snap only (no live re-read)')
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    assert.ok(sidebarGets >= 5, 'test 26 poll path eventually sees sidebarRight after late mount')
+    handleLate.stop()
+  }
+  {
     const placeB = {
       panel: 'open', session: 'B', panelId: null, settings: null, rightbar: 'open', rightbarTab: { id: 'dock', kind: 'file' },
     }
@@ -3091,6 +3138,36 @@ async function test25_overlayLifecycle () {
     await settle()
     assert.equal(hostLate.history.pushes, 0, 'test 25 lost popstate: late overlay after 1500ms has no stub')
     handleLate.stop()
+  }
+  {
+    const { host: hostB1, ctx: ctxB1, world: worldB1 } = navigationHost()
+    bind(hostB1)
+    const handleB1 = installNavigationGestures(ctxB1, flagsWith('backInApp'), hostB1)
+    act(hostB1, () => { worldB1.session = 'A' })
+    await settle()
+    act(hostB1, () => { worldB1.session = 'B' })
+    await settle()
+    const menu1 = fakeOverlay({ 'data-menu-popup': '' }, hostB1.document, { escapesToClose: 1 })
+    hostB1.document.querySelectorAll = () => [menu1]
+    hostB1.dispatch('click', { type: 'click', isTrusted: true })
+    hostB1.mutate(hostB1.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    const pushesAtFirstOverlay = hostB1.history.pushes
+    menu1.disconnect()
+    hostB1.document.querySelectorAll = () => []
+    hostB1.mutate(hostB1.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    await new Promise((resolve) => setTimeout(resolve, 1020))
+    const menu2 = fakeOverlay({ 'data-menu-popup': '' }, hostB1.document, { escapesToClose: 1 })
+    hostB1.document.querySelectorAll = () => [menu2]
+    hostB1.dispatch('click', { type: 'click', isTrusted: true })
+    hostB1.mutate(hostB1.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    const navSessions = () => hostB1.history.places().filter((row) => row.ma === 'nav').map((row) => row.session)
+    assert.deepEqual(navSessions(), [null, 'A', 'B'], 'test 25 B1 nav stack stays [A, B] under double menu overlay')
+    assert.ok(hostB1.history.pushes >= pushesAtFirstOverlay + 1, 'test 25 B1 second menu overlay records another stub on B')
+    assert.equal(hostB1.history.state.place.session, 'B', 'test 25 B1 overlay stub B* keeps session B')
+    handleB1.stop()
   }
   handle.stop()
 }

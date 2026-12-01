@@ -3148,7 +3148,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const missingRight = sidebarRightSnap == null;
 				if (!(missingRight && target.rightbar === "none")) applyRightbarPlace(ctx, target);
 			}
-			const mounted = sidebarRightOf(ctx)?.mounted;
+			const mounted = sidebarRightSnap?.mounted;
 			if (mounted != null && typeof mounted.subscribe === "function" && target.rightbar !== "none") {
 				let seen = false;
 				try {
