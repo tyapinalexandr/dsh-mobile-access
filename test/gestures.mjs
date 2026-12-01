@@ -3158,10 +3158,10 @@ async function test25_overlayLifecycle () {
     const hostLate = createHost()
     bind(hostLate)
     const handleLate = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), hostLate)
-    const activatedAt = Date.now()
+    const clickAt = Date.now()
     hostLate.dispatch('click', { type: 'click', isTrusted: true })
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-    assert.ok(Date.now() - activatedAt >= 1500, 'test 25 lost popstate waits past activation window')
+    await new Promise((resolve) => setTimeout(resolve, 1600))
+    assert.ok(Date.now() - clickAt > 1500, 'test 25 lost popstate waits past 1500ms activation window')
     const overlays = []
     hostLate.document.querySelectorAll = () => overlays
     const lateDialog = fakeOverlay({}, hostLate.document)
