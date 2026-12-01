@@ -1112,14 +1112,23 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * Trackpad: pixel deltas only, summed for a quarter second. 80px of
 		 * horizontal travel, and at least twice the vertical, is one gesture.
 		 * A decaying horizontal tail is that gesture's coast, not a new one.
-		 * A tick at least this large that grows past that coast, or reverses,
-		 * is the next swipe and is allowed to start at once.
+		 * A tick at least this large, and at least {@link WHEEL_COAST_GROWTH}
+		 * times the coast's latest tick, or one that reverses, is the next
+		 * swipe and is allowed to start at once. A wobble of a pixel, or of
+		 * about ten percent, stays the same flick.
 		 */
 		const WHEEL_WINDOW_MS = 250;
 		const WHEEL_MIN_X = 80;
 		const WHEEL_AXIS_RATIO = 2;
 		const WHEEL_QUIET_MS = 300;
 		const WHEEL_COAST_MIN = 12;
+		// One flick's samples wander by about a pixel and by about ten percent
+		// while they slow down. Half a pixel of growth used to open a new sum,
+		// and two such sums finished inside that same tail. 1.5× is past both
+		// of those wobbles (ten percent is 1.1×; one pixel on a 12px tick is
+		// about 1.08×) and still under the next swipe, which arrives at several
+		// times the tail it follows.
+		const WHEEL_COAST_GROWTH = 1.5;
 
 		/**
 		 * Fill every switch, defaulting each one on.
@@ -1178,13 +1187,14 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * tick, and a vertical run stayed in the sum. A Mac trackpad coasts for
 		 * a second or two, so the next swipe was dropped until that stopped,
 		 * and a swipe straight after a vertical scroll lost the ratio to the
-		 * pixels still in the sum. A tick that is smaller than the coast, and
-		 * one that merely holds the level the flick just fired at, is still
-		 * that coast. One that grows past it, or reverses, and is at least
-		 * {@link WHEEL_COAST_MIN}, starts a new sum immediately; the ticks
-		 * that follow may hold that new level. A horizontal tick after a
-		 * vertical sum starts its own sum too. One sample on its own never
-		 * finishes that new sum: a single inertia spike stays the coast.
+		 * pixels still in the sum. A tick that is smaller than the coast, one
+		 * that merely holds its level, and one that only wobbles by a pixel
+		 * or by about ten percent, is still that coast. The next swipe has
+		 * to reach {@link WHEEL_COAST_GROWTH} times the coast's latest tick,
+		 * and at least {@link WHEEL_COAST_MIN}; the ticks that follow may
+		 * hold that new level. A horizontal tick after a vertical sum starts
+		 * its own sum too. One sample on its own never finishes that new
+		 * sum: a single inertia spike stays the coast.
 		 *
 		 * @param {object | null} state - the accumulator returned last time.
 		 * @param {{ deltaX?: number, deltaY?: number, deltaMode?: number, ctrlKey?: boolean, time?: number }} sample
@@ -1212,10 +1222,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				let burstY = Number(state.burstY ?? 0);
 				let burstN = Number(state.burstN ?? 0);
 				let nextCoast = coast;
-				// Equals right after the flick are the rest of that flick.
-				// A tick that grows past the coast, or reverses, starts the
-				// next swipe; later ticks of that swipe may hold the new level.
-				const growing = sameWay && absX > coast + 0.5 && absX >= WHEEL_COAST_MIN;
+				// Equals, and a small wobble, are the rest of that flick. A tick
+				// that jumps by {@link WHEEL_COAST_GROWTH}, or reverses, starts
+				// the next swipe; later ticks of that swipe may hold the new level.
+				const growing = sameWay && absX >= WHEEL_COAST_MIN && absX >= coast * WHEEL_COAST_GROWTH;
 				const reversing = !sameWay && absX >= WHEEL_COAST_MIN;
 				const continuing = burstN > 0 && sameWay && absX >= WHEEL_COAST_MIN && absX + 0.5 >= coast * 0.6;
 				if (reversing || growing) {
@@ -2265,7 +2275,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * A click is read on the way back up, after the shell has applied it.
 		 * `pointerdown` only notes the time, so a session list that updates in
-		 * the same turn can still record the step.
+		 * the same turn can still record the step. Back clears that note:
+		 * a store that publishes afterwards must not push, or it would drop
+		 * the entries Forward still has.
 		 *
 		 * @param {object} ctx
 		 * @param {object} view
@@ -2316,6 +2328,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const arrived = event?.state ?? history?.state;
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
 				restoring = true;
+				// The tap that led here is over. A store notification that
+				// arrives after this, still inside that tap's moment, would
+				// push whatever place it saw and cut off Forward.
+				activatedAt = 0;
 				try {
 					applyNavigationPlace(ctx, view, arrived.place);
 					place = arrived.place;

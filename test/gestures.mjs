@@ -130,6 +130,28 @@ assert.deepEqual(classifyTouch({ dx: 80, dy: 0 }), { kind: 'swipe', direction: '
   assert.deepEqual(followed, { direction: 'right' }, 'the next swipe fires during the coast, with no pause')
 }
 
+// One flick's tail wobbles while it slows down. A pixel of that, or about
+// ten percent, is still the same flick: one fire, not a new section per wobble.
+function firesOf (samples) {
+  let state = null
+  let fires = 0
+  for (let i = 0; i < samples.length; i += 1) {
+    const result = classifyWheel(state, { deltaX: samples[i], deltaY: 0, deltaMode: 0, ctrlKey: false, time: i * 16 })
+    state = result.state
+    if (result.fire != null) fires += 1
+  }
+  return fires
+}
+{
+  const pixelCoast = [-30, -28, -29, -26, -27, -24, -25, -22, -23, -20, -21, -18, -19, -16, -17, -14, -15, -12, -13, -10, -11, -8, -9]
+  assert.equal(firesOf(pixelCoast), 1, 'a coast that jitters by about a pixel fires once')
+}
+{
+  const envelope = [40, 36, 33, 30, 27, 24, 22, 20, 18, 16, 14, 12]
+  const tenPercent = envelope.map((value, i) => -Math.round(value * (i % 2 === 0 ? 0.9 : 1.1)))
+  assert.equal(firesOf(tenPercent), 1, 'a coast that jitters by about ten percent fires once')
+}
+
 {
   let state = null
   for (let i = 0; i < 10; i += 1) {
@@ -954,7 +976,10 @@ function navigationHost (options = {}) {
           },
           panelInfo: {
             getSnapshot: () => ({ activePanelId: world.panelId }),
-            subscribe () { return () => {} },
+            subscribe (fn) {
+              if (typeof options.onPanel === 'function') return options.onPanel(fn)
+              return () => {}
+            },
           },
         }
       }
@@ -965,7 +990,10 @@ function navigationHost (options = {}) {
               if (world.session == null) return { byId: {} }
               return { byId: { [world.session]: { id: world.session, retainedBy: { mainView: 1 } } } }
             },
-            subscribe () { return () => {} },
+            subscribe (fn) {
+              if (typeof options.onSessionList === 'function') return options.onSessionList(fn)
+              return () => {}
+            },
           },
         }
       }
@@ -1155,18 +1183,21 @@ function act (host, change) {
   handle.stop()
 }
 {
-  const { host, ctx } = navigationHost()
+  const { frame, world, host, ctx } = navigationHost()
   bind(host)
   const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
   const history = host.history
-  host.dispatch('pointerup', { type: 'pointerup', isTrusted: false })
-  assert.equal(history.pushes, 0, 'an untrusted pointerup does not record a step')
-  host.dispatch('keydown', { type: 'keydown', key: 'Escape', isTrusted: true })
-  assert.equal(history.pushes, 0, 'a trusted Escape that changes nothing is not a step')
-  host.dispatch('pointerdown', { type: 'pointerdown', pointerType: 'touch', isTrusted: true })
-  assert.equal(history.pushes, 0, 'a touch pointerdown does not record a step')
   host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
   assert.equal(history.pushes, 0, 'a pointerup that changes nothing adds no step')
+  frame.collapsed = false
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: false })
+  assert.equal(history.pushes, 0, 'an untrusted pointerup does not record a step')
+  world.session = 'A'
+  host.dispatch('keydown', { type: 'keydown', key: 'Escape', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a trusted Escape does not record a step')
+  frame.collapsed = true
+  host.dispatch('pointerdown', { type: 'pointerdown', pointerType: 'touch', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a touch pointerdown does not record a step')
   assert.equal(history.state.ma, 'nav', 'the first screen keeps the current URL entry')
   handle.stop()
 }
@@ -1203,6 +1234,31 @@ function act (host, change) {
   act(host, () => { frame.collapsed = false })
   assert.equal(host.history.pushes, before + 1, 'a real screen change is recorded when there is no userActivation API')
   assert.equal(host.history.state.ma, 'nav')
+  handle.stop()
+}
+
+// A store that publishes after Back, still inside the moment of the tap that
+// came before it, must not push. That push would drop the Forward entries.
+{
+  let notify = null
+  const { frame, world, host, ctx } = navigationHost({
+    onSessionList (fn) { notify = fn; return () => {} },
+  })
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { frame.collapsed = false })
+  act(host, () => { frame.collapsed = true; world.session = 'A' })
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(world.session, null)
+  const pushes = host.history.pushes
+  world.session = 'Z'
+  frame.collapsed = true
+  notify()
+  assert.equal(host.history.pushes, pushes, 'an async store update after Back does not add a step')
+  host.history.forward()
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.equal(world.session, 'A', 'Forward after that update still reaches the chat')
   handle.stop()
 }
 

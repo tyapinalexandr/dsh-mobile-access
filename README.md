@@ -394,7 +394,10 @@ saving the bot token or the account list cannot change them.
   Closing the panel is a step of its own, so Back reopens it. Back undoes those
   steps in reverse and leaves the app only from the first screen. Forward
   restores the later step and does not add an entry. A change the page makes
-  by itself is not a step. Back moves through Settings one section at a time
+  by itself joins a step only when it arrives within a moment of a tap, a click,
+  or a key. Back ends that moment, so a late update adds nothing and does not
+  discard Forward; with no recent action the next tap records the screen as it
+  stands. Back moves through Settings one section at a time
   and closes the dialog when it reaches the step from before Settings opened.
 - **Settings sections**, while Settings is open, moves to the next section on a
   left swipe and to the previous one on a right swipe, including the trackpad.
@@ -989,8 +992,11 @@ network gets its Wi-Fi link back without pressing **Try again**.
 - The Mini App checks the signed launch and the allowlist, then hands you back
   to the chat: it is a launcher, not a second client, so there is no chat UI to
   keep in sync in two places.
-- In-app Back records a step only from a real user action (a tap, a click, or a
-  key). A change the page makes on its own is not a step, and Back from the
+- In-app Back records a step from a real user action (a tap, a click, or a
+  key). A change the page makes on its own joins that step when it arrives
+  within a moment of the action. Back ends that moment, so a late update does
+  not add a step and does not discard Forward. With no recent action the change
+  waits, and the next tap records the screen as it stands. Back from the
   first screen leaves the app. The browser drops a history entry pushed from
   inside Back itself, so the handler restores the screen it landed on and does
   not push another. The Escape the page sends to close Settings is not a user
