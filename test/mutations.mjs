@@ -35,33 +35,31 @@ const mutations = [
   },
   {
     id: 'M5a',
-    name: 'installMenuWheel no-op',
+    name: 'scroller branch clears wheelState without quietUntil',
     apply (src) {
       const start = src.indexOf('function installMenuWheel')
       const end = src.indexOf('function installSettingsGestures', start)
       if (start < 0 || end < 0) return src
-      return src.slice(0, start)
-        + src.slice(start, end).replace(
-          'return listen(win, "wheel", onWheel, { passive: false });',
-          'return () => {};',
-        )
-        + src.slice(end)
+      const chunk = src.slice(start, end).replaceAll('feedQuiet(event);', 'wheelState = null;')
+      return src.slice(0, start) + chunk + src.slice(end)
     },
     testHint: '5',
   },
   {
     id: 'M5b',
-    name: 'wheel flick does not execute panel action',
+    name: 'quiet coast does not feed classifyWheel ticks',
     apply (src) {
-      const start = src.indexOf('function installMenuWheel')
-      const end = src.indexOf('function installSettingsGestures', start)
-      if (start < 0 || end < 0) return src
-      return src.slice(0, start)
-        + src.slice(start, end).replace(
-          'if (action != null && executePanelAction(ctx, view.document, action)) recordUserGesture(event);',
-          'if (false) recordUserGesture(event);',
-        )
-        + src.slice(end)
+      return src.replace(
+        `const deltaX = Number(event.deltaX) || 0;
+\t\t\t\twheelState = classifyWheel(wheelState, {
+\t\t\t\t\tdeltaX,
+\t\t\t\t\tdeltaY: Number(event.deltaY) || 0,
+\t\t\t\t\tdeltaMode: event.deltaMode,
+\t\t\t\t\tctrlKey: event.ctrlKey === true,
+\t\t\t\t\ttime,
+\t\t\t\t}).state;`,
+        'wheelState = null;',
+      )
     },
     testHint: '5',
   },

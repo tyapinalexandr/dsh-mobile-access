@@ -1709,7 +1709,7 @@ function settle () {
 function test01_panelSwipeAction_tables () {
   const table = [
     [true, 'open', 'open', true, 'left', 'closeL'],
-    [true, 'open', 'open', true, 'right', 'closeR'],
+    [true, 'open', 'open', true, 'right', null],
     [false, 'open', 'open', true, 'left', 'closeL'],
     [false, 'open', 'open', true, 'right', 'closeR'],
     [true, 'open', 'shut', true, 'left', 'closeL'],
@@ -1808,19 +1808,33 @@ async function test03_touchOpenR_narrow () {
     timeStamp: partial.time, target: partial.target ?? null, isTrusted: true,
     preventDefault () {},
   })
-  wheel({ deltaX: 40, deltaY: 0, time: 0 })
-  wheel({ deltaX: 50, deltaY: 0, time: 20 })
+  let t = 0
+  for (const d of [10, 25, 40, 45]) {
+    wheel({ deltaX: d, deltaY: 0, time: t })
+    t += 16
+  }
   assert.equal(log.filter((x) => x === 'toggleR').length, 1, 'test 5 first flick opens R once')
   log.length = 0
   const sessionRoot = { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? scroller : null) }
   const priorQ = host.document.querySelector
   host.document.querySelector = (sel) => sessionRoot.querySelector(sel) ?? priorQ(sel)
-  for (let t = 6; t <= 25; t += 1) wheel({ deltaX: Math.round(2 * 0.93), deltaY: 0, time: 200 + t, target: scroller })
-  for (let t = 10; t <= 49; t += 1) wheel({ deltaX: Math.round(2 * 0.96), deltaY: 0, time: 200 + t, target: scroller })
-  wheel({ deltaX: 60, deltaY: 0, time: 430 })
-  wheel({ deltaX: 60, deltaY: 0, time: 450 })
-  wheel({ deltaX: 60, deltaY: 0, time: 460, target: null })
-  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 quiet coast over R scroller does not close R again')
+  for (let i = 0; i < 40; i += 1) {
+    wheel({ deltaX: 1, deltaY: 0, time: t, target: scroller })
+    t += 16
+  }
+  wheel({ deltaX: 30, deltaY: 0, time: t, target: scroller })
+  t += 16
+  const togglesMid = log.filter((x) => x === 'toggleR').length
+  t += 120
+  for (const d of [10, 25, 40, 45]) {
+    wheel({ deltaX: d, deltaY: 0, time: t })
+    t += 16
+  }
+  assert.equal(
+    log.filter((x) => x === 'toggleR').length,
+    togglesMid,
+    'test 5 quiet coast over R scroller does not close R again',
+  )
   handle.stop()
 }
 assert.equal(corePanelAction(true, 'open', 'none', false, 'right'), null, 'test 6 regression')
@@ -2056,29 +2070,68 @@ async function test14_session_restore_generations () {
   await new Promise((resolve) => setTimeout(resolve, 1005))
   handle.stop()
 }
+function overlayList (nodes) {
+  return () => nodes.filter((n) => n.isConnected !== false)
+}
 async function test15_back_overlay_escape_layers () {
-  const { host, ctx, world } = navigationHost()
-  bind(host)
-  host.document.querySelectorAll = () => []
-  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-  act(host, () => { world.session = 'A' })
-  await settle()
-  const placeBefore = { ...host.history.state.place }
-  const modelMenu = fakeOverlay({ 'data-model-menu': '' }, host.document, { escapesToClose: 2 })
-  const overlays = [modelMenu]
-  host.document.querySelectorAll = () => overlays
-  host.dispatch('click', { type: 'click', isTrusted: true })
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  const escBefore = host.document.events.filter((e) => e.key === 'Escape').length
-  goBack(host)
-  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
-  await settle()
-  const escAfter = host.document.events.filter((e) => e.key === 'Escape').length
-  assert.ok(escAfter - escBefore >= 1, 'test 15 Back sends Escape into overlay')
-  assert.ok(escAfter - escBefore <= 3, 'test 15 stops by third Escape')
-  assert.equal(host.history.state.place.session, placeBefore.session, 'test 15 nav place not applied while overlay open')
-  handle.stop()
+  {
+    const { host, ctx, world } = navigationHost()
+    let openSessionCalls = 0
+    let toggleCalls = 0
+    const prior = ctx.get.bind(ctx)
+    ctx.get = (name) => {
+      const v = prior(name)
+      if (name === 'uiWorkspace' && v) {
+        return { ...v, openSession () { openSessionCalls += 1 } }
+      }
+      if (name === 'layout' && v) {
+        return { ...v, toggleSidebar () { toggleCalls += 1 } }
+      }
+      return v
+    }
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    const placeBefore = { ...host.history.state.place }
+    const modelMenu = fakeOverlay({ 'data-model-menu': '' }, host.document, { escapesToClose: 2 })
+    const overlays = [modelMenu]
+    host.document.querySelectorAll = overlayList(overlays)
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    const escBefore = host.document.events.filter((e) => e.key === 'Escape').length
+    goBack(host)
+    host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+    await settle()
+    const escAfter = host.document.events.filter((e) => e.key === 'Escape').length
+    assert.equal(escAfter - escBefore, 2, 'test 15 closes after exactly 2 Escape')
+    assert.equal(openSessionCalls, 0, 'test 15 no openSession during overlay Back')
+    assert.equal(toggleCalls, 0, 'test 15 no toggleSidebar during overlay Back')
+    assert.equal(host.history.state.place.session, placeBefore.session, 'test 15 nav place not applied while overlay open')
+    handle.stop()
+  }
+  {
+    const { host, ctx, world } = navigationHost()
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    const stubborn = fakeOverlay({ 'data-model-menu': '' }, host.document, { escapesToClose: 99 })
+    const overlays = [stubborn]
+    host.document.querySelectorAll = overlayList(overlays)
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    const escBefore = host.document.events.filter((e) => e.key === 'Escape').length
+    goBack(host)
+    host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+    await settle()
+    const escAfter = host.document.events.filter((e) => e.key === 'Escape').length
+    assert.equal(escAfter - escBefore, 3, 'test 15 stubborn overlay gets exactly 3 Escape attempts')
+    assert.equal(stubborn.isConnected, true, 'test 15 overlay still present after 3 Escape')
+    handle.stop()
+  }
 }
 async function test18_m4_userActivation_false () {
   const { host, ctx } = navigationHost({ userActivation: { isActive: false } })

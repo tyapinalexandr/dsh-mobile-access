@@ -1524,6 +1524,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		/** @param {object | null | undefined} node */
 		function isGestureOverlayNode(node) {
 			if (node == null || typeof node !== "object") return false;
+			if (node.isConnected === false) return false;
 			const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
 			const modal = typeof node.getAttribute === "function" ? node.getAttribute("aria-modal") : null;
 			if (role === "dialog" && modal === "true") {
@@ -1549,6 +1550,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (doc != null && typeof doc.querySelectorAll === "function") {
 				try {
 					for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
+						if (node?.isConnected === false) continue;
 						if (!isGestureOverlayNode(node)) continue;
 						return true;
 					}
@@ -2353,8 +2355,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (Date.now() - swallowStarted >= 5000) {
 						swallow = 0;
 						clearSwallowTimer();
-						const seqNow = Number(history?.state?.seq ?? 0);
-						flushAfterSwallow({ skipOverlays: seqNow !== expectSeq });
+						pendingOverlays.length = 0;
+						flushAfterSwallow({ skipOverlays: true });
 						return;
 					}
 					swallow -= 1;
@@ -2664,7 +2666,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const Rshut = R === "shut";
 			if (Lopen && Ropen) {
 				if (direction === "left") return "closeL";
-				if (direction === "right") return "closeR";
+				if (direction === "right") return narrow ? null : "closeR";
 				return null;
 			}
 			if (Ropen && Lshut) {
@@ -2729,6 +2731,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (doc == null || typeof doc.querySelectorAll !== "function") return [];
 			const found = [];
 			for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
+				if (node?.isConnected === false) continue;
 				if (!isGestureOverlayNode(node)) continue;
 				if (isNestedGestureOverlay(node)) continue;
 				found.push(node);
@@ -3077,7 +3080,18 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const after = typeof opts?.after === "function" ? opts.after : null;
 			const runFinish = () => {
 				if (gen != null && gen !== opts?.generation) return;
-				if (typeof after === "function") after(readNavigationPlace(ctx, view));
+				if (typeof after !== "function") return;
+				const fresh = readNavigationPlace(ctx, view);
+				let merged = fresh;
+				const missingRight = sidebarRightOf(ctx) == null;
+				if (missingRight && target.rightbar != null && target.rightbar !== "none") {
+					merged = {
+						...fresh,
+						rightbar: target.rightbar,
+						rightbarTab: target.rightbarTab ?? fresh.rightbarTab ?? null,
+					};
+				}
+				after(merged);
 			};
 			const now = readNavigationPlace(ctx, view);
 			if (now.session !== target.session) showSession(ctx, target.session ?? null);
