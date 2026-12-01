@@ -3423,6 +3423,27 @@ scenario('choosing the current workspace again does not call create', async () =
   assert.match(lastEditedText(world.api), /Already in this workspace/)
 })
 
+scenario('/new falls back to remembered workspace when the bound session is not listed', async () => {
+  const workspaces = [
+    { id: 'mem', path: `${HOME}/mem`, title: 'Mem', sessionIds: [] },
+    { id: 'other', path: `${HOME}/other`, title: 'Other', sessionIds: ['s2'] },
+  ]
+  const world = makeWorld({ workspaces })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: {
+      version: 1,
+      chats: { 42: 's1' },
+      locales: {},
+      workspaces: { 42: 'mem' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.deepEqual(world.controller.createCalls.at(-1), { workspaceId: 'mem' })
+})
+
 scenario('/new without a binding uses the remembered workspace id', async () => {
   const workspaces = [{ id: 'mem', path: `${HOME}/mem`, title: 'Mem', sessionIds: [] }]
   const world = makeWorld({ workspaces })
@@ -3498,7 +3519,7 @@ scenario('/workspace missing-dir refuses without create', async () => {
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
   assert.equal(lastPickButton(world.api), undefined, 'missing-dir has no button')
-  assert.match(sentTexts(world.api).at(-1), /Missing — `~\/missing`/)
+  assert.match(sentTexts(world.api).at(-1), /Missing — ~\/missing/)
 })
 
 scenario('workspace attach-failed leaves the binding unchanged', async () => {
@@ -3520,6 +3541,44 @@ scenario('workspace attach-failed leaves the binding unchanged', async () => {
   assert.equal(world.bot.bindings.get('42'), 's1')
   assert.match(lastEditedText(world.api), /still bound to the previous one/)
   assert.equal(world.records.get(CHAT_RECORD)?.payload?.chats?.['42'], 's1')
+})
+
+scenario('picking a missing workspace answers with workspace not found', async () => {
+  const workspaces = [{ id: 'w1', path: `${HOME}/w1`, title: 'One', sessionIds: [] }]
+  const world = makeWorld({ workspaces })
+  const err = new Error('gone')
+  err.code = 'workspace/not-found'
+  world.controller.createError = err
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastPickButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.match(lastEditedText(world.api), /This workspace was not found/)
+  assert.equal(/unavailable/i.test(lastEditedText(world.api)), false)
+})
+
+scenario('/new with attach-failed on workspace create shows the attach message', async () => {
+  const workspaces = [{ id: 'mem', path: `${HOME}/mem`, title: 'Mem', sessionIds: [] }]
+  const world = makeWorld({ workspaces })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: {
+      version: 1,
+      chats: { 42: 's1' },
+      locales: {},
+      workspaces: { 42: 'mem' },
+    },
+  })
+  const err = new Error('could not attach')
+  err.code = 'session/workspace-attach-failed'
+  world.controller.createError = err
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.match(sentTexts(world.api).at(-1), /still bound to the previous one/)
+  assert.equal(/Could not start a chat/.test(sentTexts(world.api).at(-1)), false)
+  assert.equal(world.bot.bindings.get('42'), 's1')
 })
 
 scenario('workspace create errors reach the chat text', async () => {
@@ -3588,7 +3647,7 @@ scenario('renderWorkspaceList uses shortPath when title is missing', () => {
     total: 1,
     page: 1,
   })
-  assert.match(view.text, /1\. ~\/bare — `~\/bare`/)
+  assert.match(view.text, /1\. ~\/bare — ~\/bare/)
   assert.equal(workspaceStatus(entry), 'ok')
   assert.equal(workspaceLabel(entry, HOME), `~/bare`)
 })

@@ -728,6 +728,11 @@ export class TelegramBot {
       await this.bind(chatId, created.sessionId)
       await this.say(chatId, messages.newReady)
     } catch (cause) {
+      const code = typeof cause?.code === 'string' ? cause.code : ''
+      if (code === 'session/workspace-attach-failed') {
+        await this.say(chatId, messages.workspaceAttachFailed)
+        return
+      }
       await this.say(chatId, `${messages.newFailed}: ${firstLine(cause)}`)
     }
   }
@@ -1896,7 +1901,7 @@ export class TelegramBot {
     ) {
       const title = workspaceLabel(entry, home)
       const path = shortPath(typeof entry.path === 'string' ? entry.path : '', home)
-      const line = `${messages.workspaceAlreadyHere}: ${title} — \`${path}\``
+      const line = `${messages.workspaceAlreadyHere}: ${title} — ${path}`
       await this.answerCall(callbackId, messages.workspaceAlreadyHere)
       await this.replace(update, line)
       return
@@ -1908,7 +1913,7 @@ export class TelegramBot {
       await this.bind(chatId, created.sessionId)
       const title = workspaceLabel(entry, home)
       const path = shortPath(typeof entry.path === 'string' ? entry.path : '', home)
-      const line = `${messages.workspaceChosen}: ${title} — \`${path}\``
+      const line = `${messages.workspaceChosen}: ${title} — ${path}`
       await this.replace(update, line)
     } catch (cause) {
       const code = typeof cause?.code === 'string' ? cause.code : ''
@@ -1917,7 +1922,7 @@ export class TelegramBot {
         return
       }
       const reason = code === 'workspace/not-found'
-        ? messages.workspacesUnavailable
+        ? messages.workspaceNotFound
         : `${messages.workspaceCreateFailed}: ${firstLine(cause)}`
       await this.replace(update, reason)
     }

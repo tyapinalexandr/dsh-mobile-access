@@ -261,6 +261,7 @@ const EN = {
   workspaceMissingDir: 'This folder is missing on disk, so a chat cannot be started there.',
   workspaceAttachFailed:
     'A chat was created on the Host but could not be attached to this workspace. This Telegram chat is still bound to the previous one.',
+  workspaceNotFound: 'This workspace was not found. Send /workspace again.',
   workspaceCreateFailed: 'Could not start a chat in this workspace',
 }
 
@@ -404,6 +405,7 @@ const RU = {
   workspaceMissingDir: 'Этой папки нет на диске, поэтому здесь нельзя начать чат.',
   workspaceAttachFailed:
     'Чат на Host создан, но к этой области не прикреплён. Этот Telegram-чат по-прежнему привязан к прежнему.',
+  workspaceNotFound: 'Область не найдена, откройте /workspace заново.',
   workspaceCreateFailed: 'Не удалось начать чат в этой области',
 }
 
@@ -745,7 +747,7 @@ export function renderWorkspaceList ({
     const title = workspaceLabel(entry, home)
     const path = shortPath(typeof entry?.path === 'string' ? entry.path : '', home)
     const mark = isCurrent ? ` · ${messages.current}` : ''
-    const line = `${String(index + 1)}. ${title} — \`${path}\`${mark}`
+    const line = `${String(index + 1)}. ${title} — ${path}${mark}`
     lines.push(line)
     if (!missing) {
       const suffix = isCurrent ? ' ✓' : ''
