@@ -2425,6 +2425,7 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
+    try {
     const menu = this.menus.get(menuId, update.chatId)
     if (menu?.kind !== 'context-tiers') {
       await this.answerCall(callbackId, messages.menuStale)
@@ -2467,7 +2468,6 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    try {
       const outcome = await this.setContextTier(selection, tierId, messages)
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
@@ -2500,6 +2500,7 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
+    try {
     const menu = this.menus.get(menuId, update.chatId)
     if (menu?.kind !== 'agent-presets') {
       await this.answerCall(callbackId, messages.menuStale)
@@ -2523,7 +2524,6 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    try {
       const outcome = await this.applyAgentPreset(update.chatId, preset.id, messages, { started: menu.started === true })
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
@@ -2545,6 +2545,8 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
+    const wanted = index === '1'
+    try {
     const menu = this.menus.get(menuId, update.chatId)
     if (menu?.kind !== 'settings') {
       await this.answerCall(callbackId, messages.menuStale)
@@ -2555,8 +2557,6 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
-    const wanted = index === '1'
-    try {
       const outcome = await this.setTeamEnabled(update.chatId, wanted, messages)
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return

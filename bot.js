@@ -1216,7 +1216,6 @@ export function resolvePreferredContextTier (tiers, preference) {
 export function contextPressureUsed (pressure) {
   if (pressure === null || typeof pressure !== 'object') return undefined
   const raw = pressure.projectedTokens ?? pressure.pressureTokens
-    ?? pressure.usedTokens ?? pressure.used
   return finiteTokens(raw) ? raw : undefined
 }
 

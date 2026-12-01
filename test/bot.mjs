@@ -4476,6 +4476,91 @@ scenario('stale-binding', async () => {
   assert.equal(world.controller.createCalls.length, createsBefore)
 })
 
+scenario('settings-busy-after-stale-k', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', 'k:does-not-exist:0')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:1$/))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+})
+
+scenario('settings-busy-after-stale-e', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({
+      sessionId: 'new-after-stale-e',
+      agentPreset: request.agentPreset,
+    }),
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const prior = world.bot.bindings.get('42')
+  const session = world.controller.sessions.find((entry) => entry.sessionId === prior)
+  assert.ok(session !== undefined)
+  session.blank = false
+  session.cwd = '/tmp/project'
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const agentMenuId = lastKeyboard(world.api).flat()[0].callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', `e:does-not-exist:0`)))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
+  await flush()
+  const created = world.controller.createCalls.find((call) => call.agentPreset === 'cordis')
+  assert.ok(created !== undefined)
+  assert.equal(created.sessionId, undefined)
+})
+
+scenario('settings-busy-after-stale-t', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
+  const toggleId = toggle.callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', `t:does-not-exist:1`)))
+  await world.bot.handle(readUpdate(press('42', '42', `t:${toggleId}:1`)))
+  assert.equal(agentTeams.calls.length, 1)
+})
+
+scenario('preset-running-new-chat', async () => {
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({ sessionId: 'new-running', agentPreset: request.agentPreset }),
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const prior = world.bot.bindings.get('42')
+  const session = world.controller.sessions.find((entry) => entry.sessionId === prior)
+  assert.ok(session !== undefined)
+  session.blank = false
+  session.cwd = '/tmp/ws'
+  world.controller.runState = { running: true, queue: [], pendingInput: [] }
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
+  await flush()
+  const created = world.controller.createCalls.find((call) => call.agentPreset === 'cordis')
+  assert.ok(created !== undefined)
+  assert.equal(created.sessionId, undefined)
+  assert.notEqual(world.bot.bindings.get('42'), prior)
+  const refusal = sentTexts(world.api).find((line) => /was not applied.*running|идёт ход/i.test(String(line)))
+  assert.equal(refusal, undefined)
+})
+
 scenario('denied', async () => {
   const { world } = settingsContextWorld({ users: ['42'] })
   world.bot.start()
