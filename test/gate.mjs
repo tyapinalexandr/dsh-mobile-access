@@ -2508,6 +2508,11 @@ async function pickerScenarios () {
     // Unmounting clears the seam before it stops the bot: a delivery that arrives
     // while the runtime is torn down is acknowledged; an allowlisted private sender
     // is told to wait (nothing is queued for later replay).
+    //
+    // Brief-reply and premount log asserts below hit the same `ctx.logger` the bot
+    // receives from `index.js:2844`: `logTelegramBot` and `runtime.warn`
+    // (`bot-runtime.js:3862`) differ only in message prefix (`mobile access: telegram bot:`
+    // vs legacy `mobile access: Telegram …` on the same object).
     assert.equal(typeof disposeBot, 'function', 'the runtime hands back a disposer')
     disposeBot()
     outbound.length = 0
