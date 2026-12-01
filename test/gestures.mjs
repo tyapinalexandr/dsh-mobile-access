@@ -1,0 +1,1619 @@
+// The gesture decisions, without a browser.
+//
+// The page cannot import a second module (the client bundle is one factory),
+// so the functions are read back out of client.js the way the edge-swipe
+// assertions already read that file, and run against plain objects.
+//
+//   node test/gestures.mjs
+
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+
+const client = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+const drawerStart = client.indexOf('const DRAWER_EDGE_PX')
+const drawerEnd = client.indexOf('/**\n\t\t * True inside the Desktop window')
+const pureStart = client.indexOf('/* gestures:pure */')
+const pureEnd = client.indexOf('/* gestures:pure-end */')
+assert.ok(drawerStart > 0 && drawerEnd > drawerStart, 'the edge swipe should still be in the client')
+assert.ok(pureStart > drawerEnd && pureEnd > pureStart, 'the gesture functions should be one block')
+
+const api = new Function(`${client.slice(drawerStart, drawerEnd)}\n${client.slice(pureStart, pureEnd)}
+return {
+  classifyTouch, classifyWheel, scrollableAncestor, detectEnv, shouldArm,
+  isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
+  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
+};`)()
+
+const {
+  classifyTouch, classifyWheel, scrollableAncestor, detectEnv, shouldArm,
+  isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
+  isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
+} = api
+
+const FLAGS = ['edgeSwipe', 'swipeAnywhere', 'trackpadSwipe', 'backInApp', 'settingsSwipe']
+assert.deepEqual(GESTURE_FLAG_KEYS, FLAGS)
+
+// --- classifyTouch: the thresholds the edge swipe already uses ---------------
+
+assert.deepEqual(classifyTouch({ dx: 55, dy: 0 }), { kind: 'pending' }, 'shorter than 56px is not a gesture yet')
+assert.deepEqual(classifyTouch({ dx: 0, dy: 80 }), { kind: 'scroll' }, 'a vertical drag keeps scrolling')
+assert.deepEqual(classifyTouch({ dx: 56, dy: 35 }), { kind: 'scroll' }, 'equal to 1.6 times the vertical run is still a scroll')
+assert.deepEqual(classifyTouch({ dx: 57, dy: 35 }), { kind: 'swipe', direction: 'right' })
+assert.deepEqual(classifyTouch({ dx: -80, dy: 10 }), { kind: 'swipe', direction: 'left' })
+assert.deepEqual(classifyTouch({ dx: 80, dy: 0 }), { kind: 'swipe', direction: 'right' })
+
+// --- classifyWheel: accumulation, direction, inertia, and what may be cancelled
+
+{
+  let state = null
+  let result = classifyWheel(state, { deltaX: -40, deltaY: 4, deltaMode: 0, ctrlKey: false, time: 1000 })
+  assert.equal(result.fire, null)
+  assert.equal(result.prevent, false, 'a sample below the line must not cancel the scroll')
+  result = classifyWheel(result.state, { deltaX: -50, deltaY: 4, deltaMode: 0, ctrlKey: false, time: 1100 })
+  assert.deepEqual(result.fire, { direction: 'right' }, 'negative deltaX is fingers moving right')
+  assert.equal(result.prevent, true, 'only the sample that crosses the line is cancelled')
+  const firedAt = result
+  result = classifyWheel(result.state, { deltaX: -30, deltaY: 0, deltaMode: 0, ctrlKey: false, time: 1200 })
+  assert.equal(result.fire, null, 'the inertia tail is not a second gesture')
+  assert.equal(result.prevent, true, 'and that tail is still the gesture we already recognised')
+  result = classifyWheel(result.state, { deltaX: 0, deltaY: 40, deltaMode: 0, ctrlKey: false, time: 1250 })
+  assert.equal(result.prevent, false, 'a vertical tick during the tail keeps scrolling')
+  result = classifyWheel(firedAt.state, { deltaX: 90, deltaY: 0, deltaMode: 0, ctrlKey: false, time: 2000 })
+  assert.deepEqual(result.fire, { direction: 'left' }, 'after the quiet window a new gesture can fire')
+}
+
+{
+  let state = null
+  for (let i = 0; i < 12; i += 1) {
+    const result = classifyWheel(state, { deltaX: 2, deltaY: 40, deltaMode: 0, ctrlKey: false, time: 1000 + i * 16 })
+    state = result.state
+    assert.equal(result.prevent, false, 'a vertical feed scroll is never cancelled')
+    assert.equal(result.fire, null)
+  }
+}
+
+{
+  const line = classifyWheel(null, { deltaX: -200, deltaY: 0, deltaMode: 1, ctrlKey: false, time: 0 })
+  assert.equal(line.fire, null)
+  assert.equal(line.prevent, false, 'a mouse wheel in line mode is not a trackpad swipe')
+  const pinch = classifyWheel(null, { deltaX: -200, deltaY: 0, deltaMode: 0, ctrlKey: true, time: 0 })
+  assert.equal(pinch.fire, null)
+  assert.equal(pinch.prevent, false, 'a pinch must not be cancelled as a swipe')
+}
+
+{
+  // Exactly the ratio fires; a hair more vertical does not.
+  const enough = classifyWheel(null, { deltaX: -80, deltaY: 40, deltaMode: 0, ctrlKey: false, time: 0 })
+  assert.deepEqual(enough.fire, { direction: 'right' })
+  const short = classifyWheel(null, { deltaX: -80, deltaY: 41, deltaMode: 0, ctrlKey: false, time: 0 })
+  assert.equal(short.fire, null)
+  assert.equal(short.prevent, false)
+  const under = classifyWheel(null, { deltaX: -79, deltaY: 0, deltaMode: 0, ctrlKey: false, time: 0 })
+  assert.equal(under.fire, null)
+}
+
+// A gap longer than the window starts a fresh sum, so an old drift cannot
+// complete a gesture the fingers finished a while ago.
+{
+  const first = classifyWheel(null, { deltaX: -40, deltaY: 0, deltaMode: 0, ctrlKey: false, time: 0 })
+  const later = classifyWheel(first.state, { deltaX: -40, deltaY: 0, deltaMode: 0, ctrlKey: false, time: 400 })
+  assert.equal(later.fire, null)
+  assert.equal(later.prevent, false)
+}
+
+// The coast used to slide its quiet window forward on every horizontal tick,
+// and a vertical run stayed in the sum. Either one ate the next swipe until
+// the events stopped. A decaying tail is still one gesture. A series that
+// holds level, and a horizontal series straight after a vertical scroll,
+// each open the panel with no pause. A vertical series never does.
+{
+  let state = null
+  for (let i = 0; i < 2; i += 1) {
+    const result = classifyWheel(state, { deltaX: -50, deltaY: 0, deltaMode: 0, ctrlKey: false, time: i * 16 })
+    state = result.state
+  }
+  assert.equal(state.quietUntil > 0, true, 'the first flick has already fired')
+  let coastFired = false
+  const coast = [-24, -18, -12, -8, -5, -3]
+  for (let i = 0; i < coast.length; i += 1) {
+    const result = classifyWheel(state, { deltaX: coast[i], deltaY: 0, deltaMode: 0, ctrlKey: false, time: 40 + i * 16 })
+    state = result.state
+    coastFired = coastFired || result.fire != null
+  }
+  assert.equal(coastFired, false, 'a decaying coast is not a second gesture')
+  let followed = null
+  for (let i = 0; i < 4; i += 1) {
+    const result = classifyWheel(state, { deltaX: -40, deltaY: 0, deltaMode: 0, ctrlKey: false, time: 160 + i * 16 })
+    state = result.state
+    if (result.fire != null) followed = result.fire
+  }
+  assert.deepEqual(followed, { direction: 'right' }, 'the next swipe fires during the coast, with no pause')
+}
+
+// One flick's tail wobbles while it slows down. A pixel of that, or about
+// ten percent, is still the same flick: one fire, not a new section per wobble.
+function firesOf (samples) {
+  let state = null
+  let fires = 0
+  for (let i = 0; i < samples.length; i += 1) {
+    const result = classifyWheel(state, { deltaX: samples[i], deltaY: 0, deltaMode: 0, ctrlKey: false, time: i * 16 })
+    state = result.state
+    if (result.fire != null) fires += 1
+  }
+  return fires
+}
+{
+  const pixelCoast = [-30, -28, -29, -26, -27, -24, -25, -22, -23, -20, -21, -18, -19, -16, -17, -14, -15, -12, -13, -10, -11, -8, -9]
+  assert.equal(firesOf(pixelCoast), 1, 'a coast that jitters by about a pixel fires once')
+}
+{
+  const envelope = [40, 36, 33, 30, 27, 24, 22, 20, 18, 16, 14, 12]
+  const tenPercent = envelope.map((value, i) => -Math.round(value * (i % 2 === 0 ? 0.9 : 1.1)))
+  assert.equal(firesOf(tenPercent), 1, 'a coast that jitters by about ten percent fires once')
+}
+
+{
+  let state = null
+  for (let i = 0; i < 10; i += 1) {
+    const result = classifyWheel(state, { deltaX: 1, deltaY: 48, deltaMode: 0, ctrlKey: false, time: i * 16 })
+    state = result.state
+    assert.equal(result.fire, null, 'vertical scrolling is not a swipe')
+    assert.equal(result.prevent, false, 'vertical scrolling is not cancelled')
+  }
+  let opened = null
+  for (let i = 0; i < 4; i += 1) {
+    const result = classifyWheel(state, { deltaX: -40, deltaY: 1, deltaMode: 0, ctrlKey: false, time: 200 + i * 16 })
+    state = result.state
+    if (result.fire != null) opened = result.fire
+  }
+  assert.deepEqual(opened, { direction: 'right' }, 'a swipe immediately after a vertical scroll fires')
+}
+
+// --- scrollableAncestor: fields, and horizontal room in the finger's direction
+
+{
+  const input = { tag: 'input', parent: null }
+  assert.equal(scrollableAncestor(input, 'right'), input, 'an input keeps the gesture')
+  const area = { tagName: 'TEXTAREA', parent: null }
+  assert.equal(scrollableAncestor(area, 'left'), area)
+  const editable = { isContentEditable: true, parent: null }
+  assert.equal(scrollableAncestor(editable, 'right'), editable)
+  const optedOut = { getAttribute: (name) => (name === 'data-no-swipe' ? '' : null), parent: null }
+  assert.equal(scrollableAncestor(optedOut, 'left'), optedOut)
+  const block = {
+    scrollWidth: 800, clientWidth: 200, scrollLeft: 40, overflowX: 'auto', parent: null,
+  }
+  assert.equal(scrollableAncestor(block, 'right'), block, 'room to the left belongs to the block')
+  assert.equal(scrollableAncestor(block, 'left'), block, 'and so does room to the right')
+  const atLeftEdge = { scrollWidth: 800, clientWidth: 200, scrollLeft: 0, overflowX: 'auto', parent: null }
+  assert.equal(scrollableAncestor(atLeftEdge, 'right'), null, 'a right swipe at the left edge is free')
+  assert.equal(scrollableAncestor(atLeftEdge, 'left'), atLeftEdge)
+  const atRightEdge = { scrollWidth: 800, clientWidth: 200, scrollLeft: 600, overflowX: 'auto', parent: null }
+  assert.equal(scrollableAncestor(atRightEdge, 'left'), null, 'a left swipe at the right edge is free')
+  const hidden = { scrollWidth: 800, clientWidth: 200, scrollLeft: 40, overflowX: 'hidden', parent: null }
+  assert.equal(scrollableAncestor(hidden, 'right'), null, 'overflow hidden is not a scroller')
+  const visible = {
+    scrollWidth: 800, clientWidth: 200, scrollLeft: 40, parent: null,
+    ownerDocument: { defaultView: { getComputedStyle: () => ({ overflowX: 'visible' }) } },
+  }
+  assert.equal(scrollableAncestor(visible, 'left'), null, 'an overflowing overflow:visible ancestor is not a veto')
+  const computed = {
+    scrollWidth: 800, clientWidth: 200, scrollLeft: 40, parent: null, style: { overflowX: '' },
+    ownerDocument: { defaultView: { getComputedStyle: () => ({ overflowX: 'auto' }) } },
+  }
+  assert.equal(scrollableAncestor(computed, 'left'), computed, 'computed overflow-x:auto is a scroller even with no inline style')
+  const child = { parent: block }
+  assert.equal(scrollableAncestor(child, 'right'), block, 'a child of a scroller counts as the scroller')
+  const plain = { parent: { parent: null } }
+  assert.equal(scrollableAncestor(plain, 'left'), null)
+  assert.equal(scrollableAncestor(null, 'left'), null)
+}
+
+// --- detectEnv ----------------------------------------------------------------------
+
+assert.equal(detectEnv({ userAgent: 'Mozilla/5.0 Electron/28.0.0' }), 'electron')
+assert.equal(detectEnv({ userAgent: 'Mozilla/5.0', directoryPicker: true }), 'electron', 'the desktop bridge is Electron too')
+assert.equal(detectEnv({
+  userAgent: 'Mozilla/5.0 Electron/28.0.0',
+  displayModeStandalone: true,
+  pointerCoarse: true,
+  width: 400,
+}), 'electron', 'Electron wins over every other signal')
+assert.equal(detectEnv({ displayModeStandalone: true, pointerCoarse: true, width: 400 }), 'standalone')
+assert.equal(detectEnv({ navigatorStandalone: true, userAgent: 'iPhone' }), 'standalone')
+assert.equal(detectEnv({ pointerCoarse: true, width: 767 }), 'tab-mobile')
+assert.equal(detectEnv({ pointerCoarse: true, width: 768 }), 'tab-wide', '768 is the shell breakpoint, and it is wide')
+assert.equal(detectEnv({ pointerCoarse: false, width: 400 }), 'tab-wide')
+assert.equal(detectEnv({}), 'tab-wide')
+
+assert.equal(isIosSafariTab({
+  userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Version/17.5 Mobile/15E148 Safari/604.1',
+  pointerCoarse: true,
+  width: 390,
+}), true)
+assert.equal(isIosSafariTab({
+  userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 CriOS/120.0.0.0 Mobile/15E148 Safari/604.1',
+  pointerCoarse: true,
+  width: 390,
+}), false, 'Chrome on iOS is not Safari')
+assert.equal(isIosSafariTab({
+  userAgent: 'Mozilla/5.0 (iPhone) Safari/604.1',
+  displayModeStandalone: true,
+}), false, 'an installed app is not the Safari tab')
+
+// --- shouldArm ----------------------------------------------------------------------
+
+const arm = (event, extra = {}) => shouldArm({
+  env: 'tab-mobile', flagOn: true, armed: false, activationActive: true, event, ...extra,
+})
+
+assert.equal(arm({ type: 'pointerup', isTrusted: false }), false, 'an untrusted event does not arm')
+assert.equal(arm({ type: 'keydown', key: 'Escape', isTrusted: true }), false, 'a trusted Escape does not arm')
+assert.equal(arm({ type: 'pointerup', isTrusted: true }), true, 'a trusted pointerup arms')
+assert.equal(arm({ type: 'pointerdown', pointerType: 'touch', isTrusted: true }), false, 'a touch pointerdown does not arm')
+assert.equal(arm({ type: 'pointerdown', pointerType: 'pen', isTrusted: true }), false)
+assert.equal(arm({ type: 'pointerdown', pointerType: 'mouse', isTrusted: true }), true, 'a mouse pointerdown does arm')
+assert.equal(arm({ type: 'touchend', isTrusted: true }), true)
+assert.equal(arm({ type: 'mousedown', isTrusted: true }), true)
+assert.equal(arm({ type: 'keydown', key: 'a', isTrusted: true }), true)
+assert.equal(arm({ type: 'pointerup', isTrusted: true }, { activationActive: false }), false, 'a browser that says the user is idle does not arm')
+assert.equal(arm({ type: 'pointerup', isTrusted: true }, { activationActive: undefined }), true, 'no activation API falls through to the event')
+assert.equal(arm(undefined), false, 'popstate has no event and does not arm')
+assert.equal(arm(null), false)
+assert.equal(arm({ type: 'click', isTrusted: true }), true, 'a click is a user action')
+assert.equal(arm({ type: 'pointerup', isTrusted: true }, { armed: true }), true, 'a step already recorded does not block the next one')
+assert.equal(arm({ type: 'pointerup', isTrusted: true }, { flagOn: false }), false)
+assert.equal(arm({ type: 'pointerup', isTrusted: true }, { env: 'electron' }), false)
+assert.equal(arm({ type: 'pointerup', isTrusted: true }, { env: 'tab-wide' }), false)
+assert.equal(arm({ type: 'pointerup', isTrusted: true }, { env: 'standalone' }), true)
+assert.equal(isActivatingEvent({ type: 'keydown', key: 'Escape', isTrusted: false }), false)
+assert.equal(isActivatingEvent({ type: 'pointerup', isTrusted: true }), true)
+
+// Where the activation API is absent, a synthetic Escape would pass a
+// `!== false` check. The trusted-event rule is what keeps it from arming.
+assert.equal(shouldArm({
+  env: 'standalone', flagOn: true, armed: false, activationActive: undefined,
+  event: { type: 'keydown', key: 'Escape', isTrusted: false },
+}), false)
+
+// --- nextSettingsSection ------------------------------------------------------------
+
+{
+  const buttons = [{}, {}, {}]
+  assert.equal(nextSettingsSection(buttons, 1, 'left'), 2)
+  assert.equal(nextSettingsSection(buttons, 1, 'right'), 0)
+  assert.equal(nextSettingsSection(buttons, 0, 'right'), -1, 'the first section does not wrap')
+  assert.equal(nextSettingsSection(buttons, 2, 'left'), -1, 'the last section does not wrap')
+  assert.equal(nextSettingsSection([], 0, 'left'), -1)
+  assert.equal(nextSettingsSection(null, 0, 'left'), -1)
+  assert.equal(nextSettingsSection(buttons, -1, 'left'), 0, 'no aria-current selects the first section')
+  assert.equal(nextSettingsSection(buttons, -1, 'right'), 0)
+}
+
+{
+  const buttons = [0, 1, 2].map((i) => ({
+    clicks: 0,
+    getAttribute: (name) => (name === 'aria-current' ? (i === 1 ? 'true' : null) : null),
+    click () { this.clicks += 1 },
+  }))
+  assert.equal(applySettingsSwipe(buttons, 'left'), 2)
+  assert.equal(buttons[2].clicks, 1, 'the next section is clicked once')
+  assert.equal(buttons[0].clicks + buttons[1].clicks, 0)
+  assert.equal(applySettingsSwipe(buttons, 'right'), 0)
+  assert.equal(buttons[0].clicks, 1)
+  const unmarked = [0, 1].map(() => ({
+    clicks: 0,
+    getAttribute: () => null,
+    click () { this.clicks += 1 },
+  }))
+  assert.equal(applySettingsSwipe(unmarked, 'left'), 0)
+  assert.equal(unmarked[0].clicks, 1)
+  assert.equal(unmarked[1].clicks, 0)
+}
+
+// --- a view the installers can listen on -------------------------------------------
+
+function createStyle () {
+  const props = new Map()
+  return {
+    setProperty (key, value) { props.set(key, value) },
+    removeProperty (key) { props.delete(key) },
+    getPropertyValue (key) { return props.get(key) ?? '' },
+  }
+}
+
+function createHistory (initial) {
+  const stack = [{ state: initial ?? null }]
+  let index = 0
+  const history = {
+    get state () { return stack[index].state },
+    get length () { return index + 1 },
+    pushes: 0,
+    replaces: 0,
+    lastHref: undefined,
+    pushState (state, _title, href) {
+      history.pushes += 1
+      history.lastHref = href
+      index += 1
+      stack.length = index
+      stack[index] = { state }
+    },
+    replaceState (state, _title, href) {
+      history.replaces += 1
+      history.lastHref = href
+      stack[index] = { state }
+    },
+    back () {
+      if (index <= 0) return { exited: true }
+      index -= 1
+      return { exited: false, state: stack[index].state }
+    },
+    forward () {
+      if (index >= stack.length - 1) return { exited: false, state: stack[index].state }
+      index += 1
+      return { exited: false, state: stack[index].state }
+    },
+  }
+  return history
+}
+
+function createHost (options = {}) {
+  const entries = []
+  const captureOf = (opts) => opts === true || opts?.capture === true
+  const addEventListener = (type, fn, opts) => { entries.push({ type, fn, options: opts }) }
+  const removeEventListener = (type, fn, opts) => {
+    const capture = captureOf(opts)
+    const index = entries.findIndex((entry) => entry.type === type && entry.fn === fn && captureOf(entry.options) === capture)
+    if (index !== -1) entries.splice(index, 1)
+  }
+  const history = options.history ?? createHistory(options.initialState)
+  const document = {
+    documentElement: { style: createStyle() },
+    body: { style: createStyle() },
+    events: [],
+    querySelector (sel) {
+      if (typeof options.query === 'function') {
+        const found = options.query(sel)
+        if (found !== undefined) return found
+      }
+      return null
+    },
+    querySelectorAll () { return [] },
+    dispatchEvent (event) { document.events.push(event); return true },
+  }
+  const window = {
+    addEventListener,
+    removeEventListener,
+    innerWidth: options.width ?? 390,
+    document,
+    history,
+  }
+  if (options.directoryPicker === true) window.__DSH_DIRECTORY_PICKER__ = {}
+  const navigator = {
+    userAgent: options.userAgent ?? 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+    standalone: options.navigatorStandalone === true ? true : undefined,
+    maxTouchPoints: options.maxTouchPoints ?? 0,
+  }
+  if (options.userActivation !== undefined) navigator.userActivation = options.userActivation
+  const host = {
+    window,
+    document,
+    history,
+    navigator,
+    location: { href: options.href ?? 'https://example.test/app?x=1' },
+    matchMedia (query) {
+      if (String(query).includes('display-mode: standalone')) return { matches: options.displayMode === 'standalone' }
+      if (String(query).includes('pointer: coarse')) return { matches: options.coarse !== false }
+      return { matches: false }
+    },
+    getSelection: options.getSelection ?? (() => ({ isCollapsed: true, toString () { return '' } })),
+    backState: options.backState,
+    count: () => entries.length,
+    dispatch (type, event) {
+      for (const entry of [...entries]) if (entry.type === type) entry.fn(event)
+    },
+  }
+  return host
+}
+
+function bind (host) {
+  // The legacy edge swipe closes over the page's own window and document.
+  // Everything else receives the host explicitly. `navigator` is a getter on
+  // this runtime, and the gesture code does not read the global one.
+  globalThis.window = host.window
+  globalThis.document = host.document
+}
+
+function layoutCtx (log) {
+  return {
+    get (name) {
+      if (name !== 'layout') return undefined
+      return {
+        toggleSidebar () { log.push('toggle') },
+        selectPanel (id) { log.push(['panel', id]) },
+      }
+    },
+  }
+}
+
+function flagsWith (key) {
+  return Object.fromEntries(FLAGS.map((name) => [name, name === key]))
+}
+
+/**
+ * The AppFrame markup from DSH 0.2.3-alpha.2: one frame, `data-sidebar-collapsed`
+ * only while shut, `data-sidebar-drawer` only on a phone, `data-rightbar-col`
+ * always, `data-global-panel` only for a non-conversation panel. There is no
+ * `data-sidebar` attribute.
+ */
+function makeShell (options = {}) {
+  const frame = {
+    collapsed: options.collapsed === true,
+    drawer: options.drawer !== false,
+    globalPanel: options.globalPanel === true,
+    hasAttribute (name) {
+      if (name === 'data-sidebar-collapsed') return this.collapsed === true
+      if (name === 'data-sidebar-drawer') return this.drawer === true
+      return false
+    },
+  }
+  const rightbar = { parent: frame }
+  frame.query = (sel) => {
+    if (sel === '[data-sidebar-collapsed]') return frame.collapsed ? frame : null
+    if (sel === '[data-sidebar-drawer]') return frame.drawer ? frame : null
+    if (sel === '[data-rightbar-col]') return rightbar
+    if (sel === '[data-global-panel]') return frame.globalPanel ? { parent: frame } : null
+    if (sel === '[data-sidebar]') return null
+    return null
+  }
+  return frame
+}
+
+function touch (x, y, target) {
+  return { touches: [{ clientX: x, clientY: y, target }], target }
+}
+
+// Every flag, on its own, adds listeners and removes all of them — including
+// the overscroll style the trackpad flag sets — when it is turned off.
+for (const key of FLAGS) {
+  const host = createHost()
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx([]), flagsWith(key), host)
+  assert.ok(host.count() > 0, `${key} installs at least one listener`)
+  if (key === 'trackpadSwipe') {
+    assert.equal(host.document.documentElement.style.getPropertyValue('overscroll-behavior-x'), 'none')
+    assert.equal(host.document.body.style.getPropertyValue('overscroll-behavior-x'), 'none')
+  }
+  handle.update(Object.fromEntries(FLAGS.map((name) => [name, false])))
+  assert.equal(host.count(), 0, `${key} leaves no listener behind`)
+  assert.equal(host.document.documentElement.style.getPropertyValue('overscroll-behavior-x'), '', `${key} clears overscroll on the document`)
+  assert.equal(host.document.body.style.getPropertyValue('overscroll-behavior-x'), '', `${key} clears overscroll on the body`)
+  handle.stop()
+  assert.equal(host.count(), 0)
+}
+
+{
+  const host = createHost()
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx([]), undefined, host)
+  assert.ok(host.count() > 0, 'the defaults are on, so the component listens')
+  assert.equal(host.document.documentElement.style.getPropertyValue('overscroll-behavior-x'), 'none')
+  handle.update(Object.fromEntries(FLAGS.map((name) => [name, false])))
+  assert.equal(host.count(), 0, 'with every flag off the component holds no subscription')
+  assert.equal(host.document.documentElement.style.getPropertyValue('overscroll-behavior-x'), '')
+  handle.stop()
+}
+
+{
+  const host = createHost({
+    userAgent: 'Mozilla/5.0 (Macintosh) Electron/28.0.0 Chrome/120.0.0.0',
+    coarse: false,
+    width: 1280,
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
+  assert.equal(host.count(), 0, 'Back is not installed in Electron')
+  handle.stop()
+}
+
+{
+  const host = createHost({ coarse: false, width: 1280, userAgent: 'Mozilla/5.0 (Macintosh) Safari/17.0' })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
+  assert.equal(host.count(), 0, 'Back is not installed in a wide tab')
+  handle.stop()
+}
+
+// The edge swipe, with swipeAnywhere off, is the listener the phone already
+// had: only the left strip opens a shut drawer, and a scroller under that
+// strip does not get a veto it never had.
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const block = { scrollWidth: 900, clientWidth: 100, scrollLeft: 50, overflowX: 'auto', parent: null }
+  const log = []
+  const host = createHost({
+    query: (sel) => frame.query(sel),
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('edgeSwipe'), host)
+  host.dispatch('touchstart', touch(100, 20, block))
+  host.dispatch('touchmove', touch(180, 20, block))
+  assert.deepEqual(log, [], 'a shut drawer ignores a swipe that did not start at the edge')
+  host.dispatch('touchstart', touch(10, 20, block))
+  host.dispatch('touchmove', touch(80, 24, block))
+  assert.deepEqual(log, ['toggle'], 'the edge swipe still opens the drawer, scroller or not')
+  log.length = 0
+  host.dispatch('touchstart', touch(10, 20))
+  host.dispatch('touchmove', touch(20, 120))
+  assert.deepEqual(log, [], 'and a vertical drag from the edge is still a scroll')
+  handle.stop()
+  assert.equal(host.count(), 0)
+}
+
+// The edge-only listener used to ignore an open Settings dialog, so one touch
+// both moved a section and toggled the drawer underneath it.
+{
+  const buttons = [0, 1].map((i) => ({
+    clicks: 0,
+    getAttribute: (name) => (name === 'aria-current' ? (i === 0 ? 'true' : null) : null),
+    click () { this.clicks += 1 },
+  }))
+  const nav = { querySelectorAll: (sel) => (sel === 'button[type="button"]' ? buttons : []) }
+  const dialog = { querySelector: (sel) => (sel === 'nav' ? nav : null), click () {} }
+  const frame = makeShell({ collapsed: true, drawer: true })
+  let settingsOpen = true
+  const log = []
+  const host = createHost({
+    query (sel) {
+      if (String(sel).includes('settings')) return settingsOpen ? dialog : null
+      return frame.query(sel)
+    },
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), {
+    edgeSwipe: true, swipeAnywhere: false, trackpadSwipe: false, backInApp: false, settingsSwipe: true,
+  }, host)
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(90, 42))
+  assert.deepEqual(log, [], 'a right swipe from the edge does not open the drawer under Settings')
+  frame.collapsed = false
+  host.dispatch('touchstart', touch(200, 40))
+  host.dispatch('touchmove', touch(80, 42))
+  assert.deepEqual(log, [], 'a left swipe does not close an open drawer under Settings')
+  assert.equal(buttons[1].clicks, 1, 'that left swipe still moves to the next section')
+  assert.equal(buttons[0].clicks, 0)
+  settingsOpen = false
+  frame.collapsed = true
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(90, 44))
+  assert.deepEqual(log, ['toggle'], 'with Settings closed the edge swipe works as before')
+  handle.stop()
+}
+
+// swipeAnywhere opens from the middle, leaves the iOS system strip alone, and
+// does not steal a horizontal scroll or a text selection.
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const log = []
+  const host = createHost({
+    query: (sel) => frame.query(sel),
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('swipeAnywhere'), host)
+  host.dispatch('touchstart', touch(200, 40))
+  host.dispatch('touchmove', touch(270, 42))
+  assert.deepEqual(log, ['toggle'], 'a right swipe from the middle opens a shut drawer')
+  log.length = 0
+  frame.collapsed = false
+  host.dispatch('touchstart', touch(200, 40))
+  host.dispatch('touchmove', touch(120, 42))
+  assert.deepEqual(log, ['toggle'], 'a left swipe closes an open drawer')
+  log.length = 0
+  host.dispatch('touchstart', touch(200, 40))
+  host.dispatch('touchmove', touch(280, 44))
+  assert.deepEqual(log, [], 'a right swipe does not toggle a drawer that is already open')
+  handle.stop()
+}
+
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const log = []
+  const host = createHost({
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Version/17.5 Mobile/15E148 Safari/604.1',
+    query: (sel) => frame.query(sel),
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), {
+    edgeSwipe: true, swipeAnywhere: true, trackpadSwipe: false, backInApp: false, settingsSwipe: false,
+  }, host)
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(90, 42))
+  assert.deepEqual(log, [], 'the iOS Safari tab keeps the leftmost 24px')
+  host.dispatch('touchstart', touch(40, 40))
+  host.dispatch('touchmove', touch(120, 42))
+  assert.deepEqual(log, ['toggle'], 'past that strip the swipe is ours')
+  handle.stop()
+}
+
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const block = { scrollWidth: 900, clientWidth: 120, scrollLeft: 40, overflowX: 'auto', parent: null }
+  const log = []
+  const host = createHost({
+    query: (sel) => frame.query(sel),
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('swipeAnywhere'), host)
+  host.dispatch('touchstart', touch(80, 40, block))
+  host.dispatch('touchmove', touch(160, 42, block))
+  assert.deepEqual(log, [], 'a code block with room in that direction keeps the swipe')
+  const atEdge = { scrollWidth: 900, clientWidth: 120, scrollLeft: 0, overflowX: 'auto', parent: null }
+  host.dispatch('touchstart', touch(80, 40, atEdge))
+  host.dispatch('touchmove', touch(160, 42, atEdge))
+  assert.deepEqual(log, ['toggle'], 'the same block at its left edge does not')
+  log.length = 0
+  const field = { tag: 'textarea', parent: null }
+  host.dispatch('touchstart', touch(80, 40, field))
+  host.dispatch('touchmove', touch(160, 42, field))
+  assert.deepEqual(log, [], 'a textarea keeps the swipe')
+  handle.stop()
+}
+
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const log = []
+  const host = createHost({
+    query: (sel) => frame.query(sel),
+    getSelection: () => ({ isCollapsed: false, toString () { return 'selected' } }),
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('swipeAnywhere'), host)
+  host.dispatch('touchstart', touch(80, 40))
+  host.dispatch('touchmove', touch(160, 42))
+  assert.deepEqual(log, [], 'a text selection keeps the swipe')
+  handle.stop()
+}
+
+// Trackpad: preventDefault only after the gesture is recognised, and not at
+// all for a vertical scroll or a horizontal scroller.
+{
+  const frame = makeShell({ collapsed: true, drawer: false })
+  const prevented = []
+  const log = []
+  const host = createHost({
+    width: 1200,
+    coarse: false,
+    query: (sel) => frame.query(sel),
+  })
+  assert.equal(frame.query('[data-sidebar]'), null, 'the wide frame has no data-sidebar attribute')
+  assert.equal(sidebarShut(host.document), true, 'a wide shut sidebar is the collapsed flag, not a fake column')
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('trackpadSwipe'), host)
+  const wheel = (partial) => {
+    const event = {
+      deltaX: partial.deltaX,
+      deltaY: partial.deltaY ?? 0,
+      deltaMode: partial.deltaMode ?? 0,
+      ctrlKey: partial.ctrlKey === true,
+      timeStamp: partial.time,
+      target: partial.target ?? null,
+      preventDefault () { prevented.push(partial.time) },
+    }
+    host.dispatch('wheel', event)
+  }
+  wheel({ deltaX: 0, deltaY: 80, time: 0 })
+  wheel({ deltaX: 1, deltaY: 60, time: 16 })
+  assert.deepEqual(prevented, [], 'vertical scrolling is not cancelled')
+  assert.deepEqual(log, [])
+  wheel({ deltaX: -30, deltaY: 0, time: 500 })
+  assert.deepEqual(prevented, [], 'a horizontal sample below the line is not cancelled either')
+  wheel({ deltaX: -60, deltaY: 0, time: 520 })
+  assert.deepEqual(prevented, [520], 'preventDefault runs only once the gesture is recognised')
+  assert.deepEqual(log, ['toggle'], 'fingers right open a shut sidebar')
+  wheel({ deltaX: -40, deltaY: 0, time: 600 })
+  assert.deepEqual(log, ['toggle'], 'the inertia tail does not open it twice')
+  assert.deepEqual(prevented, [520, 600])
+  const block = { scrollWidth: 800, clientWidth: 100, scrollLeft: 20, overflowX: 'auto', parent: null }
+  wheel({ deltaX: -200, deltaY: 0, time: 2000, target: block })
+  assert.deepEqual(log, ['toggle'], 'a sideways code block does not open the sidebar')
+  assert.deepEqual(prevented, [520, 600], 'and its scroll is not cancelled')
+  handle.stop()
+  assert.equal(host.document.documentElement.style.getPropertyValue('overscroll-behavior-x'), '')
+}
+
+// A swipe straight after a vertical scroll, and straight after the previous
+// flick's coast, opens the shut sidebar. The scroll itself does not.
+{
+  const frame = makeShell({ collapsed: true, drawer: false })
+  const prevented = []
+  const log = []
+  const host = createHost({
+    width: 1200,
+    coarse: false,
+    query: (sel) => frame.query(sel),
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('trackpadSwipe'), host)
+  const wheel = (partial) => {
+    host.dispatch('wheel', {
+      deltaX: partial.deltaX,
+      deltaY: partial.deltaY ?? 0,
+      deltaMode: 0,
+      ctrlKey: false,
+      timeStamp: partial.time,
+      target: null,
+      preventDefault () { prevented.push(partial.time) },
+    })
+  }
+  for (let i = 0; i < 8; i += 1) wheel({ deltaX: 1, deltaY: 50, time: i * 16 })
+  assert.deepEqual(log, [], 'ordinary vertical scrolling does not open the sidebar')
+  assert.deepEqual(prevented, [], 'and it is not cancelled')
+  for (let i = 0; i < 3; i += 1) wheel({ deltaX: -45, deltaY: 1, time: 140 + i * 16 })
+  assert.deepEqual(log, ['toggle'], 'a swipe immediately after that scroll opens the sidebar')
+  log.length = 0
+  for (const [deltaX, time] of [[-20, 220], [-14, 236], [-8, 252], [-4, 268]]) {
+    wheel({ deltaX, deltaY: 0, time })
+  }
+  assert.deepEqual(log, [], 'the coast of that swipe does not open it again')
+  for (let i = 0; i < 4; i += 1) wheel({ deltaX: -40, deltaY: 0, time: 284 + i * 16 })
+  assert.deepEqual(log, ['toggle'], 'the next swipe opens it again with no pause')
+  handle.stop()
+}
+
+// Settings open: the list gesture does not run, and the section gesture clicks
+// the next button once. A right swipe on the first section does nothing.
+{
+  const buttons = [0, 1, 2].map((i) => ({
+    clicks: 0,
+    current: i === 0 ? 'true' : null,
+    getAttribute (name) {
+      if (name === 'aria-current') return this.current
+      if (name === 'type') return 'button'
+      return null
+    },
+    click () { this.clicks += 1 },
+  }))
+  const nav = {
+    querySelectorAll: (sel) => (sel === 'button[type="button"]' ? buttons : []),
+  }
+  const dialog = {
+    querySelector: (sel) => (sel === 'nav' ? nav : null),
+    querySelectorAll: () => [],
+    click () {},
+  }
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const log = []
+  const host = createHost({
+    query (sel) {
+      if (String(sel).includes('settings')) return dialog
+      return frame.query(sel)
+    },
+  })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), {
+    edgeSwipe: true, swipeAnywhere: true, trackpadSwipe: true, backInApp: false, settingsSwipe: true,
+  }, host)
+  host.dispatch('touchstart', touch(220, 80))
+  host.dispatch('touchmove', touch(80, 82))
+  assert.deepEqual(log, [], 'an open Settings dialog does not open the chat list')
+  assert.equal(buttons[1].clicks, 1, 'a left swipe selects the next section once')
+  assert.equal(buttons[0].clicks, 0)
+  assert.equal(buttons[2].clicks, 0)
+  host.dispatch('touchstart', touch(80, 80))
+  host.dispatch('touchmove', touch(200, 82))
+  assert.equal(buttons[0].clicks, 0, 'a right swipe on the first section does nothing')
+  assert.deepEqual(log, [])
+  const prevented = []
+  host.dispatch('wheel', {
+    deltaX: 40, deltaY: 0, deltaMode: 0, ctrlKey: false, timeStamp: 10, target: null,
+    preventDefault () { prevented.push(1) },
+  })
+  assert.equal(buttons[1].clicks, 1, 'one wheel sample below the line is not yet a gesture')
+  assert.deepEqual(prevented, [])
+  host.dispatch('wheel', {
+    deltaX: 50, deltaY: 0, deltaMode: 0, ctrlKey: false, timeStamp: 30, target: null,
+    preventDefault () { prevented.push(2) },
+  })
+  // aria-current stays on the first button: click() does not retarget it, so
+  // this leftward gesture (positive deltaX) selects the second section again.
+  assert.equal(buttons[1].clicks, 2, 'one trackpad gesture moves one section')
+  assert.deepEqual(prevented, [2])
+  host.dispatch('wheel', {
+    deltaX: 80, deltaY: 0, deltaMode: 0, ctrlKey: false, timeStamp: 80, target: null,
+    preventDefault () { prevented.push(3) },
+  })
+  assert.equal(buttons[1].clicks, 2, 'the inertia tail does not move a second section')
+  assert.deepEqual(log, [])
+  handle.stop()
+}
+
+// Settings nav from DSH 0.2.3-alpha.2: every settings.section row is a
+// button[type=button] inside nav, in order. The plugins row is one of them
+// and is not a section. The ledger is handed in unsorted; the gesture sorts
+// by order and lines buttons up by that position.
+function settingsLedgerHost (rows, activeIndex, buttonCount = rows.length) {
+  const buttons = []
+  for (let i = 0; i < buttonCount; i += 1) {
+    buttons.push({
+      clicks: 0,
+      current: i === activeIndex ? 'true' : null,
+      getAttribute (name) {
+        if (name === 'aria-current') return this.current
+        if (name === 'type') return 'button'
+        return null
+      },
+      click () { this.clicks += 1 },
+    })
+  }
+  const nav = {
+    querySelectorAll: (sel) => (sel === 'button[type="button"]' ? buttons : []),
+  }
+  const dialog = {
+    clicks: 0,
+    querySelector: (sel) => (sel === 'nav' ? nav : null),
+    querySelectorAll: () => [],
+    click () { this.clicks += 1 },
+  }
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const host = createHost({
+    query (sel) {
+      if (String(sel).includes('settings')) return dialog
+      return frame.query(sel)
+    },
+  })
+  const ctx = layoutCtx([])
+  ctx.slots = {
+    entries (name) {
+      if (name !== 'settings.section') return []
+      return rows.map((row) => ({ options: { id: row.id, order: row.order } }))
+    },
+  }
+  return { host, ctx, buttons, dialog }
+}
+
+{
+  const rows = [
+    { id: 'agent-presets', order: 20 },
+    { id: 'plugins', order: 15 },
+    { id: 'general', order: 0 },
+    { id: 'models', order: 10 },
+    { id: 'mobile-access', order: 30 },
+  ]
+  const { host, ctx, buttons, dialog } = settingsLedgerHost(rows, 1)
+  bind(host)
+  const handle = installNavigationGestures(ctx, {
+    edgeSwipe: false, swipeAnywhere: false, trackpadSwipe: false, backInApp: false, settingsSwipe: true,
+  }, host)
+  host.dispatch('touchstart', touch(220, 80))
+  host.dispatch('touchmove', touch(80, 82))
+  assert.equal(buttons[2].clicks, 0, 'a left swipe does not open the plugins panel')
+  assert.equal(buttons[3].clicks, 1, 'a left swipe from Models lands on the next real section')
+  assert.equal(dialog.clicks, 0, 'Settings stays open')
+  buttons[1].current = null
+  buttons[3].current = 'true'
+  host.dispatch('touchstart', touch(80, 80))
+  host.dispatch('touchmove', touch(220, 82))
+  assert.equal(buttons[2].clicks, 0, 'a right swipe skips plugins too')
+  assert.equal(buttons[1].clicks, 1, 'a right swipe from the section after plugins returns to Models')
+  buttons[3].current = null
+  buttons[0].current = 'true'
+  host.dispatch('touchstart', touch(80, 120))
+  host.dispatch('touchmove', touch(220, 122))
+  assert.equal(buttons[0].clicks, 0, 'the first section still does not wrap')
+  buttons[0].current = null
+  buttons[4].current = 'true'
+  host.dispatch('touchstart', touch(220, 160))
+  host.dispatch('touchmove', touch(80, 162))
+  assert.equal(buttons[4].clicks, 0, 'the last section still does not wrap')
+  assert.equal(dialog.clicks, 0)
+  handle.stop()
+}
+
+{
+  const rows = [
+    { id: 'general', order: 0 },
+    { id: 'models', order: 10 },
+    { id: 'plugins', order: 15 },
+  ]
+  const { host, ctx, buttons, dialog } = settingsLedgerHost(rows, 0, 4)
+  bind(host)
+  const handle = installNavigationGestures(ctx, {
+    edgeSwipe: false, swipeAnywhere: false, trackpadSwipe: false, backInApp: false, settingsSwipe: true,
+  }, host)
+  host.dispatch('touchstart', touch(220, 80))
+  host.dispatch('touchmove', touch(80, 82))
+  assert.deepEqual(buttons.map((button) => button.clicks), [0, 0, 0, 0], 'a ledger that does not match the buttons turns the section swipe off')
+  assert.equal(dialog.clicks, 0)
+  handle.stop()
+}
+
+// Back walks the screens the user actually visited, newest first, and leaves
+// only from the first one. Closing the panel is a screen of its own.
+function goBack (host) {
+  const step = host.history.back()
+  if (step.exited !== true) host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  return step
+}
+
+function navigationHost (options = {}) {
+  const log = []
+  const frame = makeShell({
+    collapsed: options.collapsed !== false,
+    drawer: options.drawer !== false,
+  })
+  const world = { session: null, panelId: null, settings: false }
+  const buttons = options.buttons ?? []
+  const dialog = {
+    clicks: 0,
+    querySelector: (sel) => (sel === 'nav' ? { querySelectorAll: (q) => (q === 'button[type="button"]' ? buttons : []) } : null),
+    querySelectorAll: () => [],
+    click () { this.clicks += 1; world.settings = false },
+  }
+  const host = createHost({
+    history: options.history ?? createHistory(),
+    width: options.width ?? 390,
+    coarse: options.coarse,
+    displayMode: options.displayMode,
+    userAgent: options.userAgent,
+    userActivation: options.userActivation === undefined ? { isActive: true } : options.userActivation,
+    query (sel) {
+      const text = String(sel)
+      if (text.includes('settings')) return world.settings ? dialog : null
+      return frame.query(sel)
+    },
+  })
+  const ctx = {
+    get (name) {
+      if (name === 'layout') {
+        return {
+          toggleSidebar () {
+            const apply = () => {
+              log.push('toggle')
+              frame.collapsed = !frame.collapsed
+            }
+            if (options.deferToggle === 'microtask') queueMicrotask(apply)
+            else if (options.deferToggle === 'timeout') setTimeout(apply, 0)
+            else apply()
+          },
+          selectPanel (id) {
+            log.push(['panel', id])
+            world.panelId = id
+          },
+          panelInfo: {
+            getSnapshot: () => ({ activePanelId: world.panelId }),
+            subscribe (fn) {
+              if (typeof options.onPanel === 'function') return options.onPanel(fn)
+              return () => {}
+            },
+          },
+        }
+      }
+      if (name === 'sessions') {
+        return {
+          list: {
+            getSnapshot () {
+              if (world.session == null) return { byId: {} }
+              return { byId: { [world.session]: { id: world.session, retainedBy: { mainView: 1 } } } }
+            },
+            subscribe (fn) {
+              if (typeof options.onSessionList === 'function') return options.onSessionList(fn)
+              return () => {}
+            },
+          },
+        }
+      }
+      if (name === 'uiWorkspace') {
+        return {
+          openSession (id) { log.push(['session', id]); world.session = id },
+          clearMain () { log.push(['session', null]); world.session = null },
+        }
+      }
+      return undefined
+    },
+    slots: options.slots ?? { entries () { return [] } },
+  }
+  return { log, frame, world, host, ctx, dialog, buttons }
+}
+
+function act (host, change) {
+  if (typeof change === 'function') change()
+  host.dispatch('click', { type: 'click', isTrusted: true })
+}
+
+// start → open panel → chat A → open panel → chat B.
+// Back: panel → chat A → panel → first screen → leave.
+{
+  const { log, frame, world, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  assert.equal(host.history.pushes, 0, 'the first screen is labeled in place')
+  assert.equal(host.history.state.ma, 'nav')
+  act(host, () => { frame.collapsed = false })
+  act(host, () => { frame.collapsed = true; world.session = 'A' })
+  act(host, () => { frame.collapsed = false })
+  act(host, () => { frame.collapsed = true; world.session = 'B' })
+  assert.equal(host.history.pushes, 4, 'each screen is one history entry')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log.splice(0), [['session', 'A'], 'toggle'])
+  assert.equal(frame.collapsed, false, 'Back from chat B opens the panel')
+  assert.equal(world.session, 'A')
+  step = goBack(host)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Back from that panel returns to chat A')
+  assert.equal(world.session, 'A')
+  step = goBack(host)
+  assert.deepEqual(log.splice(0), [['session', null], 'toggle'])
+  assert.equal(frame.collapsed, false, 'Back from chat A opens the panel')
+  assert.equal(world.session, null)
+  step = goBack(host)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Back from that panel is the first screen')
+  assert.equal(world.session, null)
+  step = goBack(host)
+  assert.equal(step.exited, true, 'the next Back leaves the app')
+  assert.deepEqual(log, [])
+  assert.equal(host.history.pushes, 4, 'Back does not push another entry')
+  handle.stop()
+}
+
+// Opening and then closing the panel. Closing is a step, so the first Back
+// reopens it. Forward returns to the closed panel without a new entry.
+{
+  const { log, frame, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { frame.collapsed = false })
+  act(host, () => { frame.collapsed = true })
+  assert.equal(host.history.pushes, 2, 'closing the panel is its own step')
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  assert.equal(host.history.pushes, 2, 'a click that changes nothing adds no step')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, false, 'Back reopens the panel')
+  host.history.forward()
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Forward closes the panel again')
+  assert.equal(host.history.pushes, 2, 'Forward does not push')
+  goBack(host)
+  goBack(host)
+  assert.equal(frame.collapsed, true, 'Back from the reopened panel is the first screen')
+  step = goBack(host)
+  assert.equal(step.exited, true, 'the next Back leaves the app')
+  handle.stop()
+}
+
+// Settings sections, including one the swipe skips. Back walks the real
+// sections and then closes Settings.
+{
+  const rows = [
+    { id: 'mobile-access', order: 30 },
+    { id: 'plugins', order: 15 },
+    { id: 'general', order: 0 },
+    { id: 'models', order: 10 },
+  ]
+  const order = ['general', 'models', 'plugins', 'mobile-access']
+  const buttons = order.map((id) => ({
+    id,
+    clicks: 0,
+    current: id === 'general' ? 'true' : null,
+    getAttribute (name) {
+      if (name === 'aria-current') return this.current
+      if (name === 'type') return 'button'
+      return null
+    },
+    click () {
+      for (const button of buttons) button.current = button === this ? 'true' : null
+      this.clicks += 1
+    },
+  }))
+  const { log, world, host, ctx, dialog } = navigationHost({
+    buttons,
+    slots: {
+      entries (name) {
+        if (name !== 'settings.section') return []
+        return rows.map((row) => ({ options: { id: row.id, order: row.order } }))
+      },
+    },
+  })
+  bind(host)
+  const handle = installNavigationGestures(ctx, {
+    edgeSwipe: false, swipeAnywhere: false, trackpadSwipe: false, backInApp: true, settingsSwipe: true,
+  }, host)
+  act(host, () => { world.settings = true })
+  assert.equal(host.history.state.place.settings, 'general')
+  const swipeLeft = (y) => {
+    host.dispatch('touchstart', touch(220, y))
+    host.dispatch('touchmove', touch(80, y + 2))
+    host.dispatch('touchend', { type: 'touchend', isTrusted: true, touches: [] })
+  }
+  swipeLeft(80)
+  assert.equal(buttons[1].clicks, 1, 'the first swipe lands on Models')
+  assert.equal(buttons[2].clicks, 0, 'and does not open Plugins')
+  swipeLeft(120)
+  assert.equal(buttons[3].clicks, 1, 'the next swipe reaches the section after Plugins')
+  assert.equal(host.history.pushes, 3, 'opening Settings and each section are steps')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(buttons[1].clicks, 2, 'Back returns to Models')
+  assert.equal(buttons[2].clicks, 0, 'Back does not open Plugins either')
+  step = goBack(host)
+  assert.equal(buttons[0].clicks, 1, 'Back returns to General')
+  step = goBack(host)
+  assert.equal(dialog.clicks, 1, 'Back from the first section closes Settings')
+  assert.equal(world.settings, false)
+  assert.deepEqual(log, [], 'closing Settings does not toggle the panel')
+  step = goBack(host)
+  assert.equal(step.exited, true, 'the next Back leaves the app')
+  assert.equal(host.history.pushes, 3, 'those Backs do not push')
+  handle.stop()
+}
+
+// Another panel is a step. Back returns to the conversation.
+{
+  const { log, world, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.panelId = 'plugins' })
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log, [['panel', null]], 'Back from another panel returns to the conversation')
+  assert.equal(world.panelId, null)
+  handle.stop()
+}
+
+// A wide installed app keeps Back, but only for steps the user took.
+{
+  const { log, frame, host, ctx } = navigationHost({
+    width: 1200,
+    coarse: false,
+    drawer: false,
+    displayMode: 'standalone',
+    userAgent: 'Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
+  })
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  assert.equal(sidebarShut(host.document), true)
+  let step = goBack(host)
+  assert.equal(step.exited, true, 'Back on the first screen leaves')
+  assert.deepEqual(log, [], 'it does not open a sidebar the user did not open')
+  act(host, () => { frame.collapsed = false })
+  step = goBack(host)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Back closes the sidebar the user opened')
+  step = goBack(host)
+  assert.equal(step.exited, true)
+  handle.stop()
+}
+{
+  const { frame, world, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const history = host.history
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a pointerup that changes nothing adds no step')
+  frame.collapsed = false
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: false })
+  assert.equal(history.pushes, 0, 'an untrusted pointerup does not record a step')
+  world.session = 'A'
+  host.dispatch('keydown', { type: 'keydown', key: 'Escape', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a trusted Escape does not record a step')
+  frame.collapsed = true
+  host.dispatch('pointerdown', { type: 'pointerdown', pointerType: 'touch', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a touch pointerdown does not record a step')
+  frame.collapsed = false
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
+  assert.equal(history.pushes, 1, 'a trusted pointerup that changes the place records exactly one step')
+  assert.equal(history.state.ma, 'nav', 'the first screen keeps the current URL entry')
+  handle.stop()
+}
+
+{
+  const { frame, host, ctx } = navigationHost({ userActivation: { isActive: false } })
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { frame.collapsed = false })
+  assert.equal(host.history.pushes, 0, 'an idle user activation does not record a step')
+  handle.stop()
+}
+
+// A recorded step stays on the page the user is looking at.
+{
+  const { frame, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const before = host.history.pushes
+  act(host, () => { frame.collapsed = false })
+  assert.equal(host.history.pushes, before + 1)
+  assert.equal(host.history.lastHref, 'https://example.test/app?x=1', 'the trap keeps the current URL')
+  handle.stop()
+}
+
+// No userActivation object at all. A trusted event that really changes the
+// screen is still a step; the missing API is not a refusal.
+{
+  const { frame, host, ctx } = navigationHost({ userActivation: null })
+  bind(host)
+  assert.equal(host.navigator.userActivation, null)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const before = host.history.pushes
+  act(host, () => { frame.collapsed = false })
+  assert.equal(host.history.pushes, before + 1, 'a real screen change is recorded when there is no userActivation API')
+  assert.equal(host.history.state.ma, 'nav')
+  handle.stop()
+}
+
+// A store that publishes after Back, still inside the moment of the tap that
+// came before it, must not push. That push would drop the Forward entries.
+{
+  let notify = null
+  const { frame, world, host, ctx } = navigationHost({
+    onSessionList (fn) { notify = fn; return () => {} },
+  })
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { frame.collapsed = false })
+  act(host, () => { frame.collapsed = true; world.session = 'A' })
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(world.session, null)
+  const pushes = host.history.pushes
+  world.session = 'Z'
+  frame.collapsed = true
+  notify()
+  assert.equal(host.history.pushes, pushes, 'an async store update after Back does not add a step')
+  host.history.forward()
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.equal(world.session, 'A', 'Forward after that update still reaches the chat')
+  handle.stop()
+}
+
+{
+  const history = createHistory({ ma: 'trap' })
+  const { host, ctx } = navigationHost({ history })
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
+  assert.equal(history.pushes, 0, 'a pointerup that changes nothing adds no step')
+  assert.equal(history.replaces, 1)
+  assert.equal(history.state.ma, 'nav', 'a page that loaded on the old trap is relabeled with the live screen')
+  handle.stop()
+}
+
+
+// A trackpad gesture is the action. Three section swipes are three steps,
+// walked backwards, and the next Back closes Settings. A vertical scroll
+// and the coast after a flick are not gestures, so they add nothing.
+{
+  const order = ['general', 'models', 'agent', 'mobile-access']
+  const rows = order.map((id, index) => ({ id, order: index * 10 }))
+  const buttons = order.map((id) => ({
+    id,
+    clicks: 0,
+    current: id === 'general' ? 'true' : null,
+    getAttribute (name) {
+      if (name === 'aria-current') return this.current
+      if (name === 'type') return 'button'
+      return null
+    },
+    click () {
+      for (const button of buttons) button.current = button === this ? 'true' : null
+      this.clicks += 1
+    },
+  }))
+  const { host, ctx, dialog, world } = navigationHost({
+    buttons,
+    slots: {
+      entries (name) {
+        if (name !== 'settings.section') return []
+        return rows.map((row) => ({ options: { id: row.id, order: row.order } }))
+      },
+    },
+  })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  const wheel = (partial) => {
+    host.dispatch('wheel', {
+      deltaX: partial.deltaX,
+      deltaY: partial.deltaY ?? 0,
+      deltaMode: 0,
+      ctrlKey: false,
+      timeStamp: partial.time,
+      target: null,
+      isTrusted: true,
+      preventDefault () {},
+    })
+  }
+  act(host, () => { world.settings = true })
+  const opened = host.history.pushes
+  assert.equal(host.history.state.place.settings, 'general')
+  for (let i = 0; i < 8; i += 1) wheel({ deltaX: 1, deltaY: 50, time: i * 16 })
+  assert.equal(host.history.pushes, opened, 'a vertical scroll does not record a settings step')
+  assert.equal(buttons[1].clicks, 0)
+  const swipeSection = (time) => {
+    wheel({ deltaX: 45, deltaY: 0, time })
+    wheel({ deltaX: 45, deltaY: 0, time: time + 16 })
+  }
+  swipeSection(400)
+  assert.equal(buttons[1].clicks, 1, 'the first trackpad gesture reaches Models')
+  assert.equal(host.history.pushes, opened + 1, 'a trackpad gesture that changes the section records one step')
+  for (const [deltaX, time] of [[20, 440], [14, 456], [8, 472], [4, 488]]) wheel({ deltaX, deltaY: 0, time })
+  assert.equal(host.history.pushes, opened + 1, 'the inertia tail does not record a step')
+  assert.equal(buttons[2].clicks, 0, 'the inertia tail does not change the section')
+  swipeSection(900)
+  swipeSection(1400)
+  assert.equal(buttons[2].clicks, 1)
+  assert.equal(buttons[3].clicks, 1, 'three trackpad gestures reach three later sections')
+  assert.equal(host.history.pushes, opened + 3, 'each section the gesture reaches is one step')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(buttons[2].clicks, 2, 'Back from the last section returns to the one before it')
+  step = goBack(host)
+  assert.equal(buttons[1].clicks, 2, 'Back returns to Models')
+  step = goBack(host)
+  assert.equal(buttons[0].clicks, 1, 'Back returns to General')
+  step = goBack(host)
+  assert.equal(dialog.clicks, 1, 'the next Back closes Settings')
+  assert.equal(world.settings, false)
+  assert.equal(host.history.pushes, opened + 3, 'those Backs do not push')
+  handle.stop()
+}
+
+// Opening the panel with the trackpad is a step. Back closes it.
+{
+  const { log, frame, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  const wheel = (partial) => {
+    host.dispatch('wheel', {
+      deltaX: partial.deltaX,
+      deltaY: partial.deltaY ?? 0,
+      deltaMode: 0,
+      ctrlKey: false,
+      timeStamp: partial.time,
+      target: null,
+      isTrusted: true,
+      preventDefault () {},
+    })
+  }
+  for (let i = 0; i < 6; i += 1) wheel({ deltaX: 1, deltaY: 40, time: i * 16 })
+  assert.equal(host.history.pushes, 0, 'a vertical scroll does not record a step')
+  assert.equal(frame.collapsed, true)
+  wheel({ deltaX: -45, deltaY: 0, time: 400 })
+  wheel({ deltaX: -45, deltaY: 0, time: 416 })
+  assert.deepEqual(log.splice(0), ['toggle'], 'the trackpad swipe opens the panel')
+  assert.equal(frame.collapsed, false)
+  assert.equal(host.history.pushes, 1, 'a trackpad swipe that opens the panel records one step')
+  for (const [deltaX, time] of [[-20, 440], [-14, 456], [-8, 472], [-4, 488]]) wheel({ deltaX, deltaY: 0, time })
+  assert.equal(host.history.pushes, 1, 'the inertia tail after opening the panel does not record a step')
+  assert.equal(frame.collapsed, false)
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Back closes the panel a swipe opened')
+  handle.stop()
+}
+
+function macInstalled (extra = {}) {
+  return {
+    width: 1200,
+    coarse: false,
+    drawer: false,
+    displayMode: 'standalone',
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
+    ...extra,
+  }
+}
+
+function sectionSet (order, activeId, schedule) {
+  const buttons = order.map((id) => ({
+    id,
+    clicks: 0,
+    current: id === activeId ? 'true' : null,
+    getAttribute (name) {
+      if (name === 'aria-current') return this.current
+      if (name === 'type') return 'button'
+      return null
+    },
+    click () {
+      const apply = () => {
+        for (const button of buttons) button.current = button === this ? 'true' : null
+        this.clicks += 1
+      }
+      if (typeof schedule === 'function') schedule(apply)
+      else apply()
+    },
+  }))
+  const rows = order.map((id, index) => ({ id, order: index * 10 }))
+  const slots = {
+    entries (name) {
+      if (name !== 'settings.section') return []
+      return rows.map((row) => ({ options: { id: row.id, order: row.order } }))
+    },
+  }
+  return { buttons, slots }
+}
+
+function sendWheel (host, partial) {
+  host.dispatch('wheel', {
+    deltaX: partial.deltaX,
+    deltaY: partial.deltaY ?? 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    timeStamp: partial.time,
+    target: null,
+    isTrusted: partial.trusted !== false,
+    preventDefault () {},
+  })
+}
+
+function settle () {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+// r4: a trackpad gesture does not need a recent click. userActivation.isActive
+// is already false, which is where a wheel sits a few seconds after the last tap.
+{
+  const order = ['general', 'models', 'agent', 'mobile-access']
+  const { buttons, slots } = sectionSet(order, 'general')
+  const { host, ctx, dialog, world } = navigationHost({ ...macInstalled(), buttons, slots })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  act(host, () => { world.settings = true })
+  const opened = host.history.pushes
+  assert.equal(host.history.state.place.settings, 'general')
+  host.navigator.userActivation.isActive = false
+  const swipeSection = (time) => {
+    sendWheel(host, { deltaX: 45, deltaY: 0, time, trusted: true })
+    sendWheel(host, { deltaX: 45, deltaY: 0, time: time + 16, trusted: true })
+  }
+  swipeSection(400)
+  assert.equal(buttons[1].clicks, 1, 'the idle trackpad gesture still reaches Models')
+  assert.equal(host.history.pushes, opened + 1, 'a trackpad section swipe records a step while user activation is idle')
+  swipeSection(900)
+  swipeSection(1400)
+  assert.equal(host.history.pushes, opened + 3, 'three idle trackpad swipes record three section steps')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(buttons[2].clicks, 2, 'Back from the last idle swipe returns to the section before it')
+  step = goBack(host)
+  assert.equal(buttons[1].clicks, 2, 'Back returns through the idle swipes to Models')
+  step = goBack(host)
+  assert.equal(buttons[0].clicks, 1, 'Back returns through the idle swipes to General')
+  step = goBack(host)
+  assert.equal(dialog.clicks, 1, 'the next Back closes Settings after the idle swipes')
+  assert.equal(world.settings, false)
+  handle.stop()
+}
+
+// r4: opening the panel with the trackpad, with no recent click.
+{
+  const { log, frame, host, ctx } = navigationHost(macInstalled({ userActivation: { isActive: false } }))
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  sendWheel(host, { deltaX: -45, deltaY: 0, time: 400, trusted: true })
+  sendWheel(host, { deltaX: -45, deltaY: 0, time: 416, trusted: true })
+  assert.equal(frame.collapsed, false, 'the idle trackpad swipe opens the panel')
+  assert.equal(host.history.pushes, 1, 'a trackpad swipe records the open panel while user activation is idle')
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log.splice(0), ['toggle', 'toggle'])
+  assert.equal(frame.collapsed, true, 'Back closes the panel a swipe opened while user activation was idle')
+  handle.stop()
+}
+
+// r4: a scripted wheel or touch is not a user action, even when the screen changes.
+{
+  const order = ['general', 'models', 'agent']
+  const { buttons, slots } = sectionSet(order, 'general')
+  const { host, ctx, world } = navigationHost({ buttons, slots })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  act(host, () => { world.settings = true })
+  const opened = host.history.pushes
+  sendWheel(host, { deltaX: 45, deltaY: 0, time: 400, trusted: false })
+  sendWheel(host, { deltaX: 45, deltaY: 0, time: 416, trusted: false })
+  assert.equal(buttons[1].clicks, 1, 'the untrusted trackpad gesture still reaches the next section')
+  assert.equal(host.history.pushes, opened, 'an untrusted trackpad gesture does not record a step')
+  handle.stop()
+}
+
+{
+  const { log, frame, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  const down = touch(80, 40)
+  down.isTrusted = false
+  const move = touch(200, 42)
+  move.isTrusted = false
+  host.dispatch('touchstart', down)
+  host.dispatch('touchmove', move)
+  host.dispatch('touchend', { type: 'touchend', isTrusted: false, touches: [] })
+  assert.deepEqual(log, ['toggle'], 'the untrusted touch still opens the panel')
+  assert.equal(frame.collapsed, false)
+  assert.equal(host.history.pushes, 0, 'an untrusted touch gesture does not record a step')
+  handle.stop()
+}
+
+// r4: the shell paints the new section after the handler, in a microtask.
+{
+  const order = ['general', 'models', 'agent']
+  const { buttons, slots } = sectionSet(order, 'general', (apply) => queueMicrotask(apply))
+  const { host, ctx, world } = navigationHost({ buttons, slots })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  act(host, () => { world.settings = true })
+  const opened = host.history.pushes
+  sendWheel(host, { deltaX: 45, deltaY: 0, time: 400, trusted: true })
+  sendWheel(host, { deltaX: 45, deltaY: 0, time: 416, trusted: true })
+  await settle()
+  assert.equal(buttons[1].clicks, 1, 'the section click lands after the gesture')
+  assert.equal(host.history.pushes, opened + 1, 'a section painted after the gesture records one step')
+  assert.equal(host.history.state.place.settings, 'models', 'the recorded step is the section painted after the gesture')
+  queueMicrotask(() => { buttons[1].current = 'true' })
+  await settle()
+  assert.equal(host.history.pushes, opened + 1, 'a second paint of the same section does not record another step')
+  handle.stop()
+}
+
+// r4: the shell paints the open panel after the handler, on a timer.
+{
+  const { frame, host, ctx } = navigationHost({ deferToggle: 'timeout' })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  sendWheel(host, { deltaX: -45, deltaY: 0, time: 400, trusted: true })
+  sendWheel(host, { deltaX: -45, deltaY: 0, time: 416, trusted: true })
+  assert.equal(frame.collapsed, true, 'the panel is still shut inside the gesture')
+  assert.equal(host.history.pushes, 0, 'the gesture does not record the panel before it paints')
+  await settle()
+  assert.equal(frame.collapsed, false)
+  assert.equal(host.history.pushes, 1, 'a panel painted after the swipe records one step')
+  setTimeout(() => { frame.collapsed = false }, 0)
+  await settle()
+  assert.equal(host.history.pushes, 1, 'a second paint of the open panel does not record another step')
+  handle.stop()
+}
+
+{
+  const normalized = normalizeGestureFlags(undefined)
+  assert.deepEqual(normalized, {
+    edgeSwipe: true, swipeAnywhere: true, trackpadSwipe: true, backInApp: true, settingsSwipe: true,
+  })
+  assert.equal(normalizeGestureFlags({ edgeSwipe: false }).swipeAnywhere, true)
+  assert.equal(normalizeGestureFlags({ edgeSwipe: false }).edgeSwipe, false)
+}
+
+// edgeSwipe off still owns the left strip when swipe-anywhere is on.
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const log = []
+  const host = createHost({ query: (sel) => frame.query(sel) })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), {
+    edgeSwipe: false, swipeAnywhere: true, trackpadSwipe: false, backInApp: false, settingsSwipe: false,
+  }, host)
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(90, 42))
+  assert.deepEqual(log, [], 'the left 28px strip does not open the drawer when the edge switch is off')
+  host.dispatch('touchstart', touch(28, 40))
+  host.dispatch('touchmove', touch(100, 42))
+  assert.deepEqual(log, [], 'the strip is the same 28px the old edge swipe used')
+  host.dispatch('touchstart', touch(40, 40))
+  host.dispatch('touchmove', touch(120, 42))
+  assert.deepEqual(log, ['toggle'], 'past that strip, swipe-anywhere still opens the drawer')
+  log.length = 0
+  frame.collapsed = false
+  host.dispatch('touchstart', touch(10, 40))
+  host.dispatch('touchmove', touch(-70, 42))
+  assert.deepEqual(log, ['toggle'], 'a left swipe from the strip still closes an open drawer')
+  log.length = 0
+  frame.collapsed = true
+  host.dispatch('touchstart', touch(10, 80))
+  host.dispatch('touchmove', touch(90, 82))
+  assert.deepEqual(log, [], 'a right swipe from the strip still does not open it')
+  handle.stop()
+}
+
+console.log('gestures: decisions, history and listeners — OK')

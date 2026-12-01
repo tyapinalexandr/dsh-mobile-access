@@ -318,7 +318,8 @@ sessions, workspaces, plugins and the rest of the commands. A swipe from the lef
 edge opens it, a swipe back closes it, and picking a chat closes it too. The
 angle threshold keeps an ordinary vertical scroll from opening it, and the
 fingertip-wide edge zone keeps it from taking horizontal scrolling away from the
-content.
+content. That edge swipe can be turned off; the wider gestures are the next
+section.
 
 The plugin keeps no drawer state of its own: it reads the attributes the shell
 publishes (`data-sidebar-drawer`, `data-sidebar-collapsed`) and calls the shell's
@@ -351,6 +352,71 @@ The button is absent where nothing could serve it: a relative path, a network
 prefix, or a page that is neither HTTP(S) nor the Desktop `dsh-app://app/`
 scheme. On a narrow screen only the glyph remains, and the target stays 32×32 px
 so a thumb finds it.
+
+
+## Gestures and Back
+
+**Settings → Mobile access → Gestures and Back** holds five switches. All of
+them start on, and each one takes effect immediately: turning it off removes
+that gesture's listeners, and turning it back on puts them back, without a
+reload. They are stored on their own record (`mobile-access/ui-gestures`), so
+saving the bot token or the account list cannot change them.
+
+- **Swipe from the left edge** is the gesture described above. With the wider
+  swipe turned off, it behaves exactly as it did before: a shut drawer opens
+  only from the left strip, an open one closes from anywhere on its mask. While
+  Settings is open it does not run, so the list cannot open under the dialog.
+  Turning this switch off stops a right swipe in the leftmost 28px from opening
+  the list, even when swipe-anywhere stays on. A left swipe that starts there
+  still closes a list that is already open.
+- **Swipe anywhere** opens the chat list with a right swipe that starts in the
+  middle of the screen, and closes it with a left swipe. The same thresholds
+  apply. A code block, a table, or any other horizontal scroller that still has
+  room in that direction keeps the gesture, and so does a text field or a text
+  selection. In an iPhone Safari tab the leftmost 24px is left to the system,
+  whose Back the in-app history answers. On a wide window the same swipe opens and
+  closes the sidebar. The frame carries `data-sidebar-collapsed` only while that
+  column is shut; an open column is the frame around `data-rightbar-col`. The
+  shell has no `data-sidebar` attribute.
+- **Trackpad swipe** is two fingers. Fingers moving right open the sidebar,
+  fingers moving left close it. The listener calls `preventDefault` only once
+  that horizontal gesture has been recognised, so an ordinary vertical scroll
+  of the feed is not cancelled. One flick is one gesture: the inertial tail is
+  ignored, and the next swipe is recognised straight away, including straight
+  after a vertical scroll. While the switch is on, `overscroll-behavior-x: none` is set on the
+  document so the browser does not treat the same flick as its own Back; it is
+  removed when the switch goes off.
+- **Back inside the app** is installed only in an installed app (a home-screen
+  icon, a standalone window) and in a phone browser narrower than 768px. The
+  Desktop window and a wide browser tab keep the ordinary Back. Each screen the
+  user reaches is one history entry at the current URL: opening or closing the
+  panel, opening a chat, opening another panel, and each Settings section.
+  Closing the panel is a step of its own, so Back reopens it. Back undoes those
+  steps in reverse and leaves the app only from the first screen. Forward
+  restores the later step and does not add an entry. A step is a tap, a click,
+  a key, or a gesture that fired — a swipe that changes the Settings section,
+  or a swipe that opens or closes the panel. The gesture counts when its wheel
+  or touch is a real user event, including long after the last click; a scripted
+  event does not. The screen is read again just after the gesture, so a paint
+  that lands then is still that one step, and painting the same screen again
+  does not add another. A vertical scroll and the inertial tail are not that
+  gesture, so they add no step. A change the page makes by itself joins a step
+  only when it arrives within a moment of one of those actions. Back ends that moment, so a late update adds nothing and does not
+  discard Forward; with no recent action the next tap records the screen as it
+  stands. Back moves through Settings one section at a time
+  and closes the dialog when it reaches the step from before Settings opened.
+- **Settings sections**, while Settings is open, moves to the next section on a
+  left swipe and to the previous one on a right swipe, including the trackpad.
+  The first and last sections stop there. The chat list does not open underneath
+  the dialog. The buttons are found by role and attribute (`nav` inside the
+  settings dialog, `aria-current` on the active one) and lined up with the
+  public `settings.section` ledger sorted by `order`. The `plugins` entry is
+  skipped, so a swipe does not open the plugins panel or close Settings. If
+  that ledger and the buttons differ in length, or a future shell changes the
+  markup, the gesture does nothing rather than guessing.
+
+A horizontal gesture never opens the chat list while Settings is open. The
+section gesture and the list gesture do not both run for one flick.
 
 
 ## Answer notifications
@@ -937,3 +1003,17 @@ network gets its Wi-Fi link back without pressing **Try again**.
 - The Mini App checks the signed launch and the allowlist, then hands you back
   to the chat: it is a launcher, not a second client, so there is no chat UI to
   keep in sync in two places.
+- In-app Back records a step from a real user action: a tap, a click, a key,
+  or a gesture that fired (a swipe that changes the Settings section, or a
+  swipe that opens or closes the panel). The gesture counts when its wheel or
+  touch is a real user event, including long after the last click; a scripted
+  event does not. The screen is read again just after the gesture, so a paint
+  that lands then is still that one step, and painting the same screen again
+  does not add another. A vertical scroll and the inertial tail of a swipe do not. A change the page makes on its own joins that step
+  when it arrives within a moment of the action. Back ends that moment, so a late update does
+  not add a step and does not discard Forward. With no recent action the change
+  waits, and the next tap records the screen as it stands. Back from the
+  first screen leaves the app. The browser drops a history entry pushed from
+  inside Back itself, so the handler restores the screen it landed on and does
+  not push another. The Escape the page sends to close Settings is not a user
+  action, so that close is not recorded as a new step.
