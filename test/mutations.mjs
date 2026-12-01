@@ -103,6 +103,17 @@ const mutations = [
     },
     testHint: '11|13',
   },
+  {
+    id: 'M26',
+    name: 'syncPlaceAfterSidebar skips applyRightbarPlace when service appears late',
+    apply (src) {
+      return src.replace(
+        'if (target != null) applyRightbarPlace(ctx, target);\n\t\t\t\tconst next = readNavigationPlace(ctx, view);',
+        'const next = readNavigationPlace(ctx, view);',
+      )
+    },
+    testHint: '26',
+  },
 ]
 
 async function writeClient (text) {

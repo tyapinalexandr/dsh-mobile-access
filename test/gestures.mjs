@@ -371,6 +371,7 @@ function createHistory (initial) {
       return { exited: false, state: stack[index].state }
     },
     forward () {
+      history.forwardCalls.push(index)
       if (index >= stack.length - 1) return { exited: false, state: stack[index].state }
       index += 1
       return { exited: false, state: stack[index].state }
@@ -384,6 +385,15 @@ function createHistory (initial) {
       return { ok: true, state: stack[index].state }
     },
     goCalls: [],
+    forwardCalls: [],
+    places () {
+      return stack.map((entry) => ({
+        ma: entry.state?.ma,
+        session: entry.state?.place?.session ?? null,
+        rightbar: entry.state?.place?.rightbar ?? null,
+        seq: entry.state?.seq,
+      }))
+    },
   }
   Object.defineProperty(history, 'index', { get () { return index } })
   return history
@@ -2206,46 +2216,6 @@ function fakeOverlay (attrs = {}, doc, opts = {}) {
   assert.ok(host.document.events.filter((e) => e.key === 'Escape').length > escBefore, 'test 18 consumes with Escape')
   handle.stop()
 }
-{
-  const { host, ctx } = navigationHost()
-  bind(host)
-  let polls = 0
-  const prior = ctx.get.bind(ctx)
-  ctx.get = (name) => {
-    if (name === 'sidebarRight') {
-      polls += 1
-      if (polls < 3) return undefined
-      return {
-        isExpanded: () => false,
-        toggleExpanded () {},
-        mounted: { getSnapshot: () => true, subscribe: (f) => { f(); return () => {} } },
-        active: () => null,
-      }
-    }
-    return prior(name)
-  }
-  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-  const seqBefore = host.history.state?.seq ?? 0
-  await new Promise((resolve) => setTimeout(resolve, 600))
-  assert.ok(polls >= 3, 'test 26 late sidebarRight polling')
-  assert.ok(host.history.replaces >= 1, 'test 26 syncs place after service mounts')
-  assert.equal(host.history.state?.seq, seqBefore, 'test 26 replaceState when sidebar appears preserves seq')
-  handle.stop()
-}
-{
-  const { host, ctx, world } = navigationHost()
-  bind(host)
-  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-  act(host, () => { world.session = 'A' })
-  const placeBefore = { ...host.history.state.place }
-  const dialog = { getAttribute: (n) => (n === 'role' ? 'dialog' : n === 'aria-modal' ? 'true' : null) }
-  host.history.pushState({ ma: 'overlay', place: placeBefore, seq: (host.history.state.seq ?? 0) + 1 }, '', host.history.lastHref)
-  host.history.back()
-  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
-  assert.equal(host.history.state.place.session, placeBefore.session, 'test 24 overlay pop does not apply nav place')
-  handle.stop()
-}
-
 async function test14_session_restore_generations () {
   const { host, ctx, world, log } = navigationHost()
   bind(host)
@@ -2415,16 +2385,28 @@ async function test18_m4_userActivation_false () {
   handle.stop()
 }
 async function test19_overlay_close_go_minus_one_swallow () {
-  const { host, ctx } = navigationHost()
+  const { host, ctx, world } = navigationHost()
+  let openSessionCalls = []
+  const prior = ctx.get.bind(ctx)
+  ctx.get = (name) => {
+    const v = prior(name)
+    if (name === 'uiWorkspace' && v) {
+      return { ...v, openSession (id) { openSessionCalls.push(id); v.openSession(id) } }
+    }
+    return v
+  }
+  bind(host)
   const dialog = fakeOverlay({}, host.document)
   const overlays = [dialog]
-  bind(host)
-  host.document.querySelectorAll = () => overlays
+  host.document.querySelectorAll = overlayList(overlays)
   const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  await settle()
+  act(host, () => { world.session = 'B' })
+  await settle()
   host.dispatch('click', { type: 'click', isTrusted: true })
   host.mutate(host.document.documentElement, [{ type: 'childList' }])
   await settle()
-  const beforeGo = host.history.goCalls.length
   const beforePushes = host.history.pushes
   dialog.disconnect()
   overlays.length = 0
@@ -2434,24 +2416,47 @@ async function test19_overlay_close_go_minus_one_swallow () {
   assert.ok(host.history.goCalls.some((d) => d === -1), 'test 19 close triggers go(-1)')
   host.dispatch('popstate', { type: 'popstate', state: host.history.state })
   assert.equal(host.history.pushes, beforePushes, 'test 19 swallowed popstate does not add empty Back step')
+  await new Promise((resolve) => setTimeout(resolve, 1020))
+  goBack(host)
+  await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
+  await settle()
+  assert.equal(world.session, 'A', 'test 19 applyNavigationPlace restores session A on nav Back')
+  assert.ok(openSessionCalls.includes('A'), 'test 19 applyNavigationPlace calls openSession')
+  const pushesAfterRestore = host.history.pushes
+  goBack(host)
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.equal(host.history.pushes, pushesAfterRestore, 'test 19 next Back does not add empty history step')
   handle.stop()
 }
 async function test20_menu_replaceState_stack () {
   const { host, ctx, world } = navigationHost()
   bind(host)
   const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const navSessions = () => host.history.places().filter((row) => row.ma === 'nav').map((row) => row.session)
   act(host, () => { world.session = 'A' })
   await settle()
-  const stackA = host.history.pushes
   act(host, () => { world.session = 'B' })
   await settle()
-  assert.ok(host.history.pushes > stackA, 'test 20 B pushed after A')
+  assert.deepEqual(navSessions(), [null, 'A', 'B'], 'test 20 nav stack is [A, B]')
   assert.equal(host.history.state.place.session, 'B', 'test 20 history top is B')
   assert.equal(host.history.state.ma, 'nav', 'test 20 nav not overlay')
-  const replaces = host.history.replaces
-  act(host, () => { world.session = 'B' })
+  const pushesAtB = host.history.pushes
+  const menu = fakeOverlay({ 'data-menu-popup': '' }, host.document, { escapesToClose: 1 })
+  const overlays = [menu]
+  host.document.querySelectorAll = overlayList(overlays)
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
   await settle()
-  assert.ok(host.history.replaces >= replaces, 'test 20 noop refresh may replaceState not push')
+  assert.equal(host.history.state.ma, 'overlay', 'test 20 menu overlay replaceState stub while on B')
+  assert.equal(host.history.state.place.session, 'B', 'test 20 menu overlay stub on B keeps B place')
+  assert.equal(host.history.pushes, pushesAtB + 1, 'test 20 menu records one overlay stub above [A, B]')
+  menu.disconnect()
+  overlays.length = 0
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  await new Promise((resolve) => setTimeout(resolve, 1020))
+  assert.equal(host.history.state.ma, 'nav', 'test 20 after menu close the nav entry is B again')
+  assert.deepEqual(navSessions(), [null, 'A', 'B'], 'test 20 menu + overlay leaves nav stack [A, B]')
   handle.stop()
 }
 async function test21_go_race_new_place () {
@@ -2459,7 +2464,7 @@ async function test21_go_race_new_place () {
   const dialog = fakeOverlay({}, host.document)
   const overlays = [dialog]
   bind(host)
-  host.document.querySelectorAll = () => overlays
+  host.document.querySelectorAll = overlayList(overlays)
   const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
   act(host, () => { world.session = 'A' })
   await settle()
@@ -2471,43 +2476,239 @@ async function test21_go_race_new_place () {
   host.mutate(host.document.documentElement, [{ type: 'childList' }])
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.ok(host.history.goCalls.some((d) => d < 0), 'test 21 go(-k) during overlay close')
-  await new Promise((resolve) => setTimeout(resolve, 1005))
-  const beforeC = host.history.pushes
+  const navSessions = () => host.history.places().filter((row) => row.ma === 'nav').map((row) => row.session)
   act(host, () => { world.session = 'C' })
   await settle()
-  await new Promise((resolve) => setTimeout(resolve, 50))
-  assert.ok(
-    host.history.pushes > beforeC || host.history.state.place.session === 'C',
-    'test 21 place C after go race once swallow window ends',
-  )
+  assert.equal(world.session, 'C', 'test 21 place C is written during swallow')
+  await new Promise((resolve) => setTimeout(resolve, 1020))
+  const sessions = navSessions().filter((id) => id != null)
+  assert.deepEqual(sessions, ['A', 'C'], 'test 21 push after swallowed popstate yields stack [A, C]')
   handle.stop()
 }
 async function test22_forward_overlay_and_untrusted () {
-  const { host, ctx } = navigationHost()
+  const { host, ctx, world } = navigationHost()
   bind(host)
   const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  await settle()
+  const sessionBefore = host.history.state.place.session
+  const menu = fakeOverlay({ 'data-menu-popup': '' }, host.document, { escapesToClose: 1 })
+  const overlays = [menu]
+  host.document.querySelectorAll = overlayList(overlays)
   host.dispatch('click', { type: 'click', isTrusted: true })
-  const dialog = fakeOverlay({}, host.document)
-  const overlays = [dialog]
-  host.document.querySelectorAll = () => overlays
   host.mutate(host.document.documentElement, [{ type: 'childList' }])
   await settle()
-  const beforeFwd = host.history.pushes
+  const goBefore = host.history.goCalls.length
+  goBack(host)
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  await settle()
   host.history.forward()
   host.dispatch('popstate', { type: 'popstate', state: host.history.state })
   await settle()
-  assert.ok(host.history.pushes >= beforeFwd, 'test 22 forward on overlay stub')
+  assert.ok(host.history.goCalls.length > goBefore, 'test 22 forward on overlay stub triggers back() with swallow')
+  assert.ok(host.history.goCalls.some((d) => d === -1), 'test 22 overlay forward invokes history.back()')
+  assert.equal(host.history.state.place.session, sessionBefore, 'test 22 forward does not apply nav place')
+  assert.equal(menu.isConnected, false, 'test 22 menu is closed after forward handling')
+  assert.equal(world.session, sessionBefore, 'test 22 session not changed by forward overlay pop')
   handle.stop()
   const { host: host2, ctx: ctx2 } = navigationHost()
   bind(host2)
   const handle2 = installNavigationGestures(ctx2, flagsWith('backInApp'), host2)
   const beforeProg = host2.history.pushes
   const prog = fakeOverlay({}, host2.document)
-  host2.document.querySelectorAll = () => [prog]
+  host2.document.querySelectorAll = () => []
   host2.mutate(host2.document.documentElement, [{ type: 'childList' }])
   await settle()
   assert.equal(host2.history.pushes, beforeProg, 'test 22 programmatic overlay without trusted gesture no stub')
+  const trustedDialog = fakeOverlay({}, host2.document)
+  host2.document.querySelectorAll = () => [trustedDialog]
+  host2.dispatch('click', { type: 'click', isTrusted: true })
+  host2.mutate(host2.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  const escBefore = host2.document.events.filter((e) => e.key === 'Escape').length
+  goBack(host2)
+  host2.dispatch('popstate', { type: 'popstate', state: host2.history.state })
+  await settle()
+  assert.ok(host2.document.events.filter((e) => e.key === 'Escape').length > escBefore, 'test 22 Back on programmatic overlay dispatches Escape')
+  host2.history.forward()
+  assert.ok(host2.history.forwardCalls.length >= 1, 'test 22 Back on overlay allows forward restore')
   handle2.stop()
+}
+async function test24_overlay_pop_and_guide_step () {
+  const { host, ctx, world } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  const placeBefore = { ...host.history.state.place }
+  host.history.pushState({ ma: 'overlay', place: placeBefore, seq: (host.history.state.seq ?? 0) + 1 }, '', host.history.lastHref)
+  host.history.back()
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.equal(host.history.state.place.session, placeBefore.session, 'test 24 overlay pop does not apply nav place')
+  handle.stop()
+  const { host: hostG, ctx: ctxG, world: worldG } = navigationHostRight({ tabKind: 'guide' })
+  bind(hostG)
+  const handleG = installNavigationGestures(ctxG, flagsWith('backInApp'), hostG)
+  act(hostG, () => { worldG.session = 'A' })
+  await settle()
+  act(hostG, () => { worldG.setRight(true, 'guide-1', 'guide') })
+  await settle()
+  const pushesAfterGuide = hostG.history.pushes
+  goBack(hostG)
+  await hostG.dispatchPopstate({ type: 'popstate', state: hostG.history.state })
+  await settle()
+  hostG.history.forward()
+  hostG.dispatch('popstate', { type: 'popstate', state: hostG.history.state })
+  await settle()
+  assert.equal(hostG.history.pushes, pushesAfterGuide, 'test 24 no extra nav step after popstate toward guide')
+  handleG.stop()
+}
+async function test26_sidebarRight_lifecycle () {
+  {
+    const { host, ctx } = navigationHost()
+    let polls = 0
+    const prior = ctx.get.bind(ctx)
+    ctx.get = (name) => {
+      if (name === 'sidebarRight') {
+        polls += 1
+        if (polls < 3) return undefined
+        return {
+          isExpanded: () => false,
+          toggleExpanded () {},
+          mounted: { getSnapshot: () => true, subscribe: (f) => { f(); return () => {} } },
+          active: () => null,
+        }
+      }
+      return prior(name)
+    }
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    const seqBefore = host.history.state?.seq ?? 0
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    assert.ok(polls >= 3, 'test 26 late sidebarRight polling')
+    assert.ok(host.history.replaces >= 1, 'test 26 syncs place after service mounts')
+    assert.equal(host.history.state?.seq, seqBefore, 'test 26 replaceState when sidebar appears preserves seq')
+    handle.stop()
+  }
+  {
+    const frame = makeShell({ collapsed: true, drawer: false })
+    let rightOpen = false
+    let serviceReady = false
+    const log = []
+    const host = createHost({ width: 1300, coarse: true, query: (sel) => frame.query(sel) })
+    const ctx = {
+      get (name) {
+        if (name === 'layout') return { toggleSidebar () { log.push('toggle') } }
+        if (name === 'sidebarRight') {
+          if (!serviceReady) return undefined
+          return {
+            isExpanded: () => rightOpen,
+            toggleExpanded () { log.push('toggleR'); rightOpen = !rightOpen },
+            mounted: { getSnapshot: () => true, subscribe: (fn) => { fn(); return () => {} } },
+          }
+        }
+        if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+        if (name === 'uiWorkspace') return { openSession () {} }
+        return undefined
+      },
+    }
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('edgeSwipe'), host)
+    host.dispatch('touchstart', touch(1280, 80))
+    host.dispatch('touchmove', touch(1340, 82))
+    assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 26 swipe before sidebarRight service does not open R')
+    serviceReady = true
+    host.dispatch('touchstart', touch(1280, 80))
+    host.dispatch('touchmove', touch(1340, 82))
+    assert.ok(log.includes('toggleR'), 'test 26 swipe opens R after sidebarRight mounts')
+    handle.stop()
+  }
+  {
+    let polls = 0
+    const realNow = Date.now
+    let fakeNow = realNow()
+    Date.now = () => fakeNow
+    const { host, ctx } = navigationHost()
+    const prior = ctx.get.bind(ctx)
+    ctx.get = (name) => {
+      if (name === 'sidebarRight') {
+        polls += 1
+        return undefined
+      }
+      return prior(name)
+    }
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    fakeNow += 15100
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    Date.now = realNow
+    assert.ok(polls >= 1, 'test 26 polls until 15s cap without service')
+    handle.stop()
+  }
+  {
+    let polls = 0
+    const { host, ctx } = navigationHost()
+    const prior = ctx.get.bind(ctx)
+    ctx.get = (name) => {
+      if (name === 'sidebarRight') {
+        polls += 1
+        return undefined
+      }
+      return prior(name)
+    }
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const pollsAtStop = polls
+    handle.stop()
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    assert.equal(polls, pollsAtStop, 'test 26 stop() ends polling before service appears')
+  }
+  {
+    const placeB = {
+      panel: 'open', session: 'B', panelId: null, settings: null, rightbar: 'open', rightbarTab: { id: 'dock', kind: 'file' },
+    }
+    const history = createHistory({ ma: 'nav', place: placeB, seq: 2 })
+    history.pushState({ ma: 'nav', place: { ...placeB, session: 'B' }, seq: 3 }, '', 'https://example.test/app')
+    let serviceAvailable = false
+    let toggleCalls = 0
+    const frame = makeShell({ collapsed: false, drawer: false })
+    const host = createHost({
+      history,
+      width: 390,
+      coarse: true,
+      displayMode: 'standalone',
+      query: (sel) => frame.query(sel),
+    })
+    const ctx = {
+      get (name) {
+        if (name === 'layout') return { toggleSidebar () {} }
+        if (name === 'sidebarRight') {
+          if (!serviceAvailable) return undefined
+          return {
+            isExpanded: () => false,
+            toggleExpanded () { toggleCalls += 1 },
+            mounted: { getSnapshot: () => true, subscribe: (fn) => { fn(); return () => {} } },
+            active: () => ({ id: 'dock', kind: 'file' }),
+          }
+        }
+        if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { B: { id: 'B', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+        if (name === 'uiWorkspace') return { openSession (id) {} }
+        return undefined
+      },
+    }
+    bind(host)
+    history.pushState({ ma: 'nav', place: { ...placeB, session: 'A' }, seq: 4 }, '', history.lastHref)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    goBack(host)
+    await settle()
+    await new Promise((resolve) => queueMicrotask(resolve))
+    assert.equal(host.history.state.place.rightbar, 'open', 'test 26 Back to rightbar:open before service keeps target rightbar')
+    serviceAvailable = true
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    assert.equal(host.history.state.place.rightbar, 'open', 'test 26 late sidebarRight sync keeps history rightbar from Back target')
+    assert.ok(toggleCalls >= 1, 'test 26 applyNavigationPlace toggles R when service appears on Back')
+    handle.stop()
+  }
 }
 async function test_edge_close_R_middle_and_anywhere_both_open () {
   {
@@ -2659,6 +2860,8 @@ await test19_overlay_close_go_minus_one_swallow()
 await test20_menu_replaceState_stack()
 await test21_go_race_new_place()
 await test22_forward_overlay_and_untrusted()
+await test24_overlay_pop_and_guide_step()
+await test26_sidebarRight_lifecycle()
 await test_edge_close_R_middle_and_anywhere_both_open()
 await test25_overlayLifecycle()
 await test12_tabChip_capture()

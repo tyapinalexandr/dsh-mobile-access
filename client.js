@@ -3217,8 +3217,19 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const syncPlaceAfterSidebar = () => {
 				if (disposed || restoring) return;
 				if (sidebarRightOf(ctx) == null) return;
+				const stored = history?.state;
+				const target = stored?.ma === "nav" ? stored.place : null;
+				if (target != null) applyRightbarPlace(ctx, target);
 				const next = readNavigationPlace(ctx, view);
-				remember(next, "replaceState", "nav", { preserveSeq: true });
+				let merged = next;
+				if (target != null && (next.rightbar !== target.rightbar || !sameRightbarTab(next.rightbarTab, target.rightbarTab))) {
+					merged = {
+						...next,
+						rightbar: target.rightbar ?? next.rightbar,
+						rightbarTab: target.rightbarTab ?? next.rightbarTab ?? null,
+					};
+				}
+				remember(merged, "replaceState", "nav", { preserveSeq: true });
 				const service = sidebarRightOf(ctx);
 				if (service != null) logSidebarProbe(service);
 			};
