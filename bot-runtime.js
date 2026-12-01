@@ -57,7 +57,9 @@ import {
   renderAgentPresetsMenu,
   renderSettingsKeyboard,
   agentPresetDisplayName,
+  formatContextStatusLine,
   formatTokenCount,
+  tierLabelFromTokens,
   shortPath,
   shortTitle,
   turnEndNote,
@@ -1131,8 +1133,8 @@ export class TelegramBot {
       state = undefined
     }
     const facts = await this.collectFacts(chatId, messages)
-    const offered = this.settingsOffered()
-    const menuId = this.menus.put(chatId, { kind: 'settings', offered })
+    const offered = await this.settingsOffered(chatId)
+    const menuId = this.menus.put(chatId, { kind: 'settings', sessionId, offered })
     const view = renderStatus({
       session,
       state,
@@ -1148,17 +1150,33 @@ export class TelegramBot {
   }
 
   /** Show the chat settings overview and shortcuts into its submenus. */
-  async showSettings (chatId, messages) {
+  async showSettings (chatId, messages, options = {}) {
     const sessionId = this.bindings.get(chatId)
     if (sessionId === undefined) {
       await this.say(chatId, messages.startNoChats)
       return
     }
     const facts = await this.collectFacts(chatId, messages)
-    const offered = this.settingsOffered()
-    const menuId = this.menus.put(chatId, { kind: 'settings', offered })
-    const view = renderSettings({ facts, menuId, messages, offered })
-    await this.say(chatId, view.text, view.markup)
+    const offered = await this.settingsOffered(chatId)
+    const model = facts?.model
+    const tier = this.contextTierOf(model)
+    let contextMenuId
+    if (offered.context === true && tier?.tiers !== undefined) {
+      contextMenuId = this.menus.put(chatId, {
+        kind: 'context-tiers',
+        sessionId,
+        selection: model,
+        tiers: tier.tiers,
+      })
+    }
+    const menuId = this.menus.put(chatId, { kind: 'settings', sessionId, offered, contextMenuId })
+    const view = renderSettings({ facts, menuId, messages, offered, contextMenuId })
+    await this.deliver(chatId, view.text, view.markup, options.edit)
+  }
+
+  /** Redraw the settings overview in place. */
+  async refreshSettings (chatId, messages, edit) {
+    await this.showSettings(chatId, messages, { edit })
   }
 
   /** Cancel the running turn of the bound Session. */
@@ -1549,29 +1567,20 @@ export class TelegramBot {
   }
 
   /**
-   * Which optional settings rows exist on this Host.
+   * Which optional settings rows exist on this Host for one chat.
    *
+   * @param chatId - Telegram chat.
    * @returns flags for context tiers, agent presets, teamwork and access.
    */
-  settingsOffered () {
+  async settingsOffered (chatId) {
+    const model = await this.currentModel(chatId)
+    const tier = this.contextTierOf(model)
     return {
-      context: this.contextTiersOffered(),
+      context: Array.isArray(tier?.tiers) && tier.tiers.length >= 2,
       agentPreset: this.agentPresetsOffered(),
       team: this.agentTeamsOffered(),
       access: this.accessOffered(),
     }
-  }
-
-  /**
-   * Whether the provider live catalog exposes context tiers for at least one model.
-   *
-   * @returns true when settings and the LLM directory are readable.
-   */
-  contextTiersOffered () {
-    const pack = this.readProviderConfig()
-    if (pack === undefined) return false
-    const catalog = Array.isArray(pack.config?.liveCatalog) ? pack.config.liveCatalog : []
-    return catalog.some((row) => Array.isArray(row?.contextTiers) && row.contextTiers.length > 0)
   }
 
   /**
@@ -1627,11 +1636,23 @@ export class TelegramBot {
     if (contextTierLabel === messages.headerUnknown && isTokenCount(contextWindow)) {
       contextTierLabel = formatTokenCount(contextWindow)
     }
+    const pressure = values?.contextPressure
+  const messageCount = typeof pressure?.messages === 'number'
+    ? pressure.messages
+    : (typeof values?.messageCount === 'number' ? values.messageCount : undefined)
+    const contextStatusLine = formatContextStatusLine({
+      selected: contextTierLabel === messages.headerUnknown ? undefined : contextTierLabel,
+      measured: isTokenCount(pressure?.contextWindow) ? pressure.contextWindow : contextWindow,
+      used: pressure,
+      pending: pressure?.pendingTokens ?? pressure?.pending,
+      messages: messageCount,
+    }, messages)
     const facts = {
       session,
       workspace: workspace === '' ? undefined : workspace,
       model,
       contextTierLabel,
+      contextStatusLine,
       reasoning: reasoningOf(known?.reasoning, model),
       fast: this.fastOf(model),
     }
@@ -1646,10 +1667,10 @@ export class TelegramBot {
           ? raw
           : (typeof raw?.currentValue === 'string' && raw.currentValue !== '' ? raw.currentValue : undefined))
       if (preset === null) {
-        const service = this.lookup('agentPresets')
-        const defaultId = typeof service?.defaultId === 'string' && service.defaultId !== ''
-          ? service.defaultId
-          : undefined
+        const catalog = await this.readAgentPresets()
+        const defaultId = typeof catalog?.defaultId === 'string' && catalog.defaultId !== ''
+          ? catalog.defaultId
+          : (typeof this.lookup('agentPresets')?.defaultId === 'string' ? this.lookup('agentPresets').defaultId : undefined)
         facts.agentPreset = defaultId === undefined
           ? messages.presetDefaultUnknown
           : messages.presetDefaultMark.replace('{mode}', agentPresetDisplayName(defaultId, messages))
@@ -1657,12 +1678,63 @@ export class TelegramBot {
         facts.agentPreset = agentPresetDisplayName(preset, messages)
       }
     }
-    const team = values?.agentTeam?.enabled
-    if (typeof team === 'boolean') {
-      facts.agentTeam = team
-      facts.teamEnabled = team
+    if (values !== undefined && Object.hasOwn(values, 'agentTeam')) {
+      const team = values.agentTeam?.enabled
+      if (typeof team === 'boolean') {
+        facts.agentTeam = team
+        facts.teamEnabled = team
+      }
     }
     return facts
+  }
+
+  /**
+   * Workspace id for the bound Session from the registry, without remembered fallback.
+   *
+   * @param sessionId - bound Session.
+   * @returns workspace id when listed in the registry.
+   */
+  workspaceForBoundSession (sessionId) {
+    const registry = this.workspaceRegistry()
+    if (registry === undefined || sessionId === undefined) return undefined
+    try {
+      const listed = registry.list()
+      if (!Array.isArray(listed)) return undefined
+      const found = listed.find((entry) => Array.isArray(entry?.sessionIds) && entry.sessionIds.includes(sessionId))
+      if (found !== undefined && typeof found.id === 'string' && found.id !== '') return found.id
+    } catch (cause) {
+      this.warn(`could not read the workspace list for settings: ${firstLine(cause)}`)
+    }
+    return undefined
+  }
+
+  /**
+   * Agent preset catalog rows from `list()` or `catalog()`.
+   *
+   * @returns `{ presets, defaultId? }`, or undefined when unreadable.
+   */
+  async readAgentPresets () {
+    const service = this.lookup('agentPresets')
+    if (service === undefined) return undefined
+    try {
+      if (typeof service.list === 'function') {
+        const answer = await Promise.resolve(service.list())
+        const presets = Array.isArray(answer?.presets) ? answer.presets : (Array.isArray(answer) ? answer : [])
+        const defaultId = typeof answer?.defaultId === 'string' ? answer.defaultId : undefined
+        return { presets, defaultId }
+      }
+      if (typeof service.catalog === 'function') {
+        const catalog = await Promise.resolve(service.catalog())
+        const presets = Array.isArray(catalog?.presets)
+          ? catalog.presets
+          : (Array.isArray(catalog?.options) ? catalog.options : [])
+        const defaultId = typeof catalog?.defaultId === 'string' ? catalog.defaultId : undefined
+        return { presets, defaultId }
+      }
+    } catch (cause) {
+      this.warn(`could not read agent presets: ${firstLine(cause)}`)
+    }
+    return undefined
   }
 
   /**
@@ -2222,11 +2294,11 @@ export class TelegramBot {
   }
 
   /**
-   * One settings-menu shortcut: context tiers, model, access or agent presets.
+   * One settings-menu shortcut: model, access, presets or refresh.
    *
    * @param update - callback update.
    * @param menuId - menu id from the payload.
-   * @param action - `c`, `m`, `a` or `r`.
+   * @param action - `m`, `a`, `e` or `r`.
    * @param messages - the sender's table.
    */
   async pickSettingsAction (update, menuId, action, messages) {
@@ -2244,27 +2316,35 @@ export class TelegramBot {
       await this.showModels(update.chatId, messages)
       return
     }
-    if (action === 'r') {
+    if (action === 'e') {
       await this.sendAgentPresets(update.chatId, messages)
       return
     }
-    if (action === 'c') {
-      await this.sendContextTiers(update.chatId, messages)
+    if (action === 'r') {
+      await this.refreshSettings(update.chatId, messages, update.messageId)
       return
     }
     await this.say(update.chatId, messages.menuStale)
   }
 
   /** Open the context tier list for the bound Session's model. */
-  async sendContextTiers (chatId, messages, options = {}) {
-    const model = await this.currentModel(chatId)
-    const tier = this.contextTierOf(model)
-    if (tier?.offered !== true) {
-      await this.say(chatId, messages.contextTierFailed)
+  async openContextFromSettings (chatId, messages, options = {}) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.startNoChats)
       return
     }
+    const model = await this.currentModel(chatId)
+    const tier = this.contextTierOf(model)
+    if (!Array.isArray(tier?.tiers) || tier.tiers.length < 2) {
+      await this.say(chatId, messages.contextFailed)
+      return
+    }
+    const values = await this.projectionValues(sessionId)
+    const used = values?.contextPressure?.usedTokens ?? values?.contextPressure?.used
     const menuId = this.menus.put(chatId, {
       kind: 'context-tiers',
+      sessionId,
       selection: model,
       tiers: tier.tiers,
     })
@@ -2273,54 +2353,99 @@ export class TelegramBot {
       selected: tier.selected,
       menuId,
       messages,
+      usedTokens: used,
     })
     await this.deliver(chatId, view.text, view.markup, options.edit)
   }
 
   /** Open the agent preset list for the bound Session. */
   async sendAgentPresets (chatId, messages, options = {}) {
-    const service = this.lookup('agentPresets')
-    if (service === undefined || typeof service.catalog !== 'function') return
-    let catalog
-    try {
-      catalog = service.catalog()
-    } catch (cause) {
-      await this.say(chatId, `${messages.agentPresetFailed}: ${firstLine(cause)}`)
-      return
-    }
-    const presets = Array.isArray(catalog?.presets) ? catalog.presets : catalog?.options
-    if (!Array.isArray(presets) || presets.length === 0) {
-      await this.say(chatId, messages.agentPresetFailed)
-      return
-    }
     const sessionId = this.bindings.get(chatId)
-    const values = sessionId === undefined ? undefined : await this.projectionValues(sessionId)
-    const current = typeof values?.agentPreset?.currentValue === 'string' ? values.agentPreset.currentValue : undefined
-    const menuId = this.menus.put(chatId, { kind: 'agent-presets', presets })
-    const view = renderAgentPresetsMenu({ presets, current, menuId, messages })
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.startNoChats)
+      return
+    }
+    const catalog = await this.readAgentPresets()
+    const presets = catalog?.presets
+    if (!Array.isArray(presets) || presets.length === 0) {
+      await this.say(chatId, messages.presetFailed)
+      return
+    }
+    const values = await this.projectionValues(sessionId)
+    const raw = values?.agentPreset
+    const current = typeof raw === 'string' && raw !== ''
+      ? raw
+      : (typeof raw?.currentValue === 'string' && raw.currentValue !== '' ? raw.currentValue : undefined)
+    let started = false
+    try {
+      const listed = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
+      const item = (listed.items ?? []).find((candidate) => candidate.sessionId === sessionId)
+      started = item?.blank !== true
+    } catch {
+      started = false
+    }
+    const menuId = this.menus.put(chatId, { kind: 'agent-presets', sessionId, started, presets })
+    const view = renderAgentPresetsMenu({ presets, current, menuId, messages, started })
     await this.deliver(chatId, view.text, view.markup, options.edit)
   }
 
   /** Write one context tier for the model in the context-tier menu. */
   async pickContextTier (callbackId, update, menuId, index, messages) {
+    if (index === 'nav') {
+      await this.answerCall(callbackId, undefined)
+      await this.openContextFromSettings(update.chatId, messages, { edit: update.messageId })
+      return
+    }
     const busyKey = `${update.chatId}:k`
     if (this.settingsBusy.has(busyKey)) {
       await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
     const menu = this.menus.get(menuId, update.chatId)
-    const tier = menu?.kind === 'context-tiers' ? menu.tiers[Number(index)] : undefined
-    const selection = menu?.kind === 'context-tiers' ? menu.selection : undefined
-    if (tier === undefined || selection === undefined || typeof tier.id !== 'string') {
+    if (menu?.kind !== 'context-tiers') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const bound = this.bindings.get(update.chatId)
+    if (menu.sessionId !== undefined && menu.sessionId !== bound) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const current = await this.currentModel(update.chatId)
+    const saved = menu.selection
+    if (current !== undefined && saved !== undefined
+      && (current.provider !== saved.provider || current.model !== saved.model)) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const tier = menu.tiers[Number(index)]
+    const selection = menu.selection
+    if (tier === undefined || selection === undefined) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const tierId = tier.default === true ? null : (typeof tier.id === 'string' && tier.id !== '' ? tier.id : null)
+    if (tier.default !== true && typeof tier.id !== 'string') {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
     this.settingsBusy.add(busyKey)
     try {
-      const outcome = await this.setContextTier(selection, tier.id, messages)
+      const outcome = await this.setContextTier(selection, tierId, messages)
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
-      await this.replace(update, `${messages.contextTierSet}: ${tierTokens(menu.tiers, tier.id) ?? tier.id}`)
+      const label = tierId === null
+        ? (tierLabelFromTokens(tier) ?? messages.headerDefault)
+        : (tierTokens(menu.tiers, tierId) ?? tierId)
+      const values = bound === undefined ? undefined : await this.projectionValues(bound)
+      const used = values?.contextPressure?.usedTokens ?? values?.contextPressure?.used
+      const tierTokensCount = tier.tokens ?? tier.contextWindow
+      const small = isTokenCount(used) && isTokenCount(tierTokensCount) && tierTokensCount < used
+      const line = small
+        ? `${messages.contextSetSmall}: ${label}`
+        : `${messages.contextSet}: ${label}`
+      await this.replace(update, line)
+      await this.refreshSettings(update.chatId, messages, update.messageId)
     } finally {
       this.settingsBusy.delete(busyKey)
     }
@@ -2339,19 +2464,21 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
+    if (preset.broken === true) {
+      await this.answerCall(callbackId, messages.presetBroken)
+      return
+    }
     if (this.agentPresetsOffered() !== true) {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
     this.settingsBusy.add(busyKey)
     try {
-      const outcome = await this.applyAgentPreset(update.chatId, preset.id, messages)
+      const outcome = await this.applyAgentPreset(update.chatId, preset.id, messages, { started: menu.started === true })
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
-      const label = typeof preset.name === 'string' && preset.name !== ''
-        ? preset.name
-        : agentPresetDisplayName(preset.id, messages)
-      await this.replace(update, `${messages.agentPresetSet}: ${label}`)
+      await this.replace(update, outcome.text ?? messages.presetSetHere)
+      await this.refreshSettings(update.chatId, messages, update.messageId)
     } finally {
       this.settingsBusy.delete(busyKey)
     }
@@ -2379,8 +2506,18 @@ export class TelegramBot {
       const outcome = await this.setTeamEnabled(update.chatId, wanted, messages)
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
-      const label = wanted === true ? messages.teamSetOn : messages.teamSetOff
-      await this.replace(update, label)
+      const stateWord = wanted === true ? messages.headerOn : messages.headerOff
+      let line = messages.teamSet.replace('{state}', stateWord)
+      if (wanted === true) line += ` ${messages.teamCostNote}`
+      const sessionId = this.bindings.get(update.chatId)
+      if (sessionId !== undefined) {
+        try {
+          const run = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(READ_TIMEOUT_MS))
+          if (run?.running === true) line += `\n${messages.teamNextStep}`
+        } catch { /* state unknown */ }
+      }
+      await this.replace(update, line)
+      await this.refreshSettings(update.chatId, messages, update.messageId)
     } finally {
       this.settingsBusy.delete(busyKey)
     }
@@ -2400,10 +2537,10 @@ export class TelegramBot {
     if (settings === undefined || llm === undefined
       || typeof settings.describe !== 'function' || typeof settings.mutate !== 'function'
       || typeof llm.listConfigurableProviders !== 'function') {
-      return { ok: false, text: messages.contextTierFailed }
+      return { ok: false, text: messages.contextFailed }
     }
     const entry = llm.listConfigurableProviders().find((candidate) => candidate?.provider === selection.provider)
-    if (entry === undefined) return { ok: false, text: messages.contextTierFailed }
+    if (entry === undefined) return { ok: false, text: messages.contextFailed }
     const wanted = typeof tier === 'string' && tier !== '' ? tier : null
     const writeOnce = async () => {
       const rows = settings.describe({ redactSecrets: true })
@@ -2437,7 +2574,7 @@ export class TelegramBot {
         : readContextFallback(merged)
       if (wanted !== null && actual !== wanted) {
         const label = tierTokens(this.contextTierOf(selection)?.tiers, actual) ?? actual
-        return { ok: false, text: `${messages.contextTierUnchanged}: ${label}` }
+        return { ok: false, text: `${messages.contextUnchanged}: ${label}` }
       }
       const key = `${selection.provider}\u0000${selection.model}`
       this.headerWindows.delete(key)
@@ -2447,12 +2584,12 @@ export class TelegramBot {
       return await writeOnce()
     } catch (cause) {
       if (!settingsConflict(cause)) {
-        return { ok: false, text: `${messages.contextTierFailed}: ${firstLine(cause)}` }
+        return { ok: false, text: `${messages.contextFailed}: ${firstLine(cause)}` }
       }
       try {
         return await writeOnce()
       } catch (again) {
-        return { ok: false, text: `${messages.contextTierRefused}: ${firstLine(again)}` }
+        return { ok: false, text: `${messages.contextRefused}: ${firstLine(again)}` }
       }
     }
   }
@@ -2465,53 +2602,67 @@ export class TelegramBot {
    * @param messages - the sender's table.
    * @returns `{ ok, text? }`.
    */
-  async applyAgentPreset (chatId, presetId, messages) {
+  async applyAgentPreset (chatId, presetId, messages, options = {}) {
     const sessionId = this.bindings.get(chatId)
     if (sessionId === undefined) return { ok: false, text: messages.startNoChats }
-    const service = this.lookup('agentPresets')
-    if (service === undefined || typeof service.catalog !== 'function') {
-      return { ok: false, text: messages.agentPresetFailed }
-    }
-    let catalog
-    try {
-      catalog = service.catalog()
-    } catch (cause) {
-      return { ok: false, text: `${messages.agentPresetFailed}: ${firstLine(cause)}` }
-    }
-    const presets = Array.isArray(catalog?.presets) ? catalog.presets : catalog?.options
+    const catalog = await this.readAgentPresets()
+    const presets = catalog?.presets
     if (!Array.isArray(presets) || !presets.some((row) => row?.id === presetId)) {
       return { ok: false, text: messages.menuStale }
     }
-    let workspaceId
+    let summary
     try {
       const listed = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
-      const item = (listed.items ?? []).find((candidate) => candidate.sessionId === sessionId)
-      if (item?.workspaceId !== undefined && typeof item.workspaceId === 'string') {
-        workspaceId = item.workspaceId
+      summary = (listed.items ?? []).find((candidate) => candidate.sessionId === sessionId)
+    } catch {
+      summary = undefined
+    }
+    const blankAtPress = summary?.blank === true
+    let workspaceId = typeof summary?.workspaceId === 'string' && summary.workspaceId !== ''
+      ? summary.workspaceId
+      : this.workspaceForBoundSession(sessionId)
+    if (workspaceId === undefined && blankAtPress !== true) {
+      return { ok: false, text: messages.presetNoPlace }
+    }
+    try {
+      const state = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(READ_TIMEOUT_MS))
+      if (state?.running === true) {
+        return { ok: false, text: messages.presetNotAppliedRunning }
       }
-    } catch {
-      workspaceId = undefined
-    }
-    let targetSessionId = sessionId
-    let blank = false
-    try {
-      const listed = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
-      const item = (listed.items ?? []).find((candidate) => candidate.sessionId === sessionId)
-      blank = item?.blank === true
-    } catch {
-      blank = false
-    }
+    } catch { /* cold or unreadable */ }
     const createRequest = { agentPreset: presetId }
     if (workspaceId !== undefined) createRequest.workspaceId = workspaceId
-    if (blank === true) createRequest.sessionId = sessionId
+    if (typeof summary?.cwd === 'string' && summary.cwd !== '') createRequest.cwd = summary.cwd
+    if (blankAtPress === true) createRequest.sessionId = sessionId
+    let created
     try {
-      const created = await this.ctx.sessionController.create(createRequest)
-      targetSessionId = created.sessionId
-      await this.bind(chatId, targetSessionId)
-      return { ok: true }
+      created = await this.ctx.sessionController.create(createRequest)
     } catch (cause) {
-      return { ok: false, text: `${messages.agentPresetFailed}: ${firstLine(cause)}` }
+      if (settingsConflict(cause)) return { ok: false, text: messages.presetNotAppliedConflict }
+      const code = cause !== null && typeof cause === 'object' && typeof cause.code === 'string' ? cause.code : ''
+      if (code.includes('CONFLICT') || code.includes('conflict')) {
+        return { ok: false, text: messages.presetNotAppliedConflict }
+      }
+      return { ok: false, text: `${messages.presetFailed}: ${firstLine(cause)}` }
     }
+    if (typeof created?.agentPreset === 'string' && created.agentPreset !== presetId) {
+      const label = agentPresetDisplayName(created.agentPreset, messages)
+      return { ok: false, text: messages.presetNotAppliedMismatch.replace('{mode}', label) }
+    }
+    const mode = agentPresetDisplayName(presetId, messages)
+    const targetSessionId = typeof created?.sessionId === 'string' ? created.sessionId : sessionId
+    if (targetSessionId !== sessionId && blankAtPress !== true && options.started === true) {
+      return { ok: false, text: messages.presetNotAppliedMismatch.replace('{mode}', mode) }
+    }
+    try {
+      await this.bind(chatId, targetSessionId)
+    } catch (cause) {
+      return { ok: false, text: `${messages.presetFailed}: ${firstLine(cause)}` }
+    }
+    if (targetSessionId === sessionId && blankAtPress !== true) {
+      return { ok: true, text: messages.presetSetHere.replace('{mode}', mode) }
+    }
+    return { ok: true, text: messages.presetNewChat.replace('{mode}', mode) }
   }
 
   /**
