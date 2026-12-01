@@ -1278,6 +1278,117 @@ function act (host, change) {
 }
 
 
+// A trackpad gesture is the action. Three section swipes are three steps,
+// walked backwards, and the next Back closes Settings. A vertical scroll
+// and the coast after a flick are not gestures, so they add nothing.
+{
+  const order = ['general', 'models', 'agent', 'mobile-access']
+  const rows = order.map((id, index) => ({ id, order: index * 10 }))
+  const buttons = order.map((id) => ({
+    id,
+    clicks: 0,
+    current: id === 'general' ? 'true' : null,
+    getAttribute (name) {
+      if (name === 'aria-current') return this.current
+      if (name === 'type') return 'button'
+      return null
+    },
+    click () {
+      for (const button of buttons) button.current = button === this ? 'true' : null
+      this.clicks += 1
+    },
+  }))
+  const { host, ctx, dialog, world } = navigationHost({
+    buttons,
+    slots: {
+      entries (name) {
+        if (name !== 'settings.section') return []
+        return rows.map((row) => ({ options: { id: row.id, order: row.order } }))
+      },
+    },
+  })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  const wheel = (partial) => {
+    host.dispatch('wheel', {
+      deltaX: partial.deltaX,
+      deltaY: partial.deltaY ?? 0,
+      deltaMode: 0,
+      ctrlKey: false,
+      timeStamp: partial.time,
+      target: null,
+      preventDefault () {},
+    })
+  }
+  act(host, () => { world.settings = true })
+  const opened = host.history.pushes
+  assert.equal(host.history.state.place.settings, 'general')
+  for (let i = 0; i < 8; i += 1) wheel({ deltaX: 1, deltaY: 50, time: i * 16 })
+  assert.equal(host.history.pushes, opened, 'a vertical scroll does not record a settings step')
+  assert.equal(buttons[1].clicks, 0)
+  const swipeSection = (time) => {
+    wheel({ deltaX: 45, deltaY: 0, time })
+    wheel({ deltaX: 45, deltaY: 0, time: time + 16 })
+  }
+  swipeSection(400)
+  assert.equal(buttons[1].clicks, 1, 'the first trackpad gesture reaches Models')
+  assert.equal(host.history.pushes, opened + 1, 'a trackpad gesture that changes the section records one step')
+  for (const [deltaX, time] of [[20, 440], [14, 456], [8, 472], [4, 488]]) wheel({ deltaX, deltaY: 0, time })
+  assert.equal(host.history.pushes, opened + 1, 'the inertia tail does not record a step')
+  assert.equal(buttons[2].clicks, 0, 'the inertia tail does not change the section')
+  swipeSection(900)
+  swipeSection(1400)
+  assert.equal(buttons[2].clicks, 1)
+  assert.equal(buttons[3].clicks, 1, 'three trackpad gestures reach three later sections')
+  assert.equal(host.history.pushes, opened + 3, 'each section the gesture reaches is one step')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(buttons[2].clicks, 2, 'Back from the last section returns to the one before it')
+  step = goBack(host)
+  assert.equal(buttons[1].clicks, 2, 'Back returns to Models')
+  step = goBack(host)
+  assert.equal(buttons[0].clicks, 1, 'Back returns to General')
+  step = goBack(host)
+  assert.equal(dialog.clicks, 1, 'the next Back closes Settings')
+  assert.equal(world.settings, false)
+  assert.equal(host.history.pushes, opened + 3, 'those Backs do not push')
+  handle.stop()
+}
+
+// Opening the panel with the trackpad is a step. Back closes it.
+{
+  const { log, frame, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  const wheel = (partial) => {
+    host.dispatch('wheel', {
+      deltaX: partial.deltaX,
+      deltaY: partial.deltaY ?? 0,
+      deltaMode: 0,
+      ctrlKey: false,
+      timeStamp: partial.time,
+      target: null,
+      preventDefault () {},
+    })
+  }
+  for (let i = 0; i < 6; i += 1) wheel({ deltaX: 1, deltaY: 40, time: i * 16 })
+  assert.equal(host.history.pushes, 0, 'a vertical scroll does not record a step')
+  assert.equal(frame.collapsed, true)
+  wheel({ deltaX: -45, deltaY: 0, time: 400 })
+  wheel({ deltaX: -45, deltaY: 0, time: 416 })
+  assert.deepEqual(log.splice(0), ['toggle'], 'the trackpad swipe opens the panel')
+  assert.equal(frame.collapsed, false)
+  assert.equal(host.history.pushes, 1, 'a trackpad swipe that opens the panel records one step')
+  for (const [deltaX, time] of [[-20, 440], [-14, 456], [-8, 472], [-4, 488]]) wheel({ deltaX, deltaY: 0, time })
+  assert.equal(host.history.pushes, 1, 'the inertia tail after opening the panel does not record a step')
+  assert.equal(frame.collapsed, false)
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log.splice(0), ['toggle'])
+  assert.equal(frame.collapsed, true, 'Back closes the panel a swipe opened')
+  handle.stop()
+}
+
 {
   const normalized = normalizeGestureFlags(undefined)
   assert.deepEqual(normalized, {

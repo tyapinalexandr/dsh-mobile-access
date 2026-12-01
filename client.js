@@ -989,9 +989,13 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				try {
 					service = ctx.get("layout");
 				} catch {
-					return;
+					return false;
 				}
-				if (service !== undefined && typeof service.toggleSidebar === "function") service.toggleSidebar();
+				if (service !== undefined && typeof service.toggleSidebar === "function") {
+					service.toggleSidebar();
+					return true;
+				}
+				return false;
 			};
 
 			let startX = 0;
@@ -1036,7 +1040,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const shut = drawerShut();
 				if (shut === undefined) return reset();
 				if (settingsRoot(document) != null) return reset();
-				if (shut ? dx > 0 : dx < 0) toggle();
+				if ((shut ? dx > 0 : dx < 0) && toggle()) recordUserGesture();
 				reset();
 			};
 
@@ -1924,7 +1928,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (fromEdge && verdict.direction === "right") return reset();
 				if (settingsRoot(view.document) != null) return reset();
 				if (scrollableAncestor(origin, verdict.direction) != null) return reset();
-				if (menuSwipeWanted(view.document, verdict.direction)) toggleSidebar(ctx);
+				if (menuSwipeWanted(view.document, verdict.direction) && toggleSidebar(ctx)) recordUserGesture();
 				reset();
 			};
 			const passive = { passive: true };
@@ -1973,7 +1977,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				});
 				wheelState = result.state;
 				if (result.prevent === true && typeof event.preventDefault === "function") event.preventDefault();
-				if (result.fire != null && menuSwipeWanted(view.document, result.fire.direction)) toggleSidebar(ctx);
+				if (result.fire != null && menuSwipeWanted(view.document, result.fire.direction) && toggleSidebar(ctx)) recordUserGesture();
 			};
 			return listen(win, "wheel", onWheel, { passive: false });
 		}
@@ -2020,7 +2024,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (verdict.kind === "pending") return;
 				decided = true;
 				if (verdict.kind === "swipe" && scrollableAncestor(origin, verdict.direction) == null) {
-					applySettingsSwipe(view.document, verdict.direction, settingsSectionRows(ctx));
+					if (applySettingsSwipe(view.document, verdict.direction, settingsSectionRows(ctx)) >= 0) recordUserGesture();
 				}
 				reset();
 			};
@@ -2049,7 +2053,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				});
 				wheelState = result.state;
 				if (result.prevent === true && typeof event.preventDefault === "function") event.preventDefault();
-				if (result.fire != null) applySettingsSwipe(view.document, result.fire.direction, settingsSectionRows(ctx));
+				if (result.fire != null && applySettingsSwipe(view.document, result.fire.direction, settingsSectionRows(ctx)) >= 0) recordUserGesture();
 			};
 			const passive = { passive: true };
 			const stops = [
@@ -2260,6 +2264,19 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			}
 		}
 
+		let onUserGesture = null;
+
+		/**
+		 * A gesture that has already fired is the user action. The wheel
+		 * sample is not a click, and the click a section swipe synthesises
+		 * is not trusted, so {@link installBackInApp} records from here.
+		 * No listener is installed until Back itself is.
+		 */
+		function recordUserGesture() {
+			const fn = onUserGesture;
+			if (typeof fn === "function") fn();
+		}
+
 		/**
 		 * In-app Back. Installed only for an installed app or a phone tab:
 		 * Electron and a wide tab keep the browser's Back.
@@ -2275,9 +2292,13 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 *
 		 * A click is read on the way back up, after the shell has applied it.
 		 * `pointerdown` only notes the time, so a session list that updates in
-		 * the same turn can still record the step. Back clears that note:
-		 * a store that publishes afterwards must not push, or it would drop
-		 * the entries Forward still has.
+		 * the same turn can still record the step. A gesture records when the
+		 * decision has fired — the section changed, or the panel opened or
+		 * closed. The wheel sample is not a click, and the click the gesture
+		 * synthesises is not a trusted one, so neither of those events can
+		 * record the step. Back clears the note: a store that publishes
+		 * afterwards must not push, or it would drop the entries Forward
+		 * still has.
 		 *
 		 * @param {object} ctx
 		 * @param {object} view
@@ -2324,6 +2345,18 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (sameNavigationPlace(next, place)) return;
 				remember(next, "pushState");
 			};
+			const onGesture = () => {
+				if (restoring) return;
+				if (activationOf(view) === false) return;
+				// The decision has landed. A store that publishes in this
+				// moment joins the step, as it would after a tap. Back
+				// clears the note, so a late update cannot cut off Forward.
+				activatedAt = Date.now();
+				const next = readNavigationPlace(ctx, view);
+				if (sameNavigationPlace(next, place)) return;
+				remember(next, "pushState");
+			};
+			onUserGesture = onGesture;
 			const onPop = (event) => {
 				const arrived = event?.state ?? history?.state;
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
@@ -2364,7 +2397,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			};
 			watch(serviceOf(ctx, "sessions")?.list);
 			watch(serviceOf(ctx, "layout")?.panelInfo);
-			return () => { for (const stop of stops) stop(); };
+			return () => {
+				if (onUserGesture === onGesture) onUserGesture = null;
+				for (const stop of stops) stop();
+			};
 		}
 
 		/**
