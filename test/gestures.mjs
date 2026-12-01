@@ -322,26 +322,37 @@ function createStyle () {
   }
 }
 
+function withSeq (state, seq) {
+  const base = state != null && typeof state === 'object' ? { ...state } : {}
+  if (typeof seq === 'number') base.seq = seq
+  return base
+}
+
 function createHistory (initial) {
-  const stack = [{ state: initial ?? null }]
+  const stack = [{ state: withSeq(initial ?? null, 0) }]
   let index = 0
+  let seq = 0
   const history = {
     get state () { return stack[index].state },
-    get length () { return index + 1 },
+    get length () { return stack.length },
+    get index () { return index },
     pushes: 0,
     replaces: 0,
     lastHref: undefined,
+    popstateAsync: false,
     pushState (state, _title, href) {
       history.pushes += 1
       history.lastHref = href
+      seq += 1
       index += 1
-      stack.length = index
-      stack[index] = { state }
+      stack.length = index + 1
+      stack[index] = { state: withSeq(state, seq) }
     },
     replaceState (state, _title, href) {
       history.replaces += 1
       history.lastHref = href
-      stack[index] = { state }
+      seq += 1
+      stack[index] = { state: withSeq(state, seq) }
     },
     back () {
       if (index <= 0) return { exited: true }
@@ -352,6 +363,12 @@ function createHistory (initial) {
       if (index >= stack.length - 1) return { exited: false, state: stack[index].state }
       index += 1
       return { exited: false, state: stack[index].state }
+    },
+    go (delta) {
+      const next = index + Number(delta)
+      if (next < 0 || next >= stack.length) return { ok: false }
+      index = next
+      return { ok: true, state: stack[index].state }
     },
   }
   return history
@@ -367,9 +384,25 @@ function createHost (options = {}) {
     if (index !== -1) entries.splice(index, 1)
   }
   const history = options.history ?? createHistory(options.initialState)
+  if (options.popstateAsync === true) history.popstateAsync = true
+  const mutationObservers = []
+  class FakeMutationObserver {
+    constructor (fn) { this.fn = fn; this.records = [] }
+    observe (target, _opts) { mutationObservers.push({ observer: this, target }); if (typeof options.onObserve === 'function') options.onObserve(this, target) }
+    disconnect () {
+      const index = mutationObservers.findIndex((row) => row.observer === this)
+      if (index !== -1) mutationObservers.splice(index, 1)
+    }
+    takeRecords () { const out = this.records; this.records = []; return out }
+    /** @param {Array<object>} records */
+    deliver (records) {
+      this.records = records
+      this.fn(records, this)
+    }
+  }
   const document = {
-    documentElement: { style: createStyle() },
-    body: { style: createStyle() },
+    documentElement: { style: createStyle(), nodeName: 'HTML' },
+    body: { style: createStyle(), nodeName: 'BODY' },
     events: [],
     querySelector (sel) {
       if (typeof options.query === 'function') {
@@ -378,7 +411,10 @@ function createHost (options = {}) {
       }
       return null
     },
-    querySelectorAll () { return [] },
+    querySelectorAll (sel) {
+      if (typeof options.queryAll === 'function') return options.queryAll(sel)
+      return []
+    },
     dispatchEvent (event) { document.events.push(event); return true },
   }
   const window = {
@@ -387,7 +423,9 @@ function createHost (options = {}) {
     innerWidth: options.width ?? 390,
     document,
     history,
+    MutationObserver: FakeMutationObserver,
   }
+  if (options.reactRoot != null) window.__reactRoot = options.reactRoot
   if (options.directoryPicker === true) window.__DSH_DIRECTORY_PICKER__ = {}
   const navigator = {
     userAgent: options.userAgent ?? 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
@@ -409,9 +447,27 @@ function createHost (options = {}) {
     getSelection: options.getSelection ?? (() => ({ isCollapsed: true, toString () { return '' } })),
     backState: options.backState,
     count: () => entries.length,
-    dispatch (type, event) {
-      for (const entry of [...entries]) if (entry.type === type) entry.fn(event)
+    mutationObservers,
+    /** Deliver DOM mutation records to every observer watching `target`. */
+    mutate (target, records) {
+      for (const row of mutationObservers) {
+        if (row.target === target || row.target === document.documentElement) row.observer.deliver(records)
+      }
     },
+    dispatch (type, event, dispatchOpts = {}) {
+      const capture = entries.filter((entry) => entry.type === type && captureOf(entry.options))
+      const bubble = entries.filter((entry) => entry.type === type && !captureOf(entry.options))
+      for (const entry of capture) entry.fn(event)
+      if (dispatchOpts.skipBubble === true) return
+      for (const entry of bubble) entry.fn(event)
+    },
+    dispatchPopstate: null,
+  }
+  host.dispatchPopstate = async (event) => {
+    if (history.popstateAsync === true) {
+      await new Promise((resolve) => queueMicrotask(resolve))
+    }
+    host.dispatch('popstate', event)
   }
   return host
 }
