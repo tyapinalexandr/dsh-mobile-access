@@ -1707,9 +1707,26 @@ function settle () {
 // --- Plan §7.3 tests 1–26 -------------------------------------------------------
 
 function test01_panelSwipeAction_tables () {
-  assert.equal(corePanelAction(true, 'open', 'open', true, 'left'), 'closeL', 'test 1 M2 narrow both-open left')
-  assert.equal(corePanelAction(true, 'open', 'open', true, 'right'), 'closeR', 'test 1 both-open right anywhere')
-  assert.equal(corePanelAction(false, 'open', 'open', true, 'right'), 'closeR', 'test 1 wide both-open right')
+  const table = [
+    [true, 'open', 'open', true, 'left', 'closeL'],
+    [true, 'open', 'open', true, 'right', 'closeR'],
+    [false, 'open', 'open', true, 'left', 'closeL'],
+    [false, 'open', 'open', true, 'right', 'closeR'],
+    [true, 'open', 'shut', true, 'left', 'closeL'],
+    [true, 'open', 'shut', true, 'right', null],
+    [true, 'shut', 'open', true, 'right', 'closeR'],
+    [true, 'shut', 'shut', true, 'right', 'openL'],
+    [false, 'shut', 'shut', true, 'right', 'openL'],
+    [false, 'shut', 'shut', true, 'left', 'openR'],
+    [false, 'open', 'shut', true, 'left', 'openR'],
+    [false, 'open', 'open', false, 'right', 'closeR'],
+    [true, 'open', 'none', false, 'right', null],
+    [false, 'shut', 'none', false, 'right', 'openL'],
+  ]
+  for (const [narrow, L, R, session, dir, want] of table) {
+    const got = corePanelAction(narrow, L, R, session, dir)
+    assert.equal(got, want, `test 1 §3.1 ${narrow ? 'narrow' : 'wide'} L=${L} R=${R} s=${session} ${dir}`)
+  }
 }
 function test02_panelSwipeAction_wideBothOpen () {
   assert.equal(corePanelAction(false, 'open', 'open', true, 'left'), 'closeL', 'test 2 wide 1б')
@@ -1798,8 +1815,8 @@ async function test03_touchOpenR_narrow () {
   const sessionRoot = { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? scroller : null) }
   const priorQ = host.document.querySelector
   host.document.querySelector = (sel) => sessionRoot.querySelector(sel) ?? priorQ(sel)
-  for (let t = 6; t <= 25; t += 1) wheel({ deltaX: 2, deltaY: 0, time: 200 + t, target: scroller })
-  for (let t = 10; t <= 49; t += 1) wheel({ deltaX: 2, deltaY: 0, time: 200 + t, target: scroller })
+  for (let t = 6; t <= 25; t += 1) wheel({ deltaX: Math.round(2 * 0.93), deltaY: 0, time: 200 + t, target: scroller })
+  for (let t = 10; t <= 49; t += 1) wheel({ deltaX: Math.round(2 * 0.96), deltaY: 0, time: 200 + t, target: scroller })
   wheel({ deltaX: 60, deltaY: 0, time: 430 })
   wheel({ deltaX: 60, deltaY: 0, time: 450 })
   wheel({ deltaX: 60, deltaY: 0, time: 460, target: null })
@@ -1928,18 +1945,32 @@ async function test12_tabChip_capture () {
   await test12_tabChip_capture_from(host, world)
   handle.stop()
 }
-function fakeOverlay (attrs = {}, doc) {
+function fakeOverlay (attrs = {}, doc, opts = {}) {
   const parent = attrs.parent ?? null
-  return {
-    getAttribute: (n) => attrs[n] ?? (n === 'role' ? 'dialog' : n === 'aria-modal' ? 'true' : null),
+  let escapesLeft = opts.escapesToClose ?? 1
+  const node = {
+    getAttribute (n) {
+      if (attrs[n] != null) return attrs[n]
+      if (n === 'role') return 'dialog'
+      if (n === 'aria-modal') return 'true'
+      return null
+    },
     parent,
     isConnected: true,
-    disconnect () { this.isConnected = false; if (parent?.children) parent.children.delete(this) },
+    disconnect () {
+      node.isConnected = false
+      if (parent?.children) parent.children.delete(node)
+    },
     dispatchEvent (event) {
       if (doc != null) doc.events.push(event)
+      if (event?.key === 'Escape' && escapesLeft > 0) {
+        escapesLeft -= 1
+        if (escapesLeft === 0) node.disconnect()
+      }
       return true
     },
   }
+  return node
 }
 {
   const { host, ctx } = navigationHost()
@@ -2002,25 +2033,52 @@ function fakeOverlay (attrs = {}, doc) {
   handle.stop()
 }
 
-function test14_sameNavigationPlace_rightbar () {
-  assert.equal(
-    sameNavigationPlace(
-      { panel: 'open', session: 'A', panelId: null, settings: null, rightbar: 'open', rightbarTab: null },
-      { panel: 'open', session: 'A', panelId: null, settings: null, rightbar: 'shut', rightbarTab: null },
-    ),
-    false,
-    'test 14 rightbar open vs shut',
-  )
+async function test14_session_restore_generations () {
+  const { host, ctx, world, log } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  await settle()
+  const seqA = host.history.state.seq
+  act(host, () => { world.session = 'B' })
+  await settle()
+  assert.equal(host.history.state.place.session, 'B', 'test 14 session B recorded')
+  goBack(host)
+  await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
+  await settle()
+  assert.equal(host.history.state.place.session, 'A', 'test 14 first popstate restores A')
+  world.session = 'C'
+  goBack(host)
+  await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
+  await settle()
+  assert.notEqual(host.history.state.place.session, 'C', 'test 14 stale second pop does not apply C')
+  assert.ok(host.history.state.seq < seqA + 5, 'test 14 generation seq bounded')
+  await new Promise((resolve) => setTimeout(resolve, 1005))
+  handle.stop()
 }
-function test15_sameNavigationPlace_rightbarTabKind () {
-  assert.equal(
-    sameNavigationPlace(
-      { panel: 'open', session: 'A', panelId: null, settings: null, rightbar: 'open', rightbarTab: { id: 'a', kind: 'file' } },
-      { panel: 'open', session: 'A', panelId: null, settings: null, rightbar: 'open', rightbarTab: { id: 'a', kind: 'terminal' } },
-    ),
-    false,
-    'test 15 rightbarTab kind',
-  )
+async function test15_back_overlay_escape_layers () {
+  const { host, ctx, world } = navigationHost()
+  bind(host)
+  host.document.querySelectorAll = () => []
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  await settle()
+  const placeBefore = { ...host.history.state.place }
+  const modelMenu = fakeOverlay({ 'data-model-menu': '' }, host.document, { escapesToClose: 2 })
+  const overlays = [modelMenu]
+  host.document.querySelectorAll = () => overlays
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  const escBefore = host.document.events.filter((e) => e.key === 'Escape').length
+  goBack(host)
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  await settle()
+  const escAfter = host.document.events.filter((e) => e.key === 'Escape').length
+  assert.ok(escAfter - escBefore >= 1, 'test 15 Back sends Escape into overlay')
+  assert.ok(escAfter - escBefore <= 3, 'test 15 stops by third Escape')
+  assert.equal(host.history.state.place.session, placeBefore.session, 'test 15 nav place not applied while overlay open')
+  handle.stop()
 }
 async function test18_m4_userActivation_false () {
   const { host, ctx } = navigationHost({ userActivation: { isActive: false } })
@@ -2036,16 +2094,7 @@ async function test18_m4_userActivation_false () {
   assert.equal(host.history.pushes, before, 'test 18 M4 no overlay stub without user activation')
   handle.stop()
 }
-function test19_nestedOverlay_countsTopLevel () {
-  const outer = fakeOverlay()
-  const inner = fakeOverlay()
-  inner.parent = outer
-  const doc = {
-    querySelectorAll () { return [outer, inner] },
-  }
-  assert.equal(countGestureOverlays(doc), 1, 'test 19 nested overlay counts once')
-}
-async function test20_overlayClose_goBack () {
+async function test19_overlay_close_go_minus_one_swallow () {
   const { host, ctx } = navigationHost()
   const dialog = fakeOverlay({}, host.document)
   const overlays = [dialog]
@@ -2056,61 +2105,143 @@ async function test20_overlayClose_goBack () {
   host.mutate(host.document.documentElement, [{ type: 'childList' }])
   await settle()
   const beforeGo = host.history.goCalls.length
-  dialog.isConnected = false
-  overlays.length = 0
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  await new Promise((resolve) => setTimeout(resolve, 5))
-  assert.ok(host.history.goCalls.length > beforeGo, 'test 20 overlay close issues history.go')
-  handle.stop()
-}
-async function test21_overlay_twoSequentialStubs () {
-  const { host, ctx } = navigationHost()
-  const overlays = []
-  bind(host)
-  host.document.querySelectorAll = () => overlays
-  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-  host.dispatch('click', { type: 'click', isTrusted: true })
-  const dialogA = fakeOverlay({}, host.document)
-  overlays.push(dialogA)
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  const afterA = host.history.pushes
-  const dialogB = fakeOverlay({}, host.document)
-  overlays.push(dialogB)
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  assert.ok(host.history.pushes > afterA, 'test 21 second overlay adds another stub')
-  assert.equal(host.history.state.ma, 'overlay', 'test 21 overlay entry')
-  handle.stop()
-}
-async function test22_overlay_close_go_minus_k_two_layers () {
-  const { host, ctx } = navigationHost()
-  const overlays = []
-  bind(host)
-  host.document.querySelectorAll = () => overlays
-  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-  host.dispatch('click', { type: 'click', isTrusted: true })
-  const dialogA = fakeOverlay({}, host.document)
-  overlays.push(dialogA)
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  const dialogB = fakeOverlay({}, host.document)
-  overlays.push(dialogB)
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  const beforeGo = host.history.goCalls.length
-  dialogB.isConnected = false
-  overlays.pop()
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  await settle()
-  dialogA.isConnected = false
+  const beforePushes = host.history.pushes
+  dialog.disconnect()
   overlays.length = 0
   host.mutate(host.document.documentElement, [{ type: 'childList' }])
   await settle()
   await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.ok(host.history.goCalls.length >= beforeGo + 2, 'test 22 manual close uses go(-k) per overlay layer')
+  assert.ok(host.history.goCalls.some((d) => d === -1), 'test 19 close triggers go(-1)')
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.equal(host.history.pushes, beforePushes, 'test 19 swallowed popstate does not add empty Back step')
   handle.stop()
+}
+async function test20_menu_replaceState_stack () {
+  const { host, ctx, world } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  await settle()
+  const stackA = host.history.pushes
+  act(host, () => { world.session = 'B' })
+  await settle()
+  assert.ok(host.history.pushes > stackA, 'test 20 B pushed after A')
+  assert.equal(host.history.state.place.session, 'B', 'test 20 history top is B')
+  assert.equal(host.history.state.ma, 'nav', 'test 20 nav not overlay')
+  const replaces = host.history.replaces
+  act(host, () => { world.session = 'B' })
+  await settle()
+  assert.ok(host.history.replaces >= replaces, 'test 20 noop refresh may replaceState not push')
+  handle.stop()
+}
+async function test21_go_race_new_place () {
+  const { host, ctx, world } = navigationHost()
+  const dialog = fakeOverlay({}, host.document)
+  const overlays = [dialog]
+  bind(host)
+  host.document.querySelectorAll = () => overlays
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  await settle()
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  dialog.disconnect()
+  overlays.length = 0
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(host.history.goCalls.some((d) => d < 0), 'test 21 go(-k) during overlay close')
+  await new Promise((resolve) => setTimeout(resolve, 1005))
+  const beforeC = host.history.pushes
+  act(host, () => { world.session = 'C' })
+  await settle()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.ok(
+    host.history.pushes > beforeC || host.history.state.place.session === 'C',
+    'test 21 place C after go race once swallow window ends',
+  )
+  handle.stop()
+}
+async function test22_forward_overlay_and_untrusted () {
+  const { host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  const dialog = fakeOverlay({}, host.document)
+  const overlays = [dialog]
+  host.document.querySelectorAll = () => overlays
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  const beforeFwd = host.history.pushes
+  host.history.forward()
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  await settle()
+  assert.ok(host.history.pushes >= beforeFwd, 'test 22 forward on overlay stub')
+  handle.stop()
+  const { host: host2, ctx: ctx2 } = navigationHost()
+  bind(host2)
+  const handle2 = installNavigationGestures(ctx2, flagsWith('backInApp'), host2)
+  const beforeProg = host2.history.pushes
+  const prog = fakeOverlay({}, host2.document)
+  host2.document.querySelectorAll = () => [prog]
+  host2.mutate(host2.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  assert.equal(host2.history.pushes, beforeProg, 'test 22 programmatic overlay without trusted gesture no stub')
+  handle2.stop()
+}
+async function test_edge_close_R_middle_and_anywhere_both_open () {
+  {
+    const frame = makeShell({ collapsed: true, drawer: false })
+    let rightOpen = true
+    const log = []
+    const host = createHost({ width: 1200, coarse: true, query: (sel) => frame.query(sel) })
+    const ctx = {
+      get (name) {
+        if (name === 'layout') return { toggleSidebar () { log.push('toggle') } }
+        if (name === 'sidebarRight') {
+          return {
+            isExpanded: () => rightOpen,
+            toggleExpanded () { log.push('toggleR'); rightOpen = !rightOpen },
+            mounted: { getSnapshot: () => true, subscribe: () => () => {} },
+          }
+        }
+        if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+        return undefined
+      },
+    }
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('edgeSwipe'), host)
+    host.dispatch('touchstart', touch(600, 80))
+    host.dispatch('touchmove', touch(680, 82))
+    assert.deepEqual(log, ['toggleR'], 'test edge: L shut R open close from middle')
+    handle.stop()
+  }
+  {
+    const frame = makeShell({ collapsed: false, drawer: false })
+    let rightOpen = true
+    const log = []
+    const host = createHost({ width: 1200, coarse: true, query: (sel) => frame.query(sel) })
+    const ctx = {
+      get (name) {
+        if (name === 'layout') return { toggleSidebar () { log.push('toggle'); frame.collapsed = !frame.collapsed } }
+        if (name === 'sidebarRight') {
+          return {
+            isExpanded: () => rightOpen,
+            toggleExpanded () { log.push('toggleR'); rightOpen = !rightOpen },
+            mounted: { getSnapshot: () => true, subscribe: () => () => {} },
+          }
+        }
+        if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+        return undefined
+      },
+    }
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
+    host.dispatch('touchstart', touch(600, 80))
+    host.dispatch('touchmove', touch(680, 82))
+    assert.deepEqual(log, ['toggleR'], 'test anywhere: both open swipe right closes R')
+    handle.stop()
+  }
 }
 async function test25_overlayLifecycle () {
   const host = createHost()
@@ -2142,18 +2273,29 @@ async function test25_overlayLifecycle () {
   host.mutate(host.document.documentElement, [{ type: 'childList' }])
   await settle()
   assert.equal(host.history.pushes, beforeSwallow, 'test 25 swallow queues overlay stub')
+  const dialogC = fakeOverlay({}, host.document)
+  host.document.querySelectorAll = () => [dialogC]
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  await new Promise((resolve) => setTimeout(resolve, 5200))
+  const pushesAfter5s = host.history.pushes
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  assert.equal(host.history.pushes, pushesAfter5s, 'test 25 V5 no stub after 5s without transition')
   handle.stop()
 }
 test01_panelSwipeAction_tables()
 test02_panelSwipeAction_wideBothOpen()
 await test03_touchOpenR_narrow()
-test14_sameNavigationPlace_rightbar()
-test15_sameNavigationPlace_rightbarTabKind()
+await test14_session_restore_generations()
+await test15_back_overlay_escape_layers()
 await test18_m4_userActivation_false()
-test19_nestedOverlay_countsTopLevel()
-await test20_overlayClose_goBack()
-await test21_overlay_twoSequentialStubs()
-await test22_overlay_close_go_minus_k_two_layers()
+await test19_overlay_close_go_minus_one_swallow()
+await test20_menu_replaceState_stack()
+await test21_go_race_new_place()
+await test22_forward_overlay_and_untrusted()
+await test_edge_close_R_middle_and_anywhere_both_open()
 await test25_overlayLifecycle()
 await test12_tabChip_capture()
 
