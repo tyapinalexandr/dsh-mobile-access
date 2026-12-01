@@ -2582,6 +2582,16 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const stopKeys = listen(win, "keydown", swallowKeys, capture);
 			let latePopTimer = null;
 			const tryConsumePop = (arrived, meta) => {
+				const forward = meta?.forward === true;
+				if (arrived?.ma === "overlay" && forward) {
+					bumpSwallow(1);
+					try {
+						history?.back?.();
+					} catch {
+						// ignore
+					}
+					return true;
+				}
 				if (swallow > 0) {
 					if (arrived?.place != null) {
 						hooks.setPlace?.(arrived.place);
@@ -2594,28 +2604,28 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					}
 					return true;
 				}
-				const forward = meta?.forward === true;
 				const hasOpenOverlay = domCount() > 0 || overlayMarks > 0;
 				if (arrived?.ma === "overlay") {
-					if (forward) {
-						bumpSwallow(1);
-						try {
-							history?.back?.();
-						} catch {
-							// ignore
-						}
-						return true;
-					}
 					if (overlayMarks > 0) overlayMarks -= 1;
 					popHandledOverlayClose += 1;
 					closeOverlayEscape();
 					return true;
 				}
 				if (!forward && hasOpenOverlay) {
-					if (overlayMarks > 0) overlayMarks -= 1;
-					popHandledOverlayClose += 1;
+					if (overlayMarks > 0) {
+						overlayMarks -= 1;
+						popHandledOverlayClose += 1;
+						closeOverlayEscape();
+						bumpSwallow(1);
+						return true;
+					}
 					closeOverlayEscape();
-					bumpSwallow(1);
+					bumpSwallow(2);
+					try {
+						history?.forward?.();
+					} catch {
+						// ignore
+					}
 					return true;
 				}
 				if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
@@ -3340,6 +3350,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			sidebarPollTimer = setInterval(pollSidebar, SIDEBAR_POLL_MS);
 			const placeRef = { current: place };
 			let histSeq = Number(history?.state?.seq ?? 0);
+			let curSeq = histSeq;
 			let historyIndex = Number(history?.index ?? 0);
 			const remember = (next, method, ma = "nav", extra = {}) => {
 				const fn = history?.[method];
@@ -3356,6 +3367,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						placeRef.current = next;
 					}
 					overlayBack.noteSeq(histSeq);
+					curSeq = Number(history?.state?.seq ?? histSeq);
 					if (method === "pushState") historyIndex += 1;
 					else if (typeof history?.index === "number") historyIndex = history.index;
 				} catch {
@@ -3460,11 +3472,14 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const indexNow = hasBrowserIndex ? Number(history.index) : historyIndex;
 				const forward = hasBrowserIndex
 					? indexNow > historyIndex
-					: (typeof arrived?.seq === "number" && arrived.seq > histSeq);
+					: (typeof arrived?.seq === "number" && arrived.seq > curSeq);
 				if (hasBrowserIndex) historyIndex = indexNow;
 				else if (forward) historyIndex += 1;
 				else historyIndex = Math.max(0, historyIndex - 1);
-				if (overlayBack.tryConsumePop(arrived, { forward })) return;
+				if (overlayBack.tryConsumePop(arrived, { forward })) {
+					if (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);
+					return;
+				}
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
 				dropPendingRestoreMount();
 				const gen = restoreGen + 1;
@@ -3489,6 +3504,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					});
 					place = arrived.place;
 					placeRef.current = arrived.place;
+					if (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);
 				} finally {
 					restoring = false;
 				}

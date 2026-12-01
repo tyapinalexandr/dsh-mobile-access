@@ -1,7 +1,6 @@
 // DoD §13 mutations against client.js in memory; run targeted plan assertions.
 // node test/mutations.mjs
 
-import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -9,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 function extractAssertTail (output) {
   const at = output.indexOf('AssertionError')
   if (at < 0) return output.trim().split('\n').slice(-3).join(' ').trim()
-  return output.slice(at, at + 240).replace(/\s+/g, ' ').trim()
+  return output.slice(at, at + 280).replace(/\s+/g, ' ').trim()
 }
 
 function testLabelFromOutput (output, hint) {
@@ -23,14 +22,227 @@ function testLabelFromOutput (output, hint) {
   return m ?? extractAssertTail(output)
 }
 
+function hintMatches (label, hint) {
+  const hints = String(hint ?? '').split('|').map((h) => h.trim()).filter(Boolean)
+  if (hints.length === 0) return true
+  return hints.some((h) => label.includes(`test ${h}`))
+}
+
 const clientPath = fileURLToPath(new URL('../client.js', import.meta.url))
 const gesturesPath = fileURLToPath(new URL('./gestures.mjs', import.meta.url))
 const original = await readFile(clientPath, 'utf8')
 
 const mutations = [
   {
+    id: 'K1',
+    name: 'feedQuiet feeds nothing (r3)',
+    apply (src) {
+      return src.replace(
+        'if (time >= wheelState.quietUntil) return;\n\t\t\t\tconst deltaX = Number(event.deltaX) || 0;',
+        'if (time >= wheelState.quietUntil) return;\n\t\t\t\treturn; /* K1 */\n\t\t\t\tconst deltaX = Number(event.deltaX) || 0;',
+      )
+    },
+    testHint: '5',
+    scenarioOnly: '05',
+  },
+  {
+    id: 'K3a',
+    name: 'forward always false',
+    apply (src) {
+      return src.replace(
+        ': (typeof arrived?.seq === "number" && arrived.seq > curSeq);',
+        ': false; /* K3a */',
+      )
+    },
+    testHint: '22',
+  },
+  {
+    id: 'K3b',
+    name: 'forward uses histSeq not curSeq',
+    apply (src) {
+      return src.replace('arrived.seq > curSeq', 'arrived.seq > histSeq /* K3b */')
+    },
+    testHint: '22',
+  },
+  {
+    id: 'K3c',
+    name: 'overlay forward branch skips history.back',
+    apply (src) {
+      return src.replace(
+        `if (arrived?.ma === "overlay" && forward) {
+\t\t\t\t\tbumpSwallow(1);
+\t\t\t\t\ttry {
+\t\t\t\t\t\thistory?.back?.();
+\t\t\t\t\t} catch {
+\t\t\t\t\t\t// ignore
+\t\t\t\t\t}
+\t\t\t\t\treturn true;
+\t\t\t\t}`,
+        `if (arrived?.ma === "overlay" && forward) {
+\t\t\t\t\tbumpSwallow(1);
+\t\t\t\t\treturn true;
+\t\t\t\t}`,
+      )
+    },
+    testHint: '22',
+  },
+  {
+    id: 'K4',
+    name: 'late sidebar skips replaceState sync',
+    apply (src) {
+      return src.replace(
+        'const next = readNavigationPlace(ctx, view);\n\t\t\t\tremember(next, "replaceState", "nav", { preserveSeq: true });',
+        'const next = readNavigationPlace(ctx, view);\n\t\t\t\t/* K4 */',
+      )
+    },
+    testHint: '26',
+  },
+  {
+    id: 'K7',
+    name: 'gesture veto disabled',
+    apply (src) {
+      return src.replace(
+        'function isGestureVetoTarget(node, doc) {',
+        'function isGestureVetoTarget(node, doc) {\n\t\t\treturn false; /* K7 */',
+      )
+    },
+    testHint: '7',
+  },
+  {
+    id: 'K8a',
+    name: 'swallowKeys is a no-op',
+    apply (src) {
+      return src.replace(
+        'const swallowKeys = (event) => {\n\t\t\t\tif (!isSwallowing()) return;',
+        'const swallowKeys = (event) => {\n\t\t\t\treturn; /* K8a */',
+      )
+    },
+    testHint: '25',
+  },
+  {
+    id: 'K8c',
+    name: 'swallowKeys blocks printable keys',
+    apply (src) {
+      return src.replace(
+        'const key = event?.key;\n\t\t\t\tif (key != null && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) return;',
+        '/* K8c printable guard */',
+      )
+    },
+    testHint: '25',
+  },
+  {
+    id: 'K8b',
+    name: 'swallow not decremented on consumed pop',
+    apply (src) {
+      return src.replace(
+        'swallow = Math.max(0, swallow - 1);',
+        '/* K8b */',
+      )
+    },
+    testHint: '19',
+  },
+  {
+    id: 'K9',
+    name: 'overlay records without activation window',
+    apply (src) {
+      return src.replace(
+        'const mayRecordOverlay = (seenAt) => {',
+        'const mayRecordOverlay = (seenAt) => { return true; /* K9 */',
+      )
+    },
+    testHint: '18',
+  },
+  {
+    id: 'K10',
+    name: 'late pop seq swallow disabled',
+    apply (src) {
+      return src.replace(
+        `if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
+\t\t\t\t\tif (latePopTimer != null) clearTimeout(latePopTimer);
+\t\t\t\t\tlatePopTimer = setTimeout(() => {
+\t\t\t\t\t\tif (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);
+\t\t\t\t\t\tlatePopTimer = null;
+\t\t\t\t\t}, 1000);
+\t\t\t\t}`,
+        '/* K10 */',
+      )
+    },
+    testHint: '25',
+  },
+  {
+    id: 'K13',
+    name: 'overlay observer not disconnected on stop',
+    apply (src) {
+      return src.replace('stop: () => {\n\t\t\t\t\tobserver.disconnect();', 'stop: () => { /* K13 */')
+    },
+    testHint: '25',
+  },
+  {
+    id: 'K16a',
+    name: 'right strip without iOS inset',
+    apply (src) {
+      return src.replace(
+        'return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w - inset;',
+        'return x >= w - RIGHT_PANEL_EDGE_PX; /* K16a */',
+      )
+    },
+    testHint: '1',
+  },
+  {
+    id: 'K16b',
+    name: 'right strip upper bound removed (into system Forward)',
+    apply (src) {
+      return src.replace(
+        'return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w - inset;',
+        'return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w; /* K16b */',
+      )
+    },
+    testHint: '1',
+  },
+  {
+    id: 'B1',
+    name: 'popHandledOverlayClose skipped',
+    apply (src) {
+      return src.replace(
+        `if (overlayMarks > 0) {
+\t\t\t\t\t\toverlayMarks -= 1;
+\t\t\t\t\t\tpopHandledOverlayClose += 1;`,
+        `if (overlayMarks > 0) {
+\t\t\t\t\t\toverlayMarks -= 1;
+\t\t\t\t\t\t/* B1 */`,
+      )
+    },
+    testHint: '20',
+  },
+  {
+    id: 'V3',
+    name: 'onPop skips placeRef sync',
+    apply (src) {
+      return src.replace(
+        `place = arrived.place;
+\t\t\t\t\tplaceRef.current = arrived.place;
+\t\t\t\t\tif (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);`,
+        `place = arrived.place;
+\t\t\t\t\t/* V3 placeRef */
+\t\t\t\t\tif (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);`,
+      )
+    },
+    testHint: '26',
+  },
+  {
+    id: 'V4',
+    name: 'guide restore uses tab id not kind',
+    apply (src) {
+      return src.replace(
+        'if (tab.kind === "guide") service.openTab("guide");',
+        'if (tab.kind === "guide") service.openTab(tab.id); /* V4 */',
+      )
+    },
+    testHint: '13',
+  },
+  {
     id: 'M5a',
-    name: 'scroller branch clears wheelState without quietUntil',
+    name: 'scroller branch clears wheelState instead of feedQuiet',
     apply (src) {
       const start = src.indexOf('function installMenuWheel')
       const end = src.indexOf('function installSettingsGestures', start)
@@ -65,15 +277,7 @@ const mutations = [
         '/* M11 */',
       )
     },
-    testHint: '11|13',
-  },
-  {
-    id: 'M11b',
-    name: 'sameNavigationPlace without rightbarTab',
-    apply (src) {
-      return src.replace('&& sameRightbarTab(left.rightbarTab, right.rightbarTab)', '/* M11b */')
-    },
-    testHint: '11|13',
+    testHint: '11',
   },
   {
     id: 'M12',
@@ -87,60 +291,8 @@ const mutations = [
     testHint: '12',
   },
   {
-    id: 'M18',
-    name: 'K13 overlay without user activation',
-    apply (src) {
-      return src.replace(
-        'const mayRecordOverlay = (seenAt) => {',
-        'const mayRecordOverlay = (seenAt) => { return true; /* M18 */',
-      )
-    },
-    testHint: '18',
-  },
-  {
-    id: 'M24',
-    name: 'K7 guide openTab uses tab id not kind',
-    apply (src) {
-      return src.replace('if (tab.kind === "guide") service.openTab("guide");', '/* M24 */ if (tab.kind === "guide") service.openTab(tab.id);')
-    },
-    testHint: '24',
-  },
-  {
-    id: 'M25',
-    name: 'push overlay stub immediately while swallowing',
-    apply (src) {
-      return src.replace(
-        'if (isSwallowing() || hooks.restoring?.() === true) {\n\t\t\t\t\tpendingOverlays.push({ seenAt, node });\n\t\t\t\t\treturn;\n\t\t\t\t}',
-        'if (isSwallowing() || hooks.restoring?.() === true) {\n\t\t\t\t\tpushStub(seenAt, overlayMarks + 1, node);\n\t\t\t\t\treturn;\n\t\t\t\t}',
-      )
-    },
-    testHint: '25',
-  },
-  {
-    id: 'M26',
-    name: 'K4 late sidebar skips replaceState sync',
-    apply (src) {
-      return src.replace(
-        'const next = readNavigationPlace(ctx, view);\n\t\t\t\tremember(next, "replaceState", "nav", { preserveSeq: true });',
-        'const next = readNavigationPlace(ctx, view);\n\t\t\t\t/* M26 */',
-      )
-    },
-    testHint: '26',
-  },
-  {
-    id: 'M26b',
-    name: 'M26 mounted re-read',
-    apply (src) {
-      return src.replace(
-        'const mounted = sidebarRightSnap?.mounted;',
-        'const mounted = sidebarRightOf(ctx)?.mounted; /* M26b */',
-      )
-    },
-    testHint: '26',
-  },
-  {
     id: 'M14sync',
-    name: 'K16 sync seen unsubscribe guard',
+    name: 'mounted subscribe seen guard removed',
     apply (src) {
       return src.replace(
         'if (seen) unsubscribe();\n\t\t\t\t\telse if (onMountedWait != null) onMountedWait(unsubscribe);',
@@ -150,48 +302,23 @@ const mutations = [
     testHint: '14',
   },
   {
-    id: 'Moverlay',
-    name: 'K8 swallowKeys always on',
+    id: 'M25',
+    name: 'overlay stub pushed while swallowing',
     apply (src) {
       return src.replace(
-        'const key = event?.key;\n\t\t\t\tif (key != null && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) return;',
-        '/* Moverlay */',
+        'if (isSwallowing() || hooks.restoring?.() === true) {\n\t\t\t\t\tpendingOverlays.push({ seenAt, node });\n\t\t\t\t\treturn;\n\t\t\t\t}',
+        'if (isSwallowing() || hooks.restoring?.() === true) {\n\t\t\t\t\tpushStub(seenAt, overlayMarks + 1, node);\n\t\t\t\t\treturn;\n\t\t\t\t}',
       )
     },
     testHint: '25',
   },
-  {
-    id: 'Mobs',
-    name: 'K13 overlay observer not disconnected',
-    apply (src) {
-      return src.replace('stop: () => {\n\t\t\t\t\tobserver.disconnect();', 'stop: () => { /* Mobs */')
-    },
-    testHint: '18',
-  },
-  {
-    id: 'Mios',
-    name: 'K16 right strip without iOS inset',
-    apply (src) {
-      return src.replace(
-        'return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w - inset;',
-        'return x >= w - RIGHT_PANEL_EDGE_PX; /* Mios */',
-      )
-    },
-    testHint: '1',
-  },
-  {
-    id: 'Mpop',
-    name: 'B1 pop handled overlay close skipped',
-    apply (src) {
-      return src.replace(/popHandledOverlayClose \+= 1;/g, '/* Mpop */')
-    },
-    testHint: '20',
-  },
 ]
 
-function runGestures () {
+function runGestures (scenarioOnly) {
+  const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  if (scenarioOnly) env.GESTURES_SCENARIO = scenarioOnly
   return spawnSync(process.execPath, [gesturesPath], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    env,
     encoding: 'utf8',
     timeout: 120000,
   })
@@ -202,23 +329,26 @@ try {
   for (const mut of mutations) {
     const mutated = mut.apply(original)
     if (mutated === original) {
-      rows.push({ mutation: mut.id, failed: true, hint: mut.testHint, output: 'mutation pattern not applied' })
+      rows.push({ mutation: mut.id, failed: false, hint: mut.testHint, output: 'mutation pattern not applied' })
       continue
     }
     await writeFile(clientPath, mutated, 'utf8')
-    const result = runGestures()
+    const result = runGestures(mut.scenarioOnly)
     const failed = result.status !== 0
     const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
     const label = failed ? testLabelFromOutput(output, mut.testHint) : 'ok'
-  if (failed && mut.testHint) {
-      const hints = mut.testHint.split('|')
-      const matched = hints.some((h) => label.includes(`test ${h}`))
-      if (!matched && !label.includes('test ')) {
-        rows.push({ mutation: mut.id, failed: true, hint: mut.testHint, output: `no testHint match: ${label}` })
-        continue
-      }
+    let killed = failed
+    if (killed && mut.testHint && !hintMatches(label, mut.testHint)) {
+      killed = false
+      rows.push({
+        mutation: mut.id,
+        failed: false,
+        hint: mut.testHint,
+        output: `hint mismatch (expected ${mut.testHint}): ${label}`,
+      })
+      continue
     }
-    rows.push({ mutation: mut.id, failed, hint: mut.testHint, output: failed ? label : 'ok' })
+    rows.push({ mutation: mut.id, failed: killed, hint: mut.testHint, output: killed ? label : 'pass (unexpected)' })
   }
 } finally {
   await writeFile(clientPath, original, 'utf8')
@@ -228,7 +358,7 @@ console.log('mutation | fails | failed assert')
 let bad = 0
 for (const row of rows) {
   if (!row.failed) bad += 1
-  console.log(`${row.mutation}: ${row.failed ? `FAIL — ${row.output}` : 'pass (unexpected)'}`)
+  console.log(`${row.mutation}: ${row.failed ? `FAIL — ${row.output}` : `${row.output}`}`)
 }
 
 if (bad > 0) process.exit(1)

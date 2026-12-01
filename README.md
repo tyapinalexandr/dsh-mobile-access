@@ -384,7 +384,7 @@ saving the bot token or the account list cannot change them.
   — the plugin never calls `layout.openRightbar` or `closeRightbar`. When both
   panels are open, a left swipe closes the left column first (phone and wide). On
   a narrow screen with the right panel open, a right swipe from the session
-  panel’s left 28px closes that panel (the guaranteed close strip).   Pop-up layers (`role="dialog"`
+  panel’s left 28px closes that panel (the guaranteed close strip). Pop-up layers (`role="dialog"`
   with `aria-modal`, menus and model pickers) block list gestures; Back closes
   them first (Escape is tried up to three times on the focused node inside the
   overlay) before the main place changes. Each overlay adds a same-URL

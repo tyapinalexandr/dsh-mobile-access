@@ -1897,6 +1897,7 @@ function test01_panelSwipeAction_tables () {
     [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'right', startX: 10, width: 1200, mode: 'edge' }, 'openL'],
     [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'left', startX: 1180, width: 1200, mode: 'edge' }, 'openR'],
     [{ narrow: false, L: 'shut', R: 'none', session: true }, { direction: 'left', startX: 1170, width: 1200, mode: 'edge', envFacts: iosWide }, 'openR'],
+    [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'left', startX: 1198, width: 1200, mode: 'anywhere', envFacts: iosWide }, null],
     [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'right', startX: 380, width: 390, mode: 'edge', envFacts: iosTab }, null],
     [{ narrow: true, L: 'shut', R: 'open', session: true }, { direction: 'right', startX: 200, width: 390, mode: 'anywhere' }, 'closeR'],
     [{ narrow: false, L: 'open', R: 'open', session: true }, { direction: 'right', startX: 1190, width: 1200, mode: 'anywhere', envFacts: iosWide }, null],
@@ -2011,16 +2012,18 @@ async function test05_trackpad_quiet_coast () {
   log.length = 0
   wheel({ deltaX: 18, deltaY: 0, time: t + 8, target: scroller })
   wheel({ deltaX: 18, deltaY: 0, time: t + 24, target: scroller })
-  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 fed scroller quiet ticks must decay coast so a small same-sign burst cannot open R again')
+  wheel({ deltaX: 32, deltaY: 0, time: t + 40, target: scroller })
+  wheel({ deltaX: 32, deltaY: 0, time: t + 56, target: scroller })
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 K1 feedQuiet fed scroller quiet ticks decay coast so a quiet scroller burst cannot reopen R')
   log.length = 0
   const quietFeedStart = t + 12
   for (let i = 0; i < 32; i += 1) {
     wheel({ deltaX: 2, deltaY: 0, time: quietFeedStart + i * 9, target: scroller })
   }
   const inQuiet = quietFeedStart + 32 * 9
-  wheel({ deltaX: 42, deltaY: 0, time: inQuiet, target: null })
-  wheel({ deltaX: 42, deltaY: 0, time: inQuiet + 14, target: null })
-  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 fed scroller quiet ticks decay coast before a body burst inside quiet would reopen R')
+  wheel({ deltaX: 55, deltaY: 0, time: inQuiet, target: null })
+  wheel({ deltaX: 55, deltaY: 0, time: inQuiet + 14, target: null })
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 K1 fed scroller quiet ticks decay coast before a body burst inside quiet would reopen R')
   wheel({ deltaX: 60, deltaY: 0, time: t, target: scroller })
   wheel({ deltaX: 60, deltaY: 0, time: t + 16, target: scroller })
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5 scroller branch keeps quiet tail from closing R after coast')
@@ -2188,6 +2191,38 @@ if (!SKIP_INLINE) {
   handle.stop()
 }
 {
+  const frame = makeShell({ collapsed: true, drawer: false })
+  let rightOpen = false
+  const log = []
+  const xterm = {
+    classList: { contains: (c) => c === 'xterm' },
+    className: 'xterm',
+    parent: null,
+    closest: () => null,
+  }
+  const host = createHost({ width: 1200, coarse: true, query: (sel) => frame.query(sel) })
+  const ctx = {
+    get (name) {
+      if (name === 'layout') return { toggleSidebar () { log.push('toggle') } }
+      if (name === 'sidebarRight') {
+        return {
+          isExpanded: () => rightOpen,
+          toggleExpanded () { log.push('toggleR'); rightOpen = !rightOpen },
+          mounted: { getSnapshot: () => true, subscribe: () => () => {} },
+        }
+      }
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+      return undefined
+    },
+  }
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
+  host.dispatch('touchstart', touch(200, 80, xterm))
+  host.dispatch('touchmove', touch(280, 82, xterm))
+  assert.deepEqual(log, [], 'test 7 K7 xterm target vetoes horizontal panel swipe')
+  handle.stop()
+}
+{
   const frame = makeShell({ collapsed: true, drawer: true })
   const menu = { getAttribute: (n) => (n === 'data-menu-popup' ? '' : null), parent: null }
   const log = []
@@ -2261,20 +2296,43 @@ async function test13_back_start_and_guide_tab () {
   assert.equal(svc._focusCalls(), 0, 'test 13 closed non-guide tab: focus not called on restore')
   assert.equal(svc._openTabCalls(), 0, 'test 13 closed non-guide tab: openTab not called on restore')
   svc._resetCalls()
-  host.history.replaceState({ ma: 'nav', place: { ...host.history.state.place, rightbar: 'open', rightbarTab: { id: 'guide-id', kind: 'guide' } }, seq: host.history.state.seq }, '', host.history.lastHref)
+  host.history.replaceState({ ma: 'nav', place: { ...host.history.state.place, rightbar: 'open', rightbarTab: { id: 'galactic-wiki', kind: 'guide' } }, seq: host.history.state.seq }, '', host.history.lastHref)
   goBack(host)
   await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
   await settle()
-  assert.equal(svc._focusCalls(), 1, 'test 13 focus(guide-id) called once')
-  assert.equal(svc._openTabCalls(), 1, 'test 13 focus no-op then openTab(guide)')
-  assert.equal(svc.active()?.id, 'guide', 'test 13 openTab(guide) on restore uses guide kind not tab id')
+  assert.equal(svc._focusCalls(), 1, 'test 13 focus(galactic-wiki) called once')
+  assert.equal(svc._openTabCalls(), 1, 'test 13 focus then openTab(guide)')
+  assert.deepEqual(svc._openTabArgs(), ['guide'], 'test 13 openTab(guide) on restore uses guide kind not tab id')
   svc._resetCalls()
-  host.history.replaceState({ ma: 'nav', place: { ...host.history.state.place, rightbar: 'open', rightbarTab: { id: 'g2', kind: 'guide' } }, seq: host.history.state.seq }, '', host.history.lastHref)
+  host.history.replaceState({ ma: 'nav', place: { ...host.history.state.place, rightbar: 'open', rightbarTab: { id: 'guide-next', kind: 'guide' } }, seq: host.history.state.seq }, '', host.history.lastHref)
   goBack(host)
   await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
   await settle()
-  assert.equal(svc._focusCalls(), 1, 'test 13 guide tab calls focus on restore')
-  assert.ok(svc._openTabCalls() >= 1, 'test 13 guide tab uses openTab on restore')
+  assert.equal(svc._focusCalls(), 1, 'test 13 guide-next calls focus on restore')
+  assert.deepEqual(svc._openTabArgs(), ['guide'], 'test 13 guide-next non-magic id still uses openTab(guide)')
+  handle.stop()
+}
+async function test13_start_tab_restore () {
+  const { host, ctx, world } = navigationHost()
+  let clearMainCalls = 0
+  const prior = ctx.get.bind(ctx)
+  ctx.get = (name) => {
+    const v = prior(name)
+    if (name === 'uiWorkspace' && v) {
+      return { ...v, clearMain () { clearMainCalls += 1; v.clearMain() } }
+    }
+    return v
+  }
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  await settle()
+  assert.equal(world.session, 'A', 'test 13 start setup on session A')
+  goBack(host)
+  await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
+  await settle()
+  assert.equal(world.session, null, 'test 13 Start screen returns after Back from A')
+  assert.ok(clearMainCalls >= 1, 'test 13 Start tab restore calls clearMain')
   handle.stop()
 }
 function test17_flag_off_one_at_a_time () {
@@ -2419,6 +2477,7 @@ function navigationHostRight (options = {}) {
   const priorGet = base.ctx.get.bind(base.ctx)
   let focusCalls = 0
   let openTabCalls = 0
+  const openTabArgs = []
   base.ctx.get = (name) => {
     if (name === 'sidebarRight') {
       return {
@@ -2426,16 +2485,22 @@ function navigationHostRight (options = {}) {
         toggleExpanded: () => { rightOpen = !rightOpen; base.log.push('toggleR') },
         focus: (id) => {
           focusCalls += 1
-          if (id === 'guide-id') return
           tabId = id
           base.log.push(['focus', id])
         },
-        openTab: (id) => { openTabCalls += 1; tabId = id; base.log.push(['openTab', id]) },
+        openTab: (id) => {
+          openTabCalls += 1
+          openTabArgs.push(id)
+          tabId = id
+          tabKind = id === 'guide' ? 'guide' : tabKind
+          base.log.push(['openTab', id])
+        },
         active: () => (tabId ? { id: tabId, kind: tabKind } : null),
         mounted: { getSnapshot: () => true, subscribe: (fn) => { fn(); return () => {} } },
         _focusCalls: () => focusCalls,
         _openTabCalls: () => openTabCalls,
-        _resetCalls: () => { focusCalls = 0; openTabCalls = 0 },
+        _openTabArgs: () => openTabArgs.slice(),
+        _resetCalls: () => { focusCalls = 0; openTabCalls = 0; openTabArgs.length = 0 },
       }
     }
     return priorGet(name)
@@ -2785,6 +2850,7 @@ async function test14_session_restore_generations () {
     }
     hostS.dispatch('popstate', { type: 'popstate', state: { ma: 'nav', place: placeRestore, seq: hostS.history.state.seq } })
     await settle()
+    assert.equal(worldS.session, 'A', 'test 14 V3 onPop keeps placeRef in sync before mounted restore')
     assert.equal(subscribeGens, 1, 'test 14 sync mounted store opens one subscription')
     assert.deepEqual(mountStops, [1], 'test 14 sync mounted notify unsubscribes real stop once after subscribe returns')
     handleS.stop()
@@ -2889,6 +2955,24 @@ async function test18_m4_userActivation_false () {
   handle.stop()
 }
 async function test19_overlay_close_go_minus_one_swallow () {
+  {
+    const { host, ctx, world } = navigationHost({ userActivation: { isActive: false } })
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    const orphan = fakeOverlay({}, host.document)
+    const overlays = [orphan]
+    host.document.querySelectorAll = overlayList(overlays)
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    const fwdBefore = host.history.forwardCalls.length
+    goBack(host)
+    host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+    await settle()
+    assert.ok(host.history.forwardCalls.length > fwdBefore, 'test 19 V1 overlay open without stub calls history.forward on Back pop')
+    handle.stop()
+  }
   const { host, ctx, world } = navigationHost()
   let openSessionCalls = []
   const prior = ctx.get.bind(ctx)
@@ -3020,10 +3104,13 @@ async function test22_forward_overlay_and_untrusted () {
   await settle()
   goBack(host)
   await settle()
-  delete host.history.index
+  const backCallsAfterMenuBack = host.history.backCalls.length
+  Object.defineProperty(host.history, 'index', { configurable: true, get () { return undefined } })
   host.history.go(1)
   host.dispatch('popstate', { type: 'popstate', state: host.history.state })
   await settle()
+  assert.ok(host.history.backCalls.length > backCallsAfterMenuBack,
+    'test 22 V2 forward onto overlay stub calls history.back without history.index')
   assert.equal(menu.isConnected, false, 'test 22 forward on overlay stub closes without applying nav place')
   assert.equal(host.history.state.place.session, sessionBefore, 'test 22 forward does not apply nav place')
   assert.equal(menu.isConnected, false, 'test 22 menu is closed after forward handling')
@@ -3424,6 +3511,15 @@ async function test25_overlayLifecycle () {
     await settle()
     goBack(host)
     await settle()
+    let backKeyBlocked = false
+    host.dispatch('keydown', {
+      type: 'keydown',
+      key: 'ArrowLeft',
+      isTrusted: true,
+      preventDefault () { backKeyBlocked = true },
+      stopImmediatePropagation () {},
+    })
+    assert.equal(backKeyBlocked, true, 'test 25 K8 swallow blocks navigation keys during active swallow')
     let blockedPrintable = false
     host.dispatch('keydown', {
       type: 'keydown',
@@ -3431,7 +3527,7 @@ async function test25_overlayLifecycle () {
       isTrusted: true,
       preventDefault () { blockedPrintable = true },
     })
-    assert.equal(blockedPrintable, false, 'test 25 V4 printable keydown not blocked during overlay swallow')
+    assert.equal(blockedPrintable, false, 'test 25 K8a printable keydown not blocked during overlay swallow')
     const beforeSwallow = host.history.pushes
     dialog.disconnect()
     host.document.querySelectorAll = () => []
@@ -3528,9 +3624,10 @@ async function test25_overlayLifecycle () {
       hostLate.history.go(-1)
       assert.equal(hostLate.history.state.seq, expectSeq, 'test 25 late popstate: history.state stays at expectSeq until late popstate')
       clock.advance(1500)
-      const lateNav = { ma: 'nav', place: hostLate.history.state.place, seq: expectSeq - 3 }
+      const lateNav = { ma: 'nav', place: { ...hostLate.history.state.place, session: 'A' }, seq: expectSeq - 3 }
       hostLate.dispatch('popstate', { type: 'popstate', state: lateNav })
       await settle()
+      assert.equal(worldLate.session, 'B', 'test 25 K10 late seq pop is swallowed without applying stale nav place')
       assert.equal(hostLate.history.places().filter((row) => row.ma === 'overlay').length, 1, 'test 25 late popstate: exactly one overlay stub (overlayMarks === 1)')
       assert.equal(hostLate.history.length, 4, 'test 25 late popstate: stack depth [_,A,B,overlay]')
       assert.equal(hostLate.history.pushes, pushesAfterOverlayBack, 'test 25 late popstate: late popstate does not push a duplicate overlay stub')
@@ -3662,6 +3759,7 @@ async function runGestureTests () {
   await test05_trackpad_quiet_coast()
   test17_flag_off_one_at_a_time()
   await test13_back_start_and_guide_tab()
+  await test13_start_tab_restore()
   await test14_session_restore_generations()
   await test16_collapsed_tab_change_no_push()
   await test15_back_overlay_escape_layers()
