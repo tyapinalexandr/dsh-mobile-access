@@ -4600,17 +4600,21 @@ scenario('stale-binding-t', async () => {
 scenario('team-resolve-agent-string', async () => {
   agentTeams.calls = []
   const { world } = settingsContextWorld()
-  const strict = world.controller.resolveAgent.bind(world.controller)
-  world.controller.resolveAgent = async (request) => strict({ sessionId: request })
   world.bot.start()
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  assert.equal(typeof sessionId, 'string')
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
   await world.bot.handle(readUpdate(press('42', '42', toggle.callback_data)))
-  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.match(String(answer?.params?.text ?? ''), /Could not change teamwork|bad-request|gateway/i)
-  assert.equal(agentTeams.calls.length, 0)
+  assert.equal(world.controller.resolveAgentCalls.length, 1)
+  const resolveArg = world.controller.resolveAgentCalls[0]
+  assert.equal(typeof resolveArg, 'string')
+  assert.equal(resolveArg, sessionId)
+  assert.equal(agentTeams.calls.length, 1)
+  assert.deepEqual(agentTeams.calls[0][0], { id: `agent:${sessionId}`, sessionId })
+  assert.equal(agentTeams.calls[0][1], true)
 })
 
 scenario('settings-busy-after-stale-k', async () => {
