@@ -2286,103 +2286,276 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 */
 		function installOverlayBack(ctx, view, hooks) {
 			const doc = view.document;
+			const win = view.window;
 			const root = doc?.documentElement;
-			if (root == null || typeof view.window?.MutationObserver !== "function") {
-				return {
-					tryConsumePop: () => false,
-					stop: () => {},
-				};
-			}
+			const history = view.history;
+			const noop = {
+				tryConsumePop: () => false,
+				isSwallowing: () => false,
+				deferNavPush: () => {},
+				noteSeq: () => {},
+				stop: () => {},
+			};
+			if (root == null || typeof win?.MutationObserver !== "function") return noop;
 			let overlayMarks = 0;
+			let swallow = 0;
+			let swallowStarted = 0;
+			let swallowTimer = null;
+			/** @type {object | null} */
+			let pendingNavPush = null;
+			/** @type {Array<{ seenAt: number, node: object }>} */
+			const pendingOverlays = [];
+			const tracked = new Set();
 			let lastDomCount = 0;
-			let pendingPush = false;
-			const pendingStubs = [];
-			let swallowUntil = 0;
+			let expectSeq = Number(history?.state?.seq ?? 0);
+			let rafPending = 0;
 			let escapePasses = 0;
-			const isSwallowing = () => Date.now() < swallowUntil;
-			const bumpSwallow = () => { swallowUntil = Date.now() + 400; };
-			const dispatchEscape = () => {
-				if (typeof doc.dispatchEvent !== "function") return;
+			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-shortcut-modal"];
+			const domNodes = () => topLevelGestureOverlays(doc);
+			const domCount = () => domNodes().length;
+			const activatedAt = () => Number(hooks.getActivatedAt?.() ?? 0);
+			const mayRecordOverlay = (seenAt) => {
+				if (activationOf(view) === false) return false;
+				return seenAt - activatedAt() <= 1500;
+			};
+			const clearSwallowTimer = () => {
+				if (swallowTimer != null) {
+					clearInterval(swallowTimer);
+					swallowTimer = null;
+				}
+			};
+			const scheduleSwallowDecay = () => {
+				if (swallow <= 0) {
+					clearSwallowTimer();
+					return;
+				}
+				if (swallowTimer != null) return;
+				swallowTimer = setInterval(() => {
+					if (swallow <= 0) {
+						clearSwallowTimer();
+						flushAfterSwallow();
+						return;
+					}
+					if (Date.now() - swallowStarted >= 5000) {
+						swallow = 0;
+						clearSwallowTimer();
+						flushAfterSwallow();
+						return;
+					}
+					swallow -= 1;
+					if (swallow <= 0) {
+						clearSwallowTimer();
+						flushAfterSwallow();
+					}
+				}, 1000);
+			};
+			const bumpSwallow = (by = 1) => {
+				swallow += by;
+				if (swallowStarted === 0) swallowStarted = Date.now();
+				scheduleSwallowDecay();
+			};
+			const isSwallowing = () => swallow > 0;
+			const pushStub = (seenAt, depth) => {
+				hooks.pushOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
+				overlayMarks += 1;
+			};
+			const flushAfterSwallow = () => {
+				swallowStarted = 0;
+				if (hooks.restoring?.() === true) return;
+				if (pendingNavPush != null) {
+					const next = pendingNavPush;
+					pendingNavPush = null;
+					hooks.pushNav?.(next);
+				}
+				const queue = pendingOverlays.slice();
+				pendingOverlays.length = 0;
+				for (const item of queue) {
+					if (!item.node?.isConnected) continue;
+					if (!tracked.has(item.node)) tracked.add(item.node);
+					pushStub(item.seenAt, overlayMarks + 1);
+				}
+			};
+			const queueOverlayOpen = (node, seenAt) => {
+				if (tracked.has(node)) return;
+				if (!mayRecordOverlay(seenAt)) return;
+				tracked.add(node);
+				if (isSwallowing() || hooks.restoring?.() === true) {
+					pendingOverlays.push({ seenAt, node });
+					return;
+				}
+				pushStub(seenAt, overlayMarks + 1);
+			};
+			const onOverlayClosed = (closed) => {
+				const k = Math.max(1, Number(closed) || 1);
+				setTimeout(() => {
+					if (hooks.restoring?.() === true) return;
+					const nowPlace = hooks.readPlace?.();
+					const stubPlace = hooks.placeRef?.current;
+					if (nowPlace != null && stubPlace != null && typeof hooks.samePlace === "function"
+						&& !hooks.samePlace(stubPlace, nowPlace)) {
+						hooks.replaceTopNav?.(nowPlace);
+						overlayMarks = Math.max(0, overlayMarks - k);
+						return;
+					}
+					bumpSwallow(k);
+					if (typeof history?.go === "function") {
+						try {
+							history.go(-k);
+						} catch {
+							// The host may not implement go.
+						}
+					}
+					overlayMarks = Math.max(0, overlayMarks - k);
+				}, 0);
+			};
+			const closeOverlayEscape = () => {
+				const nodes = domNodes();
+				const top = nodes.length > 0 ? nodes[nodes.length - 1] : null;
+				let target = doc?.activeElement ?? null;
+				if (top != null && target != null) {
+					let inside = false;
+					for (let node = target; node != null; node = parentOf(node)) {
+						if (node === top) {
+							inside = true;
+							break;
+						}
+					}
+					if (!inside) target = top;
+				} else if (top != null) {
+					target = top;
+				}
 				const ViewEvent = doc.defaultView?.KeyboardEvent ?? globalThis.KeyboardEvent;
-				const limit = Math.min(3, Math.max(1, overlayMarks));
-				for (let i = 0; i < limit; i += 1) {
+				for (let i = 0; i < 3; i += 1) {
 					const event = typeof ViewEvent === "function"
 						? new ViewEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
 						: { type: "keydown", key: "Escape", isTrusted: false, bubbles: true };
-					doc.dispatchEvent(event);
+					if (target != null && typeof target.dispatchEvent === "function") target.dispatchEvent(event);
+					else if (typeof doc.dispatchEvent === "function") doc.dispatchEvent(event);
 					escapePasses += 1;
 				}
-				bumpSwallow();
-			};
-			const domCount = () => countGestureOverlays(doc);
-			const flushPending = () => {
-				if (pendingPush) {
-					if (!(isSwallowing() || hooks.restoring())) {
-						hooks.pushOverlay();
-						overlayMarks += 1;
-						pendingPush = false;
-					}
-					return;
-				}
-				if (isSwallowing() || hooks.restoring()) return;
-				while (pendingStubs.length > 0) {
-					hooks.pushOverlay();
-					overlayMarks += 1;
-					pendingStubs.shift();
+				if (typeof win.requestAnimationFrame === "function") {
+					win.requestAnimationFrame(() => {
+						const after = domCount();
+						if (after < lastDomCount) onOverlayClosed(lastDomCount - after);
+						lastDomCount = after;
+					});
 				}
 			};
-			const syncOverlays = () => {
-				const count = domCount();
+			const reconcile = () => {
+				const nodes = domNodes();
+				const count = nodes.length;
+				const seenAt = Date.now();
 				if (count > lastDomCount) {
-					if (isSwallowing() || hooks.restoring()) pendingStubs.push("stub");
-					else {
-						hooks.pushOverlay();
-						overlayMarks += 1;
+					for (const node of nodes) queueOverlayOpen(node, seenAt);
+				} else if (count < lastDomCount) {
+					for (const node of [...tracked]) {
+						if (!node.isConnected) tracked.delete(node);
 					}
-				} else if (count < lastDomCount && overlayMarks > 0) {
-					overlayMarks = Math.max(0, overlayMarks - (lastDomCount - count));
+					onOverlayClosed(lastDomCount - count);
 				}
 				lastDomCount = count;
-				flushPending();
 			};
-			const observer = new view.window.MutationObserver(() => syncOverlays());
+			const scheduleReconcile = () => {
+				if (typeof win.requestAnimationFrame !== "function") {
+					reconcile();
+					return;
+				}
+				if (rafPending) return;
+				rafPending = 1;
+				win.requestAnimationFrame(() => {
+					rafPending = 0;
+					reconcile();
+				});
+			};
+			const observer = new win.MutationObserver((records) => {
+				let relevant = records.length === 0;
+				for (const record of records) {
+					if (record.type === "childList") {
+						relevant = true;
+						break;
+					}
+					if (record.type === "attributes" && OVERLAY_ATTRS.includes(record.attributeName)) {
+						relevant = true;
+						break;
+					}
+				}
+				if (relevant) scheduleReconcile();
+			});
 			try {
-				observer.observe(root, { childList: true, subtree: true });
+				observer.observe(root, {
+					childList: true,
+					subtree: true,
+					attributes: true,
+					attributeFilter: OVERLAY_ATTRS,
+				});
 			} catch {
-				return { tryConsumePop: () => false, stop: () => {} };
+				return noop;
 			}
-			syncOverlays();
+			scheduleReconcile();
 			const capture = { capture: true, passive: false };
-			const swallow = (event) => {
+			const swallowKeys = (event) => {
 				if (!isSwallowing()) return;
 				if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
 				if (typeof event.preventDefault === "function") event.preventDefault();
 			};
-			const stopKeys = listen(view.window, "keydown", swallow, capture);
-			const tryConsumePop = (arrived) => {
-				const open = overlayMarks > 0 || domCount() > 0;
-				if (arrived?.ma === "overlay" || open) {
-					dispatchEscape();
-					if (arrived?.ma === "overlay" && overlayMarks > 0) overlayMarks -= 1;
+			const stopKeys = listen(win, "keydown", swallowKeys, capture);
+			let latePopTimer = null;
+			const tryConsumePop = (arrived, meta) => {
+				if (swallow > 0) {
+					if (arrived?.place != null) {
+						hooks.setPlace?.(arrived.place);
+						hooks.placeRef.current = arrived.place;
+					}
+					flushAfterSwallow();
 					return true;
+				}
+				const forward = meta?.forward === true;
+				const hasOpenOverlay = domCount() > 0 || overlayMarks > 0;
+				if (arrived?.ma === "overlay") {
+					if (forward) {
+						bumpSwallow(1);
+						try {
+							history?.back?.();
+						} catch {
+							// ignore
+						}
+						return true;
+					}
+					if (overlayMarks > 0) overlayMarks -= 1;
+					closeOverlayEscape();
+					return true;
+				}
+				if (!forward && hasOpenOverlay) {
+					if (overlayMarks > 0) overlayMarks -= 1;
+					closeOverlayEscape();
+					bumpSwallow(1);
+					return true;
+				}
+				if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
+					if (latePopTimer != null) clearTimeout(latePopTimer);
+					latePopTimer = setTimeout(() => {
+						if (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);
+						latePopTimer = null;
+					}, 0);
 				}
 				return false;
 			};
-			const tick = () => {
-				if (isSwallowing()) return;
-				flushPending();
-			};
-			const swallowTimer = setInterval(tick, 50);
 			return {
 				tryConsumePop,
+				isSwallowing,
+				deferNavPush: (place) => { pendingNavPush = place; },
+				noteSeq: (seq) => { expectSeq = Number(seq) || expectSeq; },
 				overlayMarks: () => overlayMarks,
 				escapePasses: () => escapePasses,
 				stop: () => {
 					observer.disconnect();
 					stopKeys();
-					clearInterval(swallowTimer);
+					clearSwallowTimer();
+					if (latePopTimer != null) clearTimeout(latePopTimer);
 					overlayMarks = 0;
-					pendingStubs.length = 0;
+					swallow = 0;
+					pendingOverlays.length = 0;
+					tracked.clear();
 				},
 			};
 		}
@@ -2522,14 +2695,29 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return x >= inset && x < inset + RIGHT_PANEL_EDGE_PX;
 		}
 
+		/** @param {object | null | undefined} node */
+		function isNestedGestureOverlay(node) {
+			for (let current = parentOf(node); current != null; current = parentOf(current)) {
+				if (isGestureOverlayNode(current)) return true;
+			}
+			return false;
+		}
+
+		/** Top-level overlays only (§5.1 О5 — not nested under another overlay). */
+		function topLevelGestureOverlays(doc) {
+			if (doc == null || typeof doc.querySelectorAll !== "function") return [];
+			const found = [];
+			for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
+				if (!isGestureOverlayNode(node)) continue;
+				if (isNestedGestureOverlay(node)) continue;
+				found.push(node);
+			}
+			return found;
+		}
+
 		/** @param {Document | object | null | undefined} doc */
 		function countGestureOverlays(doc) {
-			if (doc == null || typeof doc.querySelectorAll !== "function") return 0;
-			let count = 0;
-			for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
-				if (isGestureOverlayNode(node)) count += 1;
-			}
-			return count;
+			return topLevelGestureOverlays(doc).length;
 		}
 
 		/**
@@ -3020,27 +3208,44 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			sidebarPollTimer = setInterval(pollSidebar, SIDEBAR_POLL_MS);
 			const placeRef = { current: place };
 			let histSeq = Number(history?.state?.seq ?? 0);
-			const remember = (next, method, ma = "nav") => {
+			let historyIndex = Number(history?.index ?? 0);
+			const remember = (next, method, ma = "nav", extra = {}) => {
 				const fn = history?.[method];
 				if (typeof fn !== "function") return;
 				histSeq += 1;
 				const payloadPlace = ma === "nav" ? next : placeRef.current;
+				const payload = { ma, place: payloadPlace, seq: histSeq };
+				if (ma === "overlay") payload.depth = extra.depth ?? 1;
 				try {
-					fn.call(history, { ma, place: payloadPlace, seq: histSeq }, "", view.location?.href ?? "");
+					fn.call(history, payload, "", view.location?.href ?? "");
 					if (ma === "nav") {
 						place = next;
 						placeRef.current = next;
 					}
+					overlayBack.noteSeq(histSeq);
+					if (typeof history?.index === "number") historyIndex = history.index;
 				} catch {
 					// The browser refused the entry. The screen stays, and the
 					// next Back is the browser's.
 				}
 			};
-			const pushOverlay = () => remember(placeRef.current, "pushState", "overlay");
+			const pushNavIfAllowed = (next, method = "pushState") => {
+				if (overlayBack.isSwallowing()) {
+					overlayBack.deferNavPush(next);
+					return;
+				}
+				remember(next, method);
+			};
 			const overlayBack = installOverlayBack(ctx, view, {
 				placeRef,
-				pushOverlay,
 				restoring: () => restoring,
+				getActivatedAt: () => activatedAt,
+				readPlace: () => readNavigationPlace(ctx, view),
+				samePlace: sameNavigationPlace,
+				setPlace: (next) => { place = next; placeRef.current = next; },
+				pushNav: (next) => remember(next, "pushState"),
+				pushOverlayStub: (depth) => remember(placeRef.current, "pushState", "overlay", { depth }),
+				replaceTopNav: (next) => remember(next, "replaceState"),
 			});
 			const stored = history?.state;
 			if (!(stored?.ma === "nav" && sameNavigationPlace(stored.place, place))) remember(place, "replaceState");
@@ -3051,7 +3256,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				activatedAt = Date.now();
 				const next = readNavigationPlace(ctx, view);
 				if (sameNavigationPlace(next, place)) return;
-				remember(next, "pushState");
+				pushNavIfAllowed(next);
 			};
 			const note = (event) => {
 				if (event?.isTrusted !== true) return;
@@ -3065,7 +3270,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (!(Date.now() - activatedAt <= 1500)) return;
 				const next = readNavigationPlace(ctx, view);
 				if (sameNavigationPlace(next, place)) return;
-				remember(next, "pushState");
+				pushNavIfAllowed(next);
 			};
 			let disposed = false;
 			const timers = [];
@@ -3082,7 +3287,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (!(Date.now() - activatedAt <= 1500)) return;
 					const next = readNavigationPlace(ctx, view);
 					if (sameNavigationPlace(next, place)) return;
-					remember(next, "pushState");
+					pushNavIfAllowed(next);
 				};
 				// The shell's own click applies at once in tests. React paints
 				// data-sidebar-collapsed and aria-current after this handler:
@@ -3094,7 +3299,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			onUserGesture = onGesture;
 			const onPop = (event) => {
 				const arrived = event?.state ?? history?.state;
-				if (overlayBack.tryConsumePop(arrived)) return;
+				const indexNow = Number(history?.index ?? historyIndex);
+				const forward = indexNow > historyIndex;
+				historyIndex = indexNow;
+				if (overlayBack.tryConsumePop(arrived, { forward })) return;
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
 				const gen = restoreGen + 1;
 				restoreGen = gen;
@@ -3131,7 +3339,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (!(Date.now() - activatedAt <= 1500)) return;
 					const next = readNavigationPlace(ctx, view);
 					if (sameNavigationPlace(next, place)) return;
-					remember(next, "pushState");
+					pushNavIfAllowed(next);
 				};
 				queueMicrotask(read);
 				timers.push(setTimeout(read, 0));
