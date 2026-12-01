@@ -1,0 +1,252 @@
+{
+  "mainRef": "f90aaa7440865c415faee7ad02b4520b2cc620c0",
+  "planScenariosExpected": 32,
+  "planScenariosRegistered": 32,
+  "planScenarioNamesMissingFromTests": [],
+  "mainModules": "f90aaa74 bot.js (+stub exports) and bot-runtime.js",
+  "mainPlan": {
+    "passed": 6,
+    "failed": 26,
+    "passedNames": [
+      "status-running",
+      "context-hidden",
+      "preset-hidden",
+      "team-hidden",
+      "stale-binding",
+      "denied"
+    ],
+    "failedNames": [
+      "status-fields",
+      "status-unknown",
+      "preset-null",
+      "commands",
+      "strings-en",
+      "context-redraw",
+      "context-write",
+      "context-warn",
+      "context-default-label",
+      "context-model-changed",
+      "context-cache-reset",
+      "fast-line",
+      "preset-blank-registry",
+      "preset-blank-cwd",
+      "preset-started",
+      "preset-explicit",
+      "preset-errors",
+      "preset-raced",
+      "preset-not-applied",
+      "preset-conflict",
+      "preset-no-place",
+      "team-toggle",
+      "team-resolve-error",
+      "kind-check",
+      "double-tap",
+      "callbacks-fit"
+    ],
+    "summary": "    at file:///agent/repos/dsh-mobile-access/test/.bot-plan-main.mjs:4338:11",
+    "exitCode": 1
+  },
+  "branchPlan": {
+    "passed": 32,
+    "failed": 0,
+    "passedNames": [
+      "status-fields",
+      "status-running",
+      "status-unknown",
+      "preset-null",
+      "commands",
+      "strings-en",
+      "context-redraw",
+      "context-write",
+      "context-warn",
+      "context-default-label",
+      "context-model-changed",
+      "context-hidden",
+      "context-cache-reset",
+      "fast-line",
+      "preset-blank-registry",
+      "preset-blank-cwd",
+      "preset-started",
+      "preset-explicit",
+      "preset-errors",
+      "preset-raced",
+      "preset-not-applied",
+      "preset-hidden",
+      "preset-conflict",
+      "preset-no-place",
+      "team-toggle",
+      "team-resolve-error",
+      "team-hidden",
+      "kind-check",
+      "double-tap",
+      "stale-binding",
+      "denied",
+      "callbacks-fit"
+    ],
+    "failedNames": [],
+    "summary": "bot: 32/32 scenarios passed",
+    "exitCode": 0
+  },
+  "table": [
+    {
+      "scenario": "status-fields",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "status-running",
+      "main": "pass",
+      "branch": "pass"
+    },
+    {
+      "scenario": "status-unknown",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-null",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "commands",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "strings-en",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "context-redraw",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "context-write",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "context-warn",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "context-default-label",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "context-model-changed",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "context-hidden",
+      "main": "pass",
+      "branch": "pass"
+    },
+    {
+      "scenario": "context-cache-reset",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "fast-line",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-blank-registry",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-blank-cwd",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-started",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-explicit",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-errors",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-raced",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-not-applied",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-hidden",
+      "main": "pass",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-conflict",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "preset-no-place",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "team-toggle",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "team-resolve-error",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "team-hidden",
+      "main": "pass",
+      "branch": "pass"
+    },
+    {
+      "scenario": "kind-check",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "double-tap",
+      "main": "fail",
+      "branch": "pass"
+    },
+    {
+      "scenario": "stale-binding",
+      "main": "pass",
+      "branch": "pass"
+    },
+    {
+      "scenario": "denied",
+      "main": "pass",
+      "branch": "pass"
+    },
+    {
+      "scenario": "callbacks-fit",
+      "main": "fail",
+      "branch": "pass"
+    }
+  ]
+}

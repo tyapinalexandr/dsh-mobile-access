@@ -4324,8 +4324,16 @@ scenario('renderWorkspaceList uses shortPath when title is missing', () => {
   assert.equal(workspaceLabel(entry, HOME), `~/bare`)
 })
 
+const planOnly = process.env.PLAN_ONLY === '1'
+const planNames = planOnly
+  ? new Set(String(process.env.PLAN_NAMES ?? '').split(',').filter((name) => name !== ''))
+  : null
+
 let failed = 0
+let ran = 0
 for (const { name, run } of scenarios) {
+  if (planNames !== null && !planNames.has(name)) continue
+  ran += 1
   try {
     await run()
     console.log(`ok   ${name}`)
@@ -4335,5 +4343,6 @@ for (const { name, run } of scenarios) {
   }
 }
 
-console.log(`bot: ${String(scenarios.length - failed)}/${String(scenarios.length)} scenarios passed`)
+const total = planNames === null ? scenarios.length : ran
+console.log(`bot: ${String(total - failed)}/${String(total)} scenarios passed`)
 process.exit(failed === 0 ? 0 : 1)

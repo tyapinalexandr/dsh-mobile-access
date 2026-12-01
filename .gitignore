@@ -2,3 +2,8 @@ node_modules/
 *.log
 .env
 .DS_Store
+bot.main-snapshot.js
+bot-runtime.main-snapshot.js
+.compare-main-bot.js
+.compare-main-bot-runtime.js
+test/.bot-plan-*.mjs
