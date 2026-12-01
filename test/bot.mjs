@@ -23,6 +23,7 @@ import {
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { PLAN_3_4_EN, PLAN_3_4_RU } from './plan-3-4-strings.mjs'
 import { readUpdate } from '../webhook.js'
+import { cordisLikeBotContext } from './cordis-like-ctx.mjs'
 
 // Deliberately synthetic: every Bot API call in this file goes to a stub, and a
 // realistic literal in a public repository is the kind of string scanners lift.
@@ -247,7 +248,7 @@ function makeWorld (options = {}) {
       records.delete(key)
     },
   }
-  const ctx = {
+  const ctx = cordisLikeBotContext({
     credentials,
     sessionController: controller,
     fileUploads: uploadService,
@@ -262,7 +263,7 @@ function makeWorld (options = {}) {
     // which is how a Host without the service behaves: the header then prints the
     // unknown word rather than inventing a value.
     get (name) { return services[name] },
-  }
+  })
   // The archive is the Workspace registry's set, so the fake Host keeps one and
   // hands it in the way the mount point does. `undefined` models a Host whose
   // registry cannot answer at all, and then no list may be drawn: an archived

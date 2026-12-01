@@ -14,6 +14,7 @@ const bot = fileURLToPath(new URL('./bot.mjs', import.meta.url))
 const client = fileURLToPath(new URL('./client.mjs', import.meta.url))
 const gestures = fileURLToPath(new URL('./gestures.mjs', import.meta.url))
 const push = fileURLToPath(new URL('./push.mjs', import.meta.url))
+const webhookChatType = fileURLToPath(new URL('./webhook-callback-chat-type.mjs', import.meta.url))
 
 /** One sign-in configuration per run; `null` leaves the variable unset, which is
  * the factory state a fresh install has. */
@@ -50,5 +51,6 @@ run('bot runtime', bot, {})
 run('settings card', client, {})
 run('gestures', gestures, {})
 run('push', push, {})
+run('webhook callback chatType', webhookChatType, {})
 
 process.exit(failed === 0 ? 0 : 1)

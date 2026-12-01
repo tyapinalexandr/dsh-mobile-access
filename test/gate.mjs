@@ -22,6 +22,7 @@ import assert from 'node:assert/strict'
 import childProcess from 'node:child_process'
 import { createDecipheriv, createECDH, createHmac, hkdfSync } from 'node:crypto'
 import { encodeToken, deriveKey, cookieNameFor, encodeSecret, headerValue } from '../access.js'
+import { cordisLikeInjectContext } from './cordis-like-ctx.mjs'
 
 // Installed before `index.js` is imported. The publication reads `execFile`
 // from this export at call time, so a missed injection cannot spawn the binary
@@ -2155,24 +2156,6 @@ async function pickerScenarios () {
   savedRefs.delete(REF)
 }
 
-// Cordis inject contexts are strict: an undeclared property read throws before
-// any handler runs. Plain objects in earlier gate blocks hid that behaviour.
-function cordisLikeInjectContext (shape) {
-  return new Proxy(shape, {
-    get (target, prop, receiver) {
-      if (typeof prop === 'symbol') return Reflect.get(target, prop, receiver)
-      if (Object.prototype.hasOwnProperty.call(target, prop)) return Reflect.get(target, prop, receiver)
-      throw new Error(`cannot get property "${String(prop)}" without inject`)
-    },
-    set (target, prop, value, receiver) {
-      if (typeof prop === 'symbol' || Object.prototype.hasOwnProperty.call(target, prop)) {
-        return Reflect.set(target, prop, value, receiver)
-      }
-      throw new Error(`cannot set property "${String(prop)}" without provide`)
-    },
-  })
-}
-
 // 16. The seam between the receiver and the bot behind it.
 //
 // Section 14 proved that a delivery is admitted, acknowledged and dropped while
@@ -2244,6 +2227,7 @@ function cordisLikeInjectContext (shape) {
     },
     userQuestions: { async answer () { return true } },
     logger: ctx.logger,
+    get (name) { return optionalServices.get(name) },
     on: () => () => {},
     // The bot is started from inside this effect, which is the point of the
     // injection: the disposer it returns is what unmounts the seam.
@@ -2319,24 +2303,29 @@ function cordisLikeInjectContext (shape) {
     assert.equal(published[1].body.language_code, 'ru')
     assert.equal(published[0].body.commands.length > 0, true, 'and it is not empty')
 
-    // Production must not read undeclared inject fields; /status and /settings must
-    // reach the bot with a Cordis-strict injected context.
+    // Cordis-strict inject ctx: /status and /settings must answer with real content,
+    // not silence and not the generic webhook failure line.
+    const unboundStatus = 'Чат пока не выбран'
     outbound.length = 0
     await deliver(message('/status'))
     await settle()
+    assert.ok(sentTexts().length > 0, '/status must send a message under strict inject ctx')
     assert.doesNotMatch(
       sentTexts().join('\n'),
       /Could not handle that|Не удалось обработать/,
       '/status is not answered with the generic handle-failure line',
     )
+    assert.match(sentTexts().at(-1), new RegExp(unboundStatus), '/status tells the owner to pick or start a chat')
     outbound.length = 0
     await deliver(message('/settings'))
     await settle()
+    assert.ok(sentTexts().length > 0, '/settings must send a message under strict inject ctx')
     assert.doesNotMatch(
       sentTexts().join('\n'),
       /Could not handle that|Не удалось обработать/,
       '/settings is not answered with the generic handle-failure line',
     )
+    assert.match(sentTexts().at(-1), new RegExp(unboundStatus), '/settings tells the owner to pick or start a chat')
     outbound.length = 0
 
     // `/new` from the allowed owner reaches the Session controller, binds the
@@ -2354,6 +2343,23 @@ function cordisLikeInjectContext (shape) {
       { '42': 'session-1' },
       'the binding is remembered for the next delivery',
     )
+
+    outbound.length = 0
+    await deliver(message('/status'))
+    await settle()
+    assert.ok(sentTexts().length > 0, '/status after /new must not stay silent under strict inject ctx')
+    assert.match(sentTexts().at(-1), /Alpha/, 'bound /status names the session')
+    assert.doesNotMatch(sentTexts().at(-1), new RegExp(unboundStatus), 'bound /status is not the unbound refusal')
+    outbound.length = 0
+    await deliver(message('/settings'))
+    await settle()
+    assert.ok(sentTexts().length > 0, '/settings after /new must not stay silent under strict inject ctx')
+    assert.match(
+      sentTexts().at(-1),
+      /Сервисы ещё загружаются|Services are still loading/i,
+      'bound /settings answers while optional Host services are absent',
+    )
+    outbound.length = 0
 
     // A plain message is a turn in the bound Session, with the text as its part.
     outbound.length = 0
@@ -2500,7 +2506,8 @@ function cordisLikeInjectContext (shape) {
     }
 
     // Unmounting clears the seam before it stops the bot: a delivery that arrives
-    // afterwards is queued and the sender is told to wait.
+    // while the runtime is torn down is acknowledged; an allowlisted private sender
+    // is told to wait (nothing is queued for later replay).
     assert.equal(typeof disposeBot, 'function', 'the runtime hands back a disposer')
     disposeBot()
     outbound.length = 0
@@ -2520,6 +2527,31 @@ function cordisLikeInjectContext (shape) {
       sentTexts().some((line) => /still loading|ещё загружается|Could not handle|Не удалось обработать/.test(line)),
       false,
       'premount brief replies stay silent in group chats',
+    )
+    assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
+
+    const briefUserText = (call) => {
+      const text = String(call.body?.text ?? '')
+      return /still loading|ещё загружается|Could not handle|Не удалось обработать/.test(text)
+    }
+    outbound.length = 0
+    warnings.length = 0
+    await deliver({
+      update_id: (counter += 1),
+      callback_query: {
+        id: 'cb-premount-group',
+        data: 'k:0',
+        from: from(CHAT, 'ru'),
+        message: { message_id: counter, chat: { id: -100500, type: 'group' } },
+      },
+    })
+    await settle()
+    assert.equal(
+      outbound.some((call) => (
+        (call.method === 'sendMessage' || call.method === 'answerCallbackQuery') && briefUserText(call)
+      )),
+      false,
+      'premount brief callback replies stay silent in group chats (webhook.js:166 chatType)',
     )
     assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
 
