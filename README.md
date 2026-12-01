@@ -378,8 +378,9 @@ saving the bot token or the account list cannot change them.
   system’s Forward. On a wide window the same swipe opens and closes the
   sidebar. The frame carries `data-sidebar-collapsed` only while that column is
   shut; an open column is the frame around `data-rightbar-col`. The shell has no
-  `data-sidebar` attribute. With a chat on screen, a right swipe that starts in
-  the rightmost 28px opens the session panel through `sidebarRight.toggleExpanded()`
+  `data-sidebar` attribute. With a chat on screen, a left swipe that starts in
+  the rightmost 28px (outside the system Forward band on iPhone Safari) opens the
+  session panel through `sidebarRight.toggleExpanded()`
   — the plugin never calls `layout.openRightbar` or `closeRightbar`. When both
   panels are open, a left swipe closes the left column first (phone and wide). On
   a narrow screen with the right panel open, a right swipe from the session

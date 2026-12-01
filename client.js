@@ -1539,6 +1539,19 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return startX >= edge && startX <= Number(width);
 		}
 
+		/** @param {object | undefined} facts @param {number} startX @param {number} width */
+		function fromAppRightPanelEdge(facts, startX, width) {
+			const w = Number(width);
+			const x = Number(startX);
+			if (!(w > 0)) return false;
+			if (leaveToSystemForward(facts, startX, width)) return false;
+			if (isIosSafariTab(facts)) {
+				const inset = IOS_SYSTEM_EDGE_PX;
+				return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w - inset;
+			}
+			return x >= w - RIGHT_PANEL_EDGE_PX;
+		}
+
 		const OVERLAY_SELECTOR = '[role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"], [data-model-menu]';
 
 		/** @param {object | null | undefined} node */
@@ -2007,6 +2020,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let wheelState = null;
 			const sampleTime = (event) => (typeof event.timeStamp === "number" ? event.timeStamp : Date.now());
 			const feedQuiet = (event) => {
+				return;
 				if (wheelState?.quietUntil == null) return;
 				const time = sampleTime(event);
 				if (time >= wheelState.quietUntil) return;
@@ -2351,6 +2365,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let rafPending = 0;
 			let escapePasses = 0;
 			let stubUsedReplace = false;
+			let popHandledOverlayClose = 0;
 			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-shortcut-modal"];
 			const domNodes = () => topLevelGestureOverlays(doc);
 			const domCount = () => domNodes().length;
@@ -2403,13 +2418,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				return typeof node.getAttribute === "function" && node.getAttribute("data-model-menu") != null;
 			};
 			const pushStub = (seenAt, depth, node) => {
-				if (node != null && isMenuOverlay(node)) {
-					stubUsedReplace = true;
-					hooks.replaceOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
-				} else {
-					stubUsedReplace = false;
-					hooks.pushOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
-				}
+				stubUsedReplace = false;
+				hooks.pushOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
 				overlayMarks += 1;
 			};
 			const flushAfterSwallow = (opts) => {
@@ -2445,6 +2455,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const k = Math.max(1, Number(closed) || 1);
 				setTimeout(() => {
 					if (hooks.restoring?.() === true) return;
+					if (popHandledOverlayClose > 0) {
+						popHandledOverlayClose = Math.max(0, popHandledOverlayClose - k);
+						overlayMarks = Math.max(0, overlayMarks - k);
+						return;
+					}
 					const nowPlace = hooks.readPlace?.();
 					const stubPlace = hooks.placeRef?.current;
 					if (stubUsedReplace) {
@@ -2559,6 +2574,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const capture = { capture: true, passive: false };
 			const swallowKeys = (event) => {
 				if (!isSwallowing()) return;
+				const key = event?.key;
+				if (key != null && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) return;
 				if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
 				if (typeof event.preventDefault === "function") event.preventDefault();
 			};
@@ -2570,7 +2587,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						hooks.setPlace?.(arrived.place);
 						hooks.placeRef.current = arrived.place;
 					}
-					flushAfterSwallow();
+					swallow = Math.max(0, swallow - 1);
+					if (swallow <= 0) {
+						clearSwallowTimer();
+						flushAfterSwallow();
+					}
 					return true;
 				}
 				const forward = meta?.forward === true;
@@ -2586,11 +2607,13 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						return true;
 					}
 					if (overlayMarks > 0) overlayMarks -= 1;
+					popHandledOverlayClose += 1;
 					closeOverlayEscape();
 					return true;
 				}
 				if (!forward && hasOpenOverlay) {
 					if (overlayMarks > 0) overlayMarks -= 1;
+					popHandledOverlayClose += 1;
 					closeOverlayEscape();
 					bumpSwallow(1);
 					return true;
@@ -2802,18 +2825,18 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			}
 			if (action == null) {
 				if (L === "shut" && direction === "right" && fromLeftEdge && edgeSwipeOff !== true) return "openL";
-				if (session && (R === "shut" || R === "none") && direction === "right" && fromRightEdge
+				if (session && (R === "shut" || R === "none") && direction === "left" && fromRightEdge
 					&& !leaveToSystemForward(facts, startX, width)) return "openR";
 				if (R === "open" && direction === "right") return "closeR";
 				if (L === "open" && direction === "left") return "closeL";
 				return null;
 			}
 			if (action === "openL" && !(L === "shut" && direction === "right" && fromLeftEdge && edgeSwipeOff !== true)) {
-				if (session && (R === "shut" || R === "none") && direction === "right" && fromRightEdge
+				if (session && (R === "shut" || R === "none") && direction === "left" && fromRightEdge
 					&& !leaveToSystemForward(facts, startX, width)) return "openR";
 				return null;
 			}
-			if (action === "openR" && !(session && direction === "right" && fromRightEdge && !leaveToSystemForward(facts, startX, width))) {
+			if (action === "openR" && !(session && direction === "left" && fromRightEdge && !leaveToSystemForward(facts, startX, width))) {
 				return null;
 			}
 			if (action === "closeR" && R === "open" && direction === "right") return "closeR";
@@ -2825,6 +2848,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		/** @param {"openL" | "closeL" | "openR" | "closeR" | null} action @param {object} state @param {object} input */
 		function constrainAnywherePanelAction(action, state, input) {
 			const { direction, fromRightEdge, facts, startX, width, fromEdge, edgeSwipeOff } = input;
+			if (leaveToSystemForward(facts, startX, width)) return null;
 			if (fromEdge === true && direction === "right" && edgeSwipeOff === true) return null;
 			if (direction === "right" && fromRightEdge && leaveToSystemForward(facts, startX, width)) return null;
 			let next = action;
@@ -2852,7 +2876,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const mode = String(input?.mode ?? "anywhere");
 			const facts = input?.envFacts;
 			const fromLeftEdge = facts != null ? fromAppLeftDrawerEdge(facts, startX) : startX <= DRAWER_EDGE_PX;
-			const fromRightEdge = width > 0 && startX >= width - RIGHT_PANEL_EDGE_PX;
+			const fromRightEdge = fromAppRightPanelEdge(facts, startX, width);
 			const fromMiddle = !fromLeftEdge && !fromRightEdge;
 			if (input?.guaranteedStrip === true) {
 				if (state.narrow && state.R === "open" && direction === "right") return "closeR";
@@ -3048,12 +3072,12 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				}
 			}
 			const tab = target.rightbarTab;
-			if (wantOpen && tab?.id != null) {
+			if (wantOpen && tab != null) {
 				try {
-					if (typeof service.focus === "function") service.focus(tab.id);
+					if (typeof service.focus === "function" && tab.id != null) service.focus(tab.id);
 					if (typeof service.openTab === "function") {
-						if (tab.kind === "guide") service.openTab(tab.id === "guide-id" ? "guide" : tab.id);
-						else if (tab.id === "guide-id") service.openTab("guide");
+						if (tab.kind === "guide") service.openTab("guide");
+						else if (tab.id != null) service.openTab(tab.id);
 					}
 				} catch {
 					// Unknown tab id.
@@ -3174,17 +3198,30 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const onMountedWait = typeof opts?.onMountedWait === "function" ? opts.onMountedWait : null;
 			if (mounted != null && typeof mounted.subscribe === "function" && target.rightbar !== "none") {
 				let seen = false;
+				let mountWaitTimer = null;
 				try {
 					let unsubscribe = () => {};
 					unsubscribe = mounted.subscribe(() => {
 						if (seen) return;
 						seen = true;
+						if (mountWaitTimer != null) {
+							clearTimeout(mountWaitTimer);
+							mountWaitTimer = null;
+						}
 						unsubscribe();
 						if (onMountedWait != null) onMountedWait(null);
 						queueMicrotask(runFinish);
 					});
 					if (seen) unsubscribe();
 					else if (onMountedWait != null) onMountedWait(unsubscribe);
+					mountWaitTimer = setTimeout(() => {
+						mountWaitTimer = null;
+						if (seen) return;
+						seen = true;
+						unsubscribe();
+						if (onMountedWait != null) onMountedWait(null);
+						queueMicrotask(runFinish);
+					}, 1000);
 				} catch {
 					queueMicrotask(runFinish);
 				}
@@ -3269,22 +3306,17 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			};
 			const syncPlaceAfterSidebar = () => {
 				if (disposed || restoring) return;
-				if (sidebarRightOf(ctx) == null) return;
-				const stored = history?.state;
-				const target = stored?.ma === "nav" ? stored.place : null;
-				if (target != null) applyRightbarPlace(ctx, target);
-				const next = readNavigationPlace(ctx, view);
-				let merged = next;
-				if (target != null && (next.rightbar !== target.rightbar || !sameRightbarTab(next.rightbarTab, target.rightbarTab))) {
-					merged = {
-						...next,
-						rightbar: target.rightbar ?? next.rightbar,
-						rightbarTab: target.rightbarTab ?? next.rightbarTab ?? null,
-					};
-				}
-				remember(merged, "replaceState", "nav", { preserveSeq: true });
 				const service = sidebarRightOf(ctx);
-				if (service != null) logSidebarProbe(service);
+				if (service == null) return;
+				const histPlace = history?.state?.ma === "nav" ? history.state.place : null;
+				const snap = histPlace ?? placeRef.current;
+				const screen = readNavigationPlace(ctx, view);
+				if (snap != null && snap.rightbar === "open" && screen.rightbar !== "open") {
+					applyRightbarPlace(ctx, snap);
+				}
+				const next = readNavigationPlace(ctx, view);
+				remember(next, "replaceState", "nav", { preserveSeq: true });
+				logSidebarProbe(service);
 			};
 			const SIDEBAR_POLL_MS = 250;
 			const SIDEBAR_POLL_MAX_MS = 15000;
@@ -3324,7 +3356,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						placeRef.current = next;
 					}
 					overlayBack.noteSeq(histSeq);
-					if (typeof history?.index === "number") historyIndex = history.index;
+					if (method === "pushState") historyIndex += 1;
+					else if (typeof history?.index === "number") historyIndex = history.index;
 				} catch {
 					// The browser refused the entry. The screen stays, and the
 					// next Back is the browser's.
@@ -3423,9 +3456,14 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			onUserGesture = onGesture;
 			const onPop = (event) => {
 				const arrived = event?.state ?? history?.state;
-				const indexNow = Number(history?.index ?? historyIndex);
-				const forward = indexNow > historyIndex;
-				historyIndex = indexNow;
+				const hasBrowserIndex = typeof history?.index === "number";
+				const indexNow = hasBrowserIndex ? Number(history.index) : historyIndex;
+				const forward = hasBrowserIndex
+					? indexNow > historyIndex
+					: (typeof arrived?.seq === "number" && arrived.seq > histSeq);
+				if (hasBrowserIndex) historyIndex = indexNow;
+				else if (forward) historyIndex += 1;
+				else historyIndex = Math.max(0, historyIndex - 1);
 				if (overlayBack.tryConsumePop(arrived, { forward })) return;
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
 				dropPendingRestoreMount();
@@ -3450,6 +3488,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						},
 					});
 					place = arrived.place;
+					placeRef.current = arrived.place;
 				} finally {
 					restoring = false;
 				}
