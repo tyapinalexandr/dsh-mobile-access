@@ -177,6 +177,11 @@ function makeWorld (options = {}) {
       if (controller.stateError !== undefined) throw controller.stateError
       return controller.runState
     },
+    async resolveAgent (request) {
+      if (controller.resolveAgentError !== undefined) return controller.resolveAgentError
+      const id = typeof request === 'string' ? request : request?.sessionId
+      return { agent: `agent:${id ?? 's1'}` }
+    },
     // A scenario supplies the projection values its header reads — the workspace,
     // the context window — and the rest stay as a live Host would report them.
     async projections () {
@@ -3701,12 +3706,9 @@ function settingsContextWorld (options = {}) {
         }),
       },
       agentTeams: {
-        setEnabled: (request) => {
-          agentTeams.calls.push(request)
+        setEnabled: (...args) => {
+          agentTeams.calls.push(args)
         },
-      },
-      resolveAgent: {
-        resolveAgent: ({ sessionId }) => `agent:${sessionId}`,
       },
       ...(options.services ?? {}),
     },
@@ -3727,8 +3729,8 @@ scenario('formatTokenCount shortens large windows', () => {
 
 scenario('agentPresetDisplayName maps known presets', () => {
   const en = botMessages('en')
-  assert.equal(agentPresetDisplayName('standard', en), 'Standard')
-  assert.equal(agentPresetDisplayName('cordis', en), 'Cordis')
+  assert.equal(agentPresetDisplayName('standard', en), 'Standard mode')
+  assert.equal(agentPresetDisplayName('cordis', en), 'Creator mode')
   assert.equal(agentPresetDisplayName('custom-id', en), 'custom-id')
 })
 
@@ -3813,6 +3815,18 @@ scenario('agent preset apply reuses a blank session and keeps workspace', async 
   assert.equal(world.controller.createCalls[0].workspaceId, 'ws-demo')
 })
 
+scenario('/status reports unknown turn state when state() throws', async () => {
+  const world = makeWorld()
+  world.controller.state = async () => { throw new Error('unavailable') }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Turn state is unknown\./)
+  assert.doesNotMatch(text, /Waiting for a message\./)
+})
+
 scenario('teamwork toggles through resolveAgent without a confirmation step', async () => {
   agentTeams.calls = []
   const { world } = settingsContextWorld()
@@ -3825,7 +3839,9 @@ scenario('teamwork toggles through resolveAgent without a confirmation step', as
   assert.equal(agentTeams.calls.length, 1)
   const sessionId = world.controller.createCalls.at(-1)?.sessionId
     ?? world.controller.sessions.at(-1)?.sessionId
-  assert.deepEqual(agentTeams.calls[0], { agentId: `agent:${sessionId}`, enabled: true })
+  assert.equal(agentTeams.calls[0].length ?? 2, 2)
+  assert.equal(agentTeams.calls[0][0], `agent:${sessionId}`)
+  assert.equal(agentTeams.calls[0][1], true)
   assert.match(sentTexts(world.api).at(-1), /Teamwork on/)
 })
 

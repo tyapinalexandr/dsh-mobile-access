@@ -1581,7 +1581,8 @@ export class TelegramBot {
    */
   agentPresetsOffered () {
     const service = this.lookup('agentPresets')
-    return service !== undefined && typeof service.catalog === 'function'
+    return service !== undefined
+      && (typeof service.list === 'function' || typeof service.catalog === 'function')
   }
 
   /**
@@ -1637,9 +1638,24 @@ export class TelegramBot {
     if (this.accessOffered()) {
       facts.access = await this.accessModeLine(sessionId, messages)
     }
-    const preset = values?.agentPreset?.currentValue
-    if (typeof preset === 'string' && preset !== '') {
-      facts.agentPreset = agentPresetDisplayName(preset, messages)
+    if (values !== undefined && Object.hasOwn(values, 'agentPreset')) {
+      const raw = values.agentPreset
+      const preset = raw === null
+        ? null
+        : (typeof raw === 'string' && raw !== ''
+          ? raw
+          : (typeof raw?.currentValue === 'string' && raw.currentValue !== '' ? raw.currentValue : undefined))
+      if (preset === null) {
+        const service = this.lookup('agentPresets')
+        const defaultId = typeof service?.defaultId === 'string' && service.defaultId !== ''
+          ? service.defaultId
+          : undefined
+        facts.agentPreset = defaultId === undefined
+          ? messages.presetDefaultUnknown
+          : messages.presetDefaultMark.replace('{mode}', agentPresetDisplayName(defaultId, messages))
+      } else if (preset !== undefined) {
+        facts.agentPreset = agentPresetDisplayName(preset, messages)
+      }
     }
     const team = values?.agentTeam?.enabled
     if (typeof team === 'boolean') {
@@ -2289,7 +2305,7 @@ export class TelegramBot {
   async pickContextTier (callbackId, update, menuId, index, messages) {
     const busyKey = `${update.chatId}:k`
     if (this.settingsBusy.has(busyKey)) {
-      await this.answerCall(callbackId, messages.menuStale)
+      await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
     const menu = this.menus.get(menuId, update.chatId)
@@ -2314,7 +2330,7 @@ export class TelegramBot {
   async pickAgentPreset (callbackId, update, menuId, index, messages) {
     const busyKey = `${update.chatId}:e`
     if (this.settingsBusy.has(busyKey)) {
-      await this.answerCall(callbackId, messages.menuStale)
+      await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
     const menu = this.menus.get(menuId, update.chatId)
@@ -2349,7 +2365,7 @@ export class TelegramBot {
     }
     const busyKey = `${update.chatId}:t`
     if (this.settingsBusy.has(busyKey)) {
-      await this.answerCall(callbackId, messages.menuStale)
+      await this.answerCall(callbackId, messages.settingsBusy)
       return
     }
     const menu = this.menus.get(menuId, update.chatId)
@@ -2510,25 +2526,36 @@ export class TelegramBot {
     const sessionId = this.bindings.get(chatId)
     if (sessionId === undefined) return { ok: false, text: messages.startNoChats }
     const teams = this.lookup('agentTeams')
-    const resolver = this.lookup('resolveAgent')
     if (teams === undefined || typeof teams.setEnabled !== 'function') {
       return { ok: false, text: messages.teamFailed }
     }
-    let agentId
+    let found
     try {
-      if (typeof resolver?.resolveAgent === 'function') {
-        agentId = await Promise.resolve(resolver.resolveAgent({ sessionId }))
-      } else if (typeof resolver === 'function') {
-        agentId = await Promise.resolve(resolver({ sessionId }))
+      if (typeof this.ctx.sessionController?.resolveAgent === 'function') {
+        found = await this.ctx.sessionController.resolveAgent(
+          { sessionId },
+          AbortSignal.timeout(READ_TIMEOUT_MS),
+        )
+      } else {
+        const resolver = this.lookup('resolveAgent')
+        if (typeof resolver?.resolveAgent === 'function') {
+          found = await Promise.resolve(resolver.resolveAgent({ sessionId }))
+        }
       }
     } catch (cause) {
       return { ok: false, text: `${messages.teamFailed}: ${firstLine(cause)}` }
+    }
+    const agentId = typeof found === 'string'
+      ? found
+      : (typeof found?.agent === 'string' ? found.agent : undefined)
+    if (found !== null && typeof found === 'object' && 'error' in found) {
+      return { ok: false, text: `${messages.teamFailed}: ${firstLine(found.error)}` }
     }
     if (typeof agentId !== 'string' || agentId === '') {
       return { ok: false, text: messages.teamFailed }
     }
     try {
-      await Promise.resolve(teams.setEnabled({ agentId, enabled: on === true }))
+      await Promise.resolve(teams.setEnabled(agentId, on === true))
       return { ok: true }
     } catch (cause) {
       return { ok: false, text: `${messages.teamFailed}: ${firstLine(cause)}` }

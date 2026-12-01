@@ -194,6 +194,7 @@ const EN = {
     'Could not change fast mode: provider settings changed or are busy. Nothing was changed, try again',
   fastFailed: 'Could not change fast mode',
   statusIdle: 'Waiting for a message.',
+  statusUnknown: 'Turn state is unknown.',
   statusRunning: 'A turn is running.',
   statusQueued: 'Queued messages',
   statusChat: 'Chat',
@@ -265,8 +266,11 @@ const EN = {
   workspaceNotFound: 'This workspace was not found. Send /workspace again.',
   workspaceCreateFailed: 'Could not start a chat in this workspace',
   settingsCommand: '/settings — chat settings',
-  settingsTitle: 'Chat settings',
-  settingsHint: 'Tap a row. Changes apply in DSH.',
+  settingsTitle: '⚙️ Chat settings',
+  settingsScopeNote:
+    'The context window and Fast mode apply to this model in every chat. Fast mode is changed in /model.',
+  settingsRefresh: '🔄 Refresh',
+  settingsBusy: 'The previous tap is still being handled.',
   settingsContextButton: 'Context window',
   settingsModeButton: 'Agent mode',
   settingsTeamButton: 'Teamwork',
@@ -297,10 +301,12 @@ const EN = {
   statusAccess: 'Permission mode',
   statusAgentMode: 'Agent mode',
   statusTeam: 'Teamwork',
-  presetStandard: 'Standard',
-  presetPtc: 'PTC',
-  presetMinimal: 'Minimal',
-  presetCordis: 'Cordis',
+  presetStandard: 'Standard mode',
+  presetPtc: 'PTC mode',
+  presetMinimal: 'Minimal mode',
+  presetCordis: 'Creator mode',
+  presetDefaultMark: '{mode} (default)',
+  presetDefaultUnknown: 'default',
 }
 
 const RU = {
@@ -376,6 +382,7 @@ const RU = {
     'Не удалось изменить Быстрый режим: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
   fastFailed: 'Не удалось изменить Быстрый режим',
   statusIdle: 'Ожидает сообщения.',
+  statusUnknown: 'Состояние хода неизвестно.',
   statusRunning: 'Идёт ход.',
   statusQueued: 'Сообщений в очереди',
   statusChat: 'Чат',
@@ -479,10 +486,14 @@ const RU = {
   statusAccess: 'Режим доступа',
   statusAgentMode: 'Режим агента',
   statusTeam: 'Командная работа',
-  presetStandard: 'Standard',
-  presetPtc: 'PTC',
-  presetMinimal: 'Minimal',
-  presetCordis: 'Cordis',
+  presetStandard: 'Стандартный режим',
+  presetPtc: 'Режим PTC',
+  presetMinimal: 'Минимальный режим',
+  presetCordis: 'Режим автора',
+  presetDefaultMark: '{mode} (по умолчанию)',
+  presetDefaultUnknown: 'по умолчанию',
+  statusUnknown: 'Состояние хода неизвестно.',
+  settingsBusy: 'Предыдущее нажатие ещё выполняется.',
 }
 
 /**
@@ -1416,7 +1427,7 @@ export function renderStatus ({ session, state, model, workspace, facts, message
   }
   const lines = renderStatusFacts({ facts: mergedFacts, messages })
   if (state === undefined) {
-    lines.push(messages.statusIdle)
+    lines.push(messages.statusUnknown)
   } else {
     lines.push(state.running === true ? messages.statusRunning : messages.statusIdle)
     const queued = Array.isArray(state.queue) ? state.queue.length : 0
