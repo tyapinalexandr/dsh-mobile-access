@@ -7,3 +7,5 @@ bot-runtime.main-snapshot.js
 .compare-main-bot.js
 .compare-main-bot-runtime.js
 test/.bot-plan-*.mjs
+test/run-against-main-report.json
+package-lock.json
