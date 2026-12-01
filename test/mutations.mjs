@@ -111,15 +111,6 @@ function runGestures () {
   })
 }
 
-const harnessPath = fileURLToPath(new URL('./mutation-harness.mjs', import.meta.url))
-
-function runHarness (mode) {
-  return spawnSync(process.execPath, [harnessPath], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MUTATION_HARNESS: mode },
-    encoding: 'utf8',
-  })
-}
-
 const rows = []
 for (const mut of mutations) {
   const mutated = mut.apply(original)

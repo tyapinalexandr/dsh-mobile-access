@@ -365,10 +365,16 @@ function withSeq (state, seq) {
   return base
 }
 
-function createHistory (initial) {
+function createHistory (initial, options = {}) {
   const stack = [{ state: withSeq(initial ?? null, 0) }]
   let index = 0
+  let pendingIndex = null
   let seq = 0
+  const applyPendingIndex = () => {
+    if (pendingIndex == null) return
+    index = pendingIndex
+    pendingIndex = null
+  }
   const history = {
     get state () { return stack[index].state },
     get length () { return stack.length },
@@ -398,6 +404,10 @@ function createHistory (initial) {
     },
     back () {
       if (index <= 0) return { exited: true }
+      if (options.deferGoIndex === true) {
+        pendingIndex = index - 1
+        return { exited: false, state: stack[index].state }
+      }
       index -= 1
       return { exited: false, state: stack[index].state }
     },
@@ -412,9 +422,15 @@ function createHistory (initial) {
       if (typeof history.swallowHook === 'function') history.swallowHook(delta)
       const next = index + Number(delta)
       if (next < 0 || next >= stack.length) return { ok: false }
+      if (options.deferGoIndex === true) {
+        pendingIndex = next
+        return { ok: true, state: stack[index].state }
+      }
       index = next
       return { ok: true, state: stack[index].state }
     },
+    commitGoIndex: applyPendingIndex,
+    deferGoIndex: options.deferGoIndex === true,
     goCalls: [],
     forwardCalls: [],
     places () {
@@ -1210,7 +1226,11 @@ function installFakeNow (start = 1_000_000) {
     if (idx >= 0) intervals.splice(idx, 1)
   }
   const flush = () => {
-    for (const entry of timeouts.splice(0).filter((row) => row.at <= now)) entry.fn()
+    timeouts.sort((a, b) => a.at - b.at)
+    while (timeouts.length > 0 && timeouts[0].at <= now) {
+      const entry = timeouts.shift()
+      entry.fn()
+    }
     for (const entry of intervals) {
       while (entry.next <= now) {
         entry.fn()
@@ -1989,7 +2009,7 @@ async function test05_trackpad_quiet_coast () {
   log.length = 0
   wheel({ deltaX: 18, deltaY: 0, time: t + 8, target: scroller })
   wheel({ deltaX: 18, deltaY: 0, time: t + 24, target: scroller })
-  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5b fed scroller quiet ticks must decay coast so a small same-sign burst cannot open R again')
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 fed scroller quiet ticks must decay coast so a small same-sign burst cannot open R again')
   log.length = 0
   const quietFeedStart = t + 12
   for (let i = 0; i < 32; i += 1) {
@@ -1998,7 +2018,7 @@ async function test05_trackpad_quiet_coast () {
   const inQuiet = quietFeedStart + 32 * 9
   wheel({ deltaX: 42, deltaY: 0, time: inQuiet, target: null })
   wheel({ deltaX: 42, deltaY: 0, time: inQuiet + 14, target: null })
-  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5b fed scroller quiet ticks decay coast before a body burst inside quiet would reopen R')
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 fed scroller quiet ticks decay coast before a body burst inside quiet would reopen R')
   wheel({ deltaX: 60, deltaY: 0, time: t, target: scroller })
   wheel({ deltaX: 60, deltaY: 0, time: t + 16, target: scroller })
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5 scroller branch keeps quiet tail from closing R after coast')
@@ -2451,6 +2471,12 @@ if (!SKIP_INLINE) {
   host.dispatch('click', { type: 'click', isTrusted: true })
   assert.equal(host.history.pushes, pushesAfterClose, 'test 11 noop click does not push')
   assert.equal(typeof host.history.state.seq, 'number', 'test 23 seq on place')
+  await test23_legacy_trap_and_place()
+  await test12_tabChip_capture_from(host, world)
+  handle.stop()
+}
+}
+async function test23_legacy_trap_and_place () {
   {
     const history = createHistory({ ma: 'trap', place: { panel: 'shut', session: null, panelId: null, settings: null, rightbar: 'none', rightbarTab: null } })
     const { host: host23, ctx: ctx23 } = navigationHost({ history })
@@ -2491,9 +2517,6 @@ if (!SKIP_INLINE) {
     assert.equal(focusCalls, 0, 'test 23 legacy place without rightbar: focus not called')
     h23handle.stop()
   }
-  await test12_tabChip_capture_from(host, world)
-  handle.stop()
-}
 }
 async function test12_tabChip_capture_from (host, world) {
   const chip = {
@@ -2592,20 +2615,31 @@ async function test14_session_restore_generations () {
   await settle()
   assert.notEqual(host.history.state.place.session, 'C', 'test 14 stale generation does not apply race C')
   assert.ok(host.history.state.seq < seqA + 5, 'test 14 generation seq bounded')
-  await new Promise((resolve) => setTimeout(resolve, 1005))
   handle.stop()
   {
-    let mountFn = null
-    const { host: host2, ctx: ctx2, world: world2 } = navigationHost()
+    let mountNotify = null
+    let subscribeGens = 0
+    const mountStops = []
+    let toggleExpandedCalls = 0
+    let focusCalls = 0
+    const base = navigationHostRight({ rightOpen: true, tabId: 'dock-shared', tabKind: 'file' })
+    const { host: host2, ctx: ctx2, world: world2 } = base
     const prior = ctx2.get.bind(ctx2)
     ctx2.get = (name) => {
       const v = prior(name)
       if (name === 'sidebarRight' && v) {
         return {
           ...v,
+          toggleExpanded () { toggleExpandedCalls += 1; v.toggleExpanded?.() },
+          focus () { focusCalls += 1; v.focus?.() },
           mounted: {
             getSnapshot: () => true,
-            subscribe (fn) { mountFn = fn; return () => {} },
+            subscribe (fn) {
+              const gen = subscribeGens += 1
+              const stop = () => { mountStops.push(gen) }
+              mountNotify = fn
+              return stop
+            },
           },
         }
       }
@@ -2617,16 +2651,25 @@ async function test14_session_restore_generations () {
     await settle()
     act(host2, () => { world2.session = 'B' })
     await settle()
-    goBack(host2)
-    const restorePlace = { ...host2.history.state }
-    host2.dispatch('popstate', { type: 'popstate', state: restorePlace })
+    const sharedTab = { id: 'dock-shared', kind: 'file' }
+    const placeB = { ...host2.history.state.place, session: 'B', rightbar: 'open', rightbarTab: { ...sharedTab } }
+    host2.history.back()
+    const placeA = { ...host2.history.state.place, session: 'A', rightbar: 'open', rightbarTab: { ...sharedTab } }
+    const seqA2 = host2.history.state.seq
+    const navA = { ma: 'nav', place: placeA, seq: seqA2 }
+    const navB = { ma: 'nav', place: placeB, seq: seqA2 - 1 }
+    host2.dispatch('popstate', { type: 'popstate', state: navA })
     assert.equal(world2.session, 'A', 'test 14 first popstate applies session A synchronously')
-    host2.dispatch('popstate', { type: 'popstate', state: restorePlace })
-    assert.equal(world2.session, 'A', 'test 14 second popstate in same restore generation does not race away from A before mount')
-    mountFn?.()
+    host2.dispatch('popstate', { type: 'popstate', state: navB })
+    assert.equal(world2.session, 'B', 'test 14 second popstate in same restore wins with session B')
+    assert.equal(toggleExpandedCalls, 0, 'test 14 aborted generation does not run toggleExpanded')
+    assert.equal(focusCalls, 0, 'test 14 aborted generation does not run focus')
+    mountNotify?.()
     await settle()
-    assert.equal(world2.session, 'A', 'test 14 mounted finish keeps A after twin popstates')
-    assert.equal(host2.history.state.place.session, 'A', 'test 14 history top A after mounted subscribe')
+    assert.equal(world2.session, 'B', 'test 14 mounted finish keeps winning generation B')
+    assert.equal(subscribeGens, 2, 'test 14 twin popstates open two mounted subscriptions in one wait')
+    assert.deepEqual(mountStops, [2], 'test 14 winning generation drops its mount subscription after first notify')
+    assert.equal(host2.history.state.place.session, 'B', 'test 14 history reflects winning place B after mount')
     handle2.stop()
   }
   {
@@ -3239,28 +3282,40 @@ async function test25_overlayLifecycle () {
   {
     const clock = installFakeNow()
     try {
-      const { host: hostLost, ctx: ctxLost, world: worldLost } = navigationHost()
+      const { host: hostLost, ctx: ctxLost, world: worldLost } = navigationHost({
+        history: createHistory(undefined, { deferGoIndex: true }),
+      })
       bind(hostLost)
       const handleLost = installNavigationGestures(ctxLost, flagsWith('backInApp'), hostLost)
       act(hostLost, () => { worldLost.session = 'A' })
       await settle()
       act(hostLost, () => { worldLost.session = 'B' })
       await settle()
-      const pushesAtB = hostLost.history.pushes
-      const dialog = fakeOverlay({}, hostLost.document)
+      const dialog = fakeOverlay({}, hostLost.document, { escapesToClose: 0 })
       hostLost.document.querySelectorAll = () => [dialog]
       hostLost.dispatch('click', { type: 'click', isTrusted: true })
       hostLost.mutate(hostLost.document.documentElement, [{ type: 'childList' }])
       await settle()
-      const seqBeforeBack = hostLost.history.state.seq
-      hostLost.history.go(-1)
-      assert.equal(worldLost.session, 'B', 'test 25 lost popstate: screen stays until popstate runs')
-      clock.advance(1500)
-      assert.equal(hostLost.history.pushes, pushesAtB + 1, 'test 25 lost popstate: overlay stub still recorded while popstate missing')
-      hostLost.dispatch('popstate', { type: 'popstate', state: hostLost.history.state })
+      assert.equal(hostLost.history.state.ma, 'overlay', 'test 25 lost popstate: overlay stub on stack before go(-1)')
+      const expectSeq = hostLost.history.state.seq
+      const pushesBeforeClose = hostLost.history.pushes
+      dialog.disconnect()
+      hostLost.document.querySelectorAll = () => []
+      hostLost.mutate(hostLost.document.documentElement, [{ type: 'childList' }])
       await settle()
-      assert.equal(worldLost.session, 'B', 'test 25 lost popstate: late consume after 1000ms still on B place')
-      assert.notEqual(hostLost.history.state.seq, seqBeforeBack, 'test 25 lost popstate: seq catches up after consume')
+      const pushesBeforeQueue = hostLost.history.pushes
+      const dialogQueued = fakeOverlay({}, hostLost.document, { escapesToClose: 0 })
+      hostLost.document.querySelectorAll = () => [dialogQueued]
+      hostLost.mutate(hostLost.document.documentElement, [{ type: 'childList' }])
+      await settle()
+      assert.equal(hostLost.history.pushes, pushesBeforeQueue, 'test 25 lost popstate: overlay open during swallow stays queued before timer')
+      assert.equal(hostLost.history.pushes, pushesBeforeClose, 'test 25 lost popstate: pre-go(-1) stub is not the queued flush proof')
+      hostLost.history.go(-1)
+      assert.equal(hostLost.history.state.seq, expectSeq, 'test 25 lost popstate: history.state stays at expectSeq with no popstate event')
+      clock.advance(1000)
+      await settle()
+      assert.equal(hostLost.history.pushes, pushesBeforeQueue + 1, 'test 25 lost popstate: one overlay stub after 1000ms swallow flush')
+      assert.equal(hostLost.history.state.ma, 'overlay', 'test 25 lost popstate: queued stub is on screen after swallow flush')
       handleLost.stop()
     } finally {
       clock.restore()
@@ -3269,20 +3324,35 @@ async function test25_overlayLifecycle () {
   {
     const clock = installFakeNow()
     try {
-      const { host: hostLate, ctx: ctxLate, world: worldLate } = navigationHost()
+      const { host: hostLate, ctx: ctxLate, world: worldLate } = navigationHost({
+        history: createHistory(undefined, { deferGoIndex: true }),
+      })
       bind(hostLate)
       const handleLate = installNavigationGestures(ctxLate, flagsWith('backInApp'), hostLate)
       act(hostLate, () => { worldLate.session = 'A' })
       await settle()
       act(hostLate, () => { worldLate.session = 'B' })
       await settle()
+      const dialog = fakeOverlay({}, hostLate.document, { escapesToClose: 0 })
+      hostLate.document.querySelectorAll = () => [dialog]
+      hostLate.dispatch('click', { type: 'click', isTrusted: true })
+      hostLate.mutate(hostLate.document.documentElement, [{ type: 'childList' }])
+      await settle()
+      goBack(hostLate)
+      await settle()
       const expectSeq = hostLate.history.state.seq
+      const pushesAfterOverlayBack = hostLate.history.pushes
       hostLate.history.go(-1)
+      assert.equal(hostLate.history.state.seq, expectSeq, 'test 25 late popstate: history.state stays at expectSeq until late popstate')
       clock.advance(1500)
-      const lateNav = { ma: 'nav', place: hostLate.history.state.place, seq: expectSeq - 1 }
+      const lateNav = { ma: 'nav', place: hostLate.history.state.place, seq: expectSeq - 3 }
       hostLate.dispatch('popstate', { type: 'popstate', state: lateNav })
       await settle()
-      assert.ok(hostLate.history.goCalls.some((d) => d < 0) || hostLate.history.pushes >= 2, 'test 25 late popstate after 1500ms adjusts swallow/stack')
+      assert.equal(hostLate.history.places().filter((row) => row.ma === 'overlay').length, 1, 'test 25 late popstate: exactly one overlay stub (overlayMarks === 1)')
+      assert.equal(hostLate.history.length, 4, 'test 25 late popstate: stack depth [_,A,B,overlay]')
+      assert.equal(hostLate.history.pushes, pushesAfterOverlayBack, 'test 25 late popstate: late popstate does not push a duplicate overlay stub')
+      hostLate.history.commitGoIndex?.()
+      assert.equal(hostLate.history.state.ma, 'nav', 'test 25 late popstate: deferred go index applies after consume')
       handleLate.stop()
     } finally {
       clock.restore()
@@ -3354,12 +3424,14 @@ async function runGestureTests () {
     const runners = {
       '05': () => test05_trackpad_quiet_coast(),
       12: () => test12_tabChip_capture(),
+      14: () => test14_session_restore_generations(),
       15: () => test15_back_overlay_escape_layers(),
       18: () => test18_m4_userActivation_false(),
       19: () => test19_overlay_close_go_minus_one_swallow(),
       20: () => test20_menu_replaceState_stack(),
       21: () => test21_go_race_new_place(),
       22: () => test22_forward_overlay_and_untrusted(),
+      23: () => test23_legacy_trap_and_place(),
       24: () => test24_overlay_pop_and_guide_step(),
       25: () => test25_overlayLifecycle(),
       26: () => test26_sidebarRight_lifecycle(),
@@ -3371,17 +3443,33 @@ async function runGestureTests () {
     return
   }
   if (MAIN_FAIL) {
-    await test05_trackpad_quiet_coast()
-    await test12_tabChip_capture()
-    await test15_back_overlay_escape_layers()
-    await test18_m4_userActivation_false()
-    await test19_overlay_close_go_minus_one_swallow()
-    await test20_menu_replaceState_stack()
-    await test21_go_race_new_place()
-    await test22_forward_overlay_and_untrusted()
-    await test24_overlay_pop_and_guide_step()
-    await test25_overlayLifecycle()
-    await test26_sidebarRight_lifecycle()
+    const slices = [
+      ['05', () => test05_trackpad_quiet_coast()],
+      ['12', () => test12_tabChip_capture()],
+      ['14', () => test14_session_restore_generations()],
+      ['15', () => test15_back_overlay_escape_layers()],
+      ['18', () => test18_m4_userActivation_false()],
+      ['19', () => test19_overlay_close_go_minus_one_swallow()],
+      ['20', () => test20_menu_replaceState_stack()],
+      ['21', () => test21_go_race_new_place()],
+      ['22', () => test22_forward_overlay_and_untrusted()],
+      ['23', () => test23_legacy_trap_and_place()],
+      ['24', () => test24_overlay_pop_and_guide_step()],
+      ['25', () => test25_overlayLifecycle()],
+      ['26', () => test26_sidebarRight_lifecycle()],
+    ]
+    const failures = []
+    for (const [id, run] of slices) {
+      try {
+        await run()
+      } catch (err) {
+        failures.push({ id, message: err?.message ?? String(err) })
+      }
+    }
+    if (failures.length > 0) {
+      for (const row of failures) console.error(`MAIN_FAIL scenario ${row.id}: ${row.message}`)
+      process.exit(1)
+    }
     console.log('gestures: main listener slice — OK')
     return
   }
