@@ -2261,14 +2261,20 @@ async function pickerScenarios () {
     })
   }
 
+  const LOG_HYGIENE_CMD = 'GATE_LOG_HYGIENE_CMD_X9Z'
   const warnings = []
-  const telegramWarnings = []
+  const allLoggerLines = []
   const realWarn = ctx.logger.warn
+  const realInfo = ctx.logger.info
+  const realError = ctx.logger.error
+  const recordLoggerLine = (line) => { allLoggerLines.push(String(line)) }
   ctx.logger.warn = (line) => {
     const text = String(line)
+    recordLoggerLine(text)
     warnings.push(text)
-    if (text.startsWith('mobile access: telegram bot:')) telegramWarnings.push(text)
   }
+  ctx.logger.info = (line) => { recordLoggerLine(line); realInfo(line) }
+  ctx.logger.error = (line) => { recordLoggerLine(line); realError(line) }
 
   // One delivery, shaped as Telegram sends it: a live body stream and the secret
   // header the route admits.
@@ -2644,22 +2650,78 @@ async function pickerScenarios () {
     )
     assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
 
-    assert.ok(telegramWarnings.length > 0, 'telegram-log-hygiene: premount/handle paths logged warnings')
-    const assertTelegramLogHygiene = (lines) => {
-      const blob = lines.join('\n')
-      for (const line of lines) {
-        assert.match(line, /^mobile access: telegram bot:/, 'telegram-log-hygiene: telegram path uses the bot prefix')
-      }
-      assert.doesNotMatch(blob, /chat=\S|user=\S/, 'telegram-log-hygiene: no chat or user ids in logs')
-      assert.equal(blob.includes(TOKEN), false, 'telegram-log-hygiene: no bot token in logs')
-      assert.doesNotMatch(blob, new RegExp(HANDLE_PROBE_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'telegram-log-hygiene: no raw error text in logs')
-      assert.doesNotMatch(blob, /\b42\b/, 'telegram-log-hygiene: no numeric chat id in logs')
+    outbound.length = 0
+    await deliver(message(LOG_HYGIENE_CMD))
+    await settle()
+
+    const signInitDataHygiene = (token, fields, authDate = Math.floor(Date.now() / 1000)) => {
+      const all = { ...fields, auth_date: String(authDate) }
+      const dataCheckString = Object.keys(all).sort().map((key) => `${key}=${all[key]}`).join('\n')
+      const key = createHmac('sha256', 'WebAppData').update(token).digest()
+      const hash = createHmac('sha256', key).update(dataCheckString).digest('hex')
+      return new URLSearchParams({ ...all, hash }).toString()
     }
-    assertTelegramLogHygiene(telegramWarnings)
-    assert.doesNotMatch(telegramWarnings.join('\n'), /mobile access: Telegram /, 'telegram-log-hygiene: no legacy Telegram prefix on the bot channel')
+    const checkMiniHygiene = async (initData) => {
+      const stream = (async function * () { yield Buffer.from(initData, 'utf8') })()
+      const response = makeResponse()
+      await miniAppCheckRoute.handler({
+        method: 'POST',
+        headers: { 'content-type': 'text/plain' },
+        [Symbol.asyncIterator]: () => stream,
+      }, response)
+      return response
+    }
+    savedRefs.set(REF, TOKEN)
+    await checkMiniHygiene(signInitDataHygiene('999:other', { user: JSON.stringify({ id: 42 }) }))
+    const readRecordMenu = ctx.credentials.readRecord
+    ctx.credentials.readRecord = async (key) => {
+      if (key === 'mobile-access/telegram-users') throw new Error('miniapp-allowlist-probe')
+      return readRecordMenu(key)
+    }
+    await checkMiniHygiene(signInitDataHygiene(TOKEN, { user: JSON.stringify({ id: 42 }) }))
+    ctx.credentials.readRecord = readRecordMenu
+
+    const isTelegramBotPluginLog = (line) => (
+      /brief webhook reply|Mini App|bot runtime mounted|handle failed path=handle|command menu button|allowed Telegram accounts/i.test(line)
+      || /^mobile access: telegram bot:/.test(line)
+      || /^mobile access: Telegram /.test(line)
+    )
+    const telegramBotLogLines = allLoggerLines.filter(isTelegramBotPluginLog)
+    const blob = allLoggerLines.join('\n')
+    const cmdMarkerRe = new RegExp(LOG_HYGIENE_CMD.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    const probeRe = new RegExp(HANDLE_PROBE_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    assert.ok(telegramBotLogLines.length > 0, 'telegram-log-hygiene: telegram bot paths logged during §16')
+    for (const line of telegramBotLogLines) {
+      assert.doesNotMatch(line, /^mobile access: Telegram /, `telegram-log-hygiene: legacy prefix on bot path: ${line.slice(0, 100)}`)
+      assert.match(line, /^mobile access: telegram bot:/, `telegram-log-hygiene: new prefix on bot path: ${line.slice(0, 100)}`)
+    }
+    assert.doesNotMatch(blob, /^mobile access: Telegram /m, 'telegram-log-hygiene-C24: no legacy Telegram prefix in any logger line')
+    assert.doesNotMatch(blob, /chat=\S|user=\S/, 'telegram-log-hygiene: no chat or user ids in logs')
+    assert.doesNotMatch(blob, /(?:^|\s)token=/i, 'telegram-log-hygiene-C12: no token= in logs')
+    assert.doesNotMatch(blob, /\d{6,}:[A-Za-z0-9_-]{10,}/, 'telegram-log-hygiene-C12: no bot-token-shaped value in logs')
+    assert.equal(blob.includes(TOKEN), false, 'telegram-log-hygiene-C12: no configured test token in logs')
+    assert.doesNotMatch(blob, probeRe, 'telegram-log-hygiene: no raw handle-probe error text in logs')
+    assert.doesNotMatch(blob, cmdMarkerRe, 'telegram-log-hygiene-C6: no distinctive user command text in logs')
+    assert.doesNotMatch(blob, /\/status\b/, 'telegram-log-hygiene-C6: no /status echoed in logs')
+    assert.doesNotMatch(blob, /\b42\b/, 'telegram-log-hygiene: no numeric chat id in logs')
+    assert.ok(
+      telegramBotLogLines.some((line) => /reason=no-token|token state failed/i.test(line)),
+      'telegram-log-hygiene: no-token / token-state paths logged (index.js:2807-2810)',
+    )
+    assert.ok(
+      telegramBotLogLines.some((line) => /Mini App/i.test(line)),
+      'telegram-log-hygiene: Mini App paths logged (index.js:3948/3960)',
+    )
+    for (const line of allLoggerLines) {
+      if (/allowed Telegram accounts/i.test(line)) {
+        assert.match(line, /^mobile access: telegram bot:/, 'telegram-log-hygiene: settleMenu allowlist line uses new prefix (index.js:2654)')
+      }
+    }
   } finally {
     globalThis.fetch = realFetch
     ctx.logger.warn = realWarn
+    ctx.logger.info = realInfo
+    ctx.logger.error = realError
     ctx.webServer.port = parkedPort
     optionalServices.delete('workspaceRegistry')
     savedRefs.delete(REF)
