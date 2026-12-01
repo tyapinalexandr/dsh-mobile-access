@@ -1648,27 +1648,32 @@ export class TelegramBot {
     const workspace = shortPath(workspaceOf(values) ?? this.defaultWorkspace(), homedir())
     const known = await this.describeModel(model)
     const contextTier = this.contextTierOf(model)
+    const reliableSelected = contextTier?.explicit !== undefined
+      || contextTier?.fallbackLabelReliable === true
     let contextTierLabel = messages.headerUnknown
-    if (contextTier?.selected !== undefined) {
+    if (reliableSelected && contextTier?.selected !== undefined) {
       contextTierLabel = tierTokens(contextTier.tiers, contextTier.selected)
         ?? contextTier.selected
     }
     const contextWindow = await this.contextWindowOf(model, values)
-    if (contextTierLabel === messages.headerUnknown && isTokenCount(contextWindow)) {
+    if (!reliableSelected && isTokenCount(contextWindow)) {
+      contextTierLabel = formatTokenCount(contextWindow)
+    } else if (contextTierLabel === messages.headerUnknown && isTokenCount(contextWindow)) {
       contextTierLabel = formatTokenCount(contextWindow)
     }
     const pressure = values?.contextPressure
     let selectedTokens
-    if (contextTier?.selected !== undefined && Array.isArray(contextTier.tiers)) {
+    if (reliableSelected && contextTier?.selected !== undefined && Array.isArray(contextTier.tiers)) {
       const row = contextTier.tiers.find((candidate) => candidate?.id === contextTier.selected)
       const tok = row?.tokens ?? row?.contextWindow
       if (isTokenCount(tok)) selectedTokens = tok
     }
     const contextStatusLine = formatContextStatusLine({
-      selected: contextTierLabel === messages.headerUnknown ? undefined : contextTierLabel,
+      selected: reliableSelected && contextTierLabel !== messages.headerUnknown ? contextTierLabel : undefined,
       selectedTokens,
       measured: isTokenCount(pressure?.contextWindow) ? pressure.contextWindow : contextWindow,
       used: pressure,
+      trustSelected: reliableSelected,
     }, messages)
     const facts = {
       session,

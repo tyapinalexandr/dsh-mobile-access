@@ -4544,12 +4544,56 @@ function pushOtherBindingSession (world, sessionId = 's-other') {
 
 async function assertStaleBindingPress (world, mutateCalls, callbackData) {
   const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  const sendsBefore = world.api.filter((call) => call.method === 'sendMessage').length
   const createsBefore = world.controller.createCalls.length
   const mutatesBefore = mutateCalls.length
   await world.bot.handle(readUpdate(press('42', '42', callbackData)))
   assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+  assert.equal(world.api.filter((call) => call.method === 'sendMessage').length, sendsBefore)
   assert.equal(world.controller.createCalls.length, createsBefore)
   assert.equal(mutateCalls.length, mutatesBefore)
+}
+
+function tieredProviderSettings (layers = {}) {
+  const catalog = [{
+    id: 'deepseek-flash',
+    hasFast: true,
+    contextTiers: [
+      { id: '256k', tokens: 256000 },
+      { id: '500k', tokens: 500000 },
+    ],
+  }]
+  const llm = {
+    listConfigurableProviders: () => [{
+      provider: 'deepseek',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [],
+    }],
+  }
+  let revision = 1
+  const settings = {
+    describe: () => [{
+      ns: 'llm-deepseek',
+      revision,
+      value: {
+        liveCatalog: catalog,
+        modelOptions: { 'deepseek-flash': { fast: false } },
+        ...(layers.valueExtras ?? {}),
+      },
+      user: {
+        modelOptions: { 'deepseek-flash': { fast: false } },
+        ...(layers.user ?? {}),
+      },
+      base: {
+        modelOptions: {},
+        ...(layers.base ?? {}),
+      },
+    }],
+    async mutate () {
+      revision += 1
+    },
+  }
+  return { settings, llm }
 }
 
 scenario('stale-binding-k', async () => {
@@ -4573,6 +4617,42 @@ scenario('stale-binding-s', async () => {
   const refresh = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':r'))
   pushOtherBindingSession(world)
   await assertStaleBindingPress(world, mutateCalls, refresh.callback_data)
+})
+
+scenario('stale-binding-s-m', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const model = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':m'))
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, model.callback_data)
+})
+
+scenario('stale-binding-s-e', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const preset = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':e'))
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, preset.callback_data)
+})
+
+scenario('stale-binding-s-a', async () => {
+  const { world, mutateCalls } = settingsContextWorld({
+    services: { permissionPresets: fakePermissionPresets() },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const access = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':a'))
+  assert.ok(access !== undefined)
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, access.callback_data)
 })
 
 scenario('stale-binding-e', async () => {
@@ -4620,6 +4700,63 @@ scenario('team-button-label', () => {
   assert.equal(onBtn.callback_data.endsWith(':0'), true)
 })
 
+scenario('context-status-untrusted-preference', () => {
+  const messages = botMessages('en')
+  const line = formatContextStatusLine({
+    selected: '500k',
+    selectedTokens: 500000,
+    measured: 256000,
+    trustSelected: false,
+  }, messages)
+  assert.equal(line, '256k')
+  assert.doesNotMatch(line, /→/)
+})
+
+scenario('context-preference-min-user-layer', async () => {
+  const tiered = tieredProviderSettings({ user: { context: 'min' } })
+  const { world } = settingsContextWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: {},
+    services: { ...tiered },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const button = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':d'))
+  assert.ok(button !== undefined)
+  assert.match(String(button.text), /Default \(256k\)/)
+  assert.doesNotMatch(String(button.text), /500k/)
+})
+
+scenario('context-unknown-no-guessed-tier', async () => {
+  const tiered = tieredProviderSettings()
+  const { world } = settingsContextWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: {},
+    projectionValues: {
+      contextPressure: { contextWindow: 256000, projectedTokens: 12_000 },
+    },
+    services: { ...tiered },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const text = sentTexts(world.api).at(-1)
+  assert.doesNotMatch(text, /500k/)
+  assert.doesNotMatch(text, /→|from the next request|со следующего запроса/)
+  assert.match(text, /Context window: 256k/)
+  const windowBtn = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':nav'))
+  assert.match(String(windowBtn?.text ?? ''), /256k/)
+  assert.doesNotMatch(String(windowBtn?.text ?? ''), /500k/)
+  await world.bot.handle(readUpdate(press('42', '42', windowBtn.callback_data)))
+  const menuText = sentTexts(world.api).at(-1)
+  assert.doesNotMatch(menuText, /Default \(500k\)/)
+  assert.match(lastKeyboard(world.api).flat()[0].text, /^Default( ✓)?$/)
+})
+
 scenario('context-preference-min', () => {
   assert.equal(resolvePreferredContextTier(['256k', '500k'], 'min'), '256k')
   assert.deepEqual(readContextPreference({ context: 'min' }), { preference: 'min', fallbackLabelReliable: true })
@@ -4662,6 +4799,47 @@ scenario('settings-ack-after-team-toggle', async () => {
   assert.match(text, /Agent teamwork.*on/i)
   assert.match(text, /next step|More agents/i)
   assert.match(text, /Chat settings/)
+})
+
+scenario('settings-ack-after-context-tier', async () => {
+  const tiered = tieredProviderSettings()
+  const { world } = settingsContextWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false, context: '256k' } },
+    services: { ...tiered },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  assert.match(text, /Context window|context window|Окно/i)
+  assert.match(text, /500k|1m|200k/)
+  assert.match(text, /Chat settings|Настройки чата/)
+})
+
+scenario('settings-ack-after-preset', async () => {
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({ sessionId: 's1', agentPreset: request.agentPreset }),
+  })
+  world.controller.sessions[0].sessionId = 's1'
+  world.controller.sessions[0].blank = false
+  world.records.set(CHAT_RECORD, { kind: 'grant', payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: {} } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis|Creator/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
+  const texts = world.api
+    .filter((call) => call.method === 'editMessageText')
+    .map((call) => String(call.params?.text ?? ''))
+  const text = texts.findLast((line) => /Chat settings|Настройки чата/.test(line)) ?? ''
+  assert.match(text, /Agent mode:|Creator mode|Режим агента/i)
+  assert.match(text, /Chat settings|Настройки чата/)
 })
 
 scenario('settings-late-services', async () => {

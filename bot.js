@@ -1221,7 +1221,7 @@ export function resolvePreferredContextTier (tiers, preference) {
 /**
  * Global context preference from env or provider config (`min`, `max`, or a tier id).
  *
- * Mirrors cursor-dsh-provider `preferredContext` (models.ts:96–111): env overrides
+ * Mirrors cursor-dsh-provider `preferredContext` (src/models.ts:101–110): env overrides
  * `config.context`; when neither is set, preference is unknown — do not invent a tier label.
  *
  * @param config - provider settings root from `settings.describe`.
@@ -1290,15 +1290,16 @@ export function tierLabelFromTokens (tier) {
  * @returns one line fragment without the field name.
  */
 export function formatContextStatusLine (
-  { selected, selectedTokens, measured, used, messages: messageCount },
+  { selected, selectedTokens, measured, used, messages: messageCount, trustSelected = true },
   messages,
 ) {
   const parts = []
-  const sel = typeof selected === 'string' && selected !== '' ? selected : undefined
+  const trust = trustSelected !== false
+  const sel = trust && typeof selected === 'string' && selected !== '' ? selected : undefined
   const measTok = finiteTokens(measured) ? measured : undefined
   const measLabel = measTok !== undefined ? formatTokenCount(measTok) : undefined
-  const selTok = finiteTokens(selectedTokens) ? selectedTokens : undefined
-  const pending = measTok !== undefined && selTok !== undefined && measTok !== selTok
+  const selTok = trust && finiteTokens(selectedTokens) ? selectedTokens : undefined
+  const pending = trust && measTok !== undefined && selTok !== undefined && measTok !== selTok
   if (pending && sel !== undefined && measLabel !== undefined) {
     parts.push(messages.contextPending.replace('{from}', measLabel).replace('{to}', sel))
   } else if (sel !== undefined) {
