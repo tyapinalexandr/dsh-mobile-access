@@ -1910,10 +1910,11 @@ async function test05_trackpad_quiet_coast () {
   for (let i = 0; i < 20; i += 1) {
     coast = Math.round(coast * 0.93)
     wheel({ deltaX: coast, deltaY: 0, time: t, target: scroller })
-  if (i === 5) {
+  if (i === 8) {
       log.length = 0
-      wheel({ deltaX: -20, deltaY: 0, time: t + 8, target: null })
-      assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5b mid-coast frame tick must not close R while scroller coast feeds quiet ticks')
+      wheel({ deltaX: -12, deltaY: 0, time: t + 8, target: null })
+      wheel({ deltaX: -12, deltaY: 0, time: t + 24, target: null })
+      assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5b mid-coast frame ticks must not close R until quiet coast is fed on scroller')
     }
     t += 16
   }
