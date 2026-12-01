@@ -4937,7 +4937,7 @@ scenario('settings-refresh-frozen-layout', async () => {
   const orig = world.bot.settingsOffered.bind(world.bot)
   world.bot.settingsOffered = async (chatId) => {
     pass += 1
-    if (pass <= 2) return { context: false, agentPreset: true, team: true, access: true }
+    if (pass <= 1) return { context: false, agentPreset: true, team: true, access: true }
     return { context: true, agentPreset: true, team: true, access: true }
   }
   world.bot.start()
@@ -4953,7 +4953,11 @@ scenario('settings-refresh-frozen-layout', async () => {
   const refresh = before.find((row) => String(row.callback_data).endsWith(':r'))
   await world.bot.handle(readUpdate(press('42', '42', refresh.callback_data)))
   const after = lastKeyboard(world.api).flat()
-  assert.deepEqual(layoutOf(after), layoutOf(before), 'refresh must not insert new keyboard rows')
+  assert.deepEqual(
+    layoutOf(after),
+    layoutOf(before),
+    'settings-refresh-frozen-layout: refresh must not insert new keyboard rows',
+  )
   world.bot.settingsOffered = orig
 })
 
