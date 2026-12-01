@@ -2540,7 +2540,7 @@ async function pickerScenarios () {
         && /still loading|ещё загружается/i.test(String(call.body?.text ?? ''))
       )),
       true,
-      'premount brief callback answers allowlisted private chats',
+      'cb-premount-private: premount brief callback answers allowlisted private chats',
     )
     assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
 
@@ -2560,7 +2560,7 @@ async function pickerScenarios () {
           && /still loading|ещё загружается/i.test(String(call.body?.text ?? ''))
         )),
         true,
-        'premount brief reply still answers when the allowlist cannot be read yet',
+        'grant-store-cold: premount brief reply still answers when the allowlist cannot be read yet',
       )
       assert.match(warnings.join('\n'), /allowlist unreadable/)
     } finally {

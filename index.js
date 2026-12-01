@@ -2668,7 +2668,7 @@ export async function apply (ctx) {
         for (const chatId of chats) {
           const current = await getChatMenuButton({ token, chatId })
           if (!current.ok) {
-            ctx.logger.warn(`mobile access: could not read the menu button of one chat: ${current.description}`)
+            logTelegramBot(ctx.logger, `could not read the menu button of one chat: ${current.description}`)
             continue
           }
           if (current.button.type === 'commands') continue
