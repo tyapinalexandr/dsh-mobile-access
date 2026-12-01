@@ -13,12 +13,17 @@ import { homedir } from 'node:os'
 
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
 import {
-  MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
-  renderAccessMenu, renderFastMenu, renderStatus, renderWorkspaceList, workspaceButtonLabel, workspaceLabel,
+  MENU_CAP, MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
+  renderAccessMenu, renderFastMenu, renderStatus, renderStatusFacts, renderSettings, renderContextTiersMenu,
+  renderAgentPresetsMenu, agentPresetDisplayName, formatTokenCount, formatContextStatusLine, resolvePreferredContextTier,
+  readContextPreference, formatContextDefaultLabel,
+  renderWorkspaceList, workspaceButtonLabel, workspaceLabel,
   workspaceStatus,
 } from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
+import { PLAN_3_4_EN, PLAN_3_4_RU } from './plan-3-4-strings.mjs'
 import { readUpdate } from '../webhook.js'
+import { cordisLikeBotContext } from './cordis-like-ctx.mjs'
 
 // Deliberately synthetic: every Bot API call in this file goes to a stub, and a
 // realistic literal in a public repository is the kind of string scanners lift.
@@ -116,13 +121,38 @@ function makeWorld (options = {}) {
     selectError: undefined,
     async list () { return { items: controller.sessions } },
     createCalls: [],
+    resolveAgentCalls: [],
     async create (request = {}) {
+      if (typeof request.workspaceId === 'string' && request.workspaceId !== ''
+        && typeof request.cwd === 'string' && request.cwd !== '') {
+        throw Object.assign(new Error('gateway/bad-request'), { code: 'gateway/bad-request' })
+      }
       controller.createCalls.push(request)
       if (controller.createError !== undefined) throw controller.createError
+      if (options.agentPresetReturn !== undefined
+        && typeof request.agentPreset === 'string' && request.agentPreset !== '') {
+        return await Promise.resolve(options.agentPresetReturn(request))
+      }
+      if (typeof request.sessionId === 'string' && request.sessionId !== '') {
+        const kept = controller.sessions.find((entry) => entry.sessionId === request.sessionId)
+        if (kept !== undefined) {
+          if (typeof request.agentPreset === 'string') kept.agentPreset = request.agentPreset
+          if (typeof request.workspaceId === 'string') kept.workspaceId = request.workspaceId
+          return { sessionId: request.sessionId }
+        }
+      }
       const sessionId = `new-${String(controller.sessions.length)}`
       // A created Session starts blank, and the Host reports it as such: it has
       // no history and no title until the first prompt.
-      controller.sessions.push({ sessionId, origin: 'main', blank: true, projections: { values: { title: '' } } })
+      const session = {
+        sessionId,
+        origin: 'main',
+        blank: true,
+        projections: { values: { title: '' } },
+        ...request.workspaceId !== undefined ? { workspaceId: request.workspaceId } : {},
+        ...request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {},
+      }
+      controller.sessions.push(session)
       return { sessionId }
     },
     // The public SessionController method opens with `signal.throwIfAborted()`,
@@ -152,7 +182,18 @@ function makeWorld (options = {}) {
         }],
       }
     },
-    async state () { return controller.runState },
+    async state () {
+      if (controller.stateError !== undefined) throw controller.stateError
+      return controller.runState
+    },
+    async resolveAgent (request) {
+      if (controller.resolveAgentError !== undefined) return controller.resolveAgentError
+      if (typeof request !== 'string' || request === '') {
+        return { error: 'gateway/bad-request' }
+      }
+      controller.resolveAgentCalls.push(request)
+      return { agent: { id: `agent:${request}`, sessionId: request } }
+    },
     // A scenario supplies the projection values its header reads — the workspace,
     // the context window — and the rest stay as a live Host would report them.
     async projections () {
@@ -207,7 +248,7 @@ function makeWorld (options = {}) {
       records.delete(key)
     },
   }
-  const ctx = {
+  const ctx = cordisLikeBotContext({
     credentials,
     sessionController: controller,
     fileUploads: uploadService,
@@ -222,7 +263,7 @@ function makeWorld (options = {}) {
     // which is how a Host without the service behaves: the header then prints the
     // unknown word rather than inventing a value.
     get (name) { return services[name] },
-  }
+  })
   // The archive is the Workspace registry's set, so the fake Host keeps one and
   // hands it in the way the mount point does. `undefined` models a Host whose
   // registry cannot answer at all, and then no list may be drawn: an archived
@@ -416,7 +457,7 @@ scenario('the command menu carries descriptions, not separators', async () => {
   // The menu is ordered by use, and `/start` is left out on purpose: it only
   // prints the same help text `/help` does, so an entry for it is one tap of noise.
   const names = commandPayload(botMessages('en')).map((entry) => entry.command)
-  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
+  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'help'])
   assert.deepEqual(commandPayload(botMessages('ru')).map((entry) => entry.command), names,
     'both languages publish the same order')
   assert.equal(names.includes('start'), false, '/start is not published')
@@ -1229,9 +1270,14 @@ function fastProviderWorld (options = {}) {
       revision,
       value: {
         liveCatalog: [
-          { id: 'deepseek-flash', hasFast: true },
+          {
+            id: 'deepseek-flash',
+            hasFast: true,
+            contextTiers: ['200k', '1m'],
+          },
           { id: 'deepseek-pro', hasFast: false },
         ],
+        context: '200k',
         modelOptions: valueModelOptions(),
         apiKey: 'must-not-appear-in-replies',
       },
@@ -1260,7 +1306,20 @@ function fastProviderWorld (options = {}) {
       settingsPath: [],
     }],
   }
-  const world = makeWorld({ services: { settings, llm, ...options.services } })
+  const {
+    services: extraServices = {},
+    onMutate: _onMutate,
+    pinMergedAfterMutate: _pin,
+    revision: _revision,
+    baseModelOptions: _base,
+    userModelOptions: _user,
+    modelOptions: _modelOptions,
+    ...makeOptions
+  } = options
+  const world = makeWorld({
+    ...makeOptions,
+    services: { settings, llm, ...extraServices },
+  })
   return { world, mutateCalls, readUserModelOptions: () => userModelOptions }
 }
 
@@ -2490,7 +2549,7 @@ scenario('the command menu omits /restart until a restart can run, and an unchan
   const withRestart = present.api.filter((call) => call.method === 'setMyCommands')
   assert.equal(withRestart.length, 2)
   assert.deepEqual(withRestart[0].params.commands.map((entry) => entry.command),
-    ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
+    ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'restart', 'help'])
   assert.equal(withRestart[0].params.commands.find((entry) => entry.command === 'restart').description,
     'restart DSH; running turns will be interrupted')
   assert.equal(withRestart[1].params.language_code, 'ru')
@@ -2514,9 +2573,9 @@ scenario('the command menu omits /restart until a restart can run, and an unchan
 })
 
 scenario('commandPayload keeps the everyday menu unless a restart is offered', async () => {
-  assert.deepEqual(botCommands(), ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
+  assert.deepEqual(botCommands(), ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'help'])
   assert.deepEqual(botCommands({ restart: true }),
-    ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
+    ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'restart', 'help'])
   for (const locale of ['en', 'ru']) {
     const commands = commandPayload(botMessages(locale, { restart: true }), { restart: true })
     const restart = commands.find((entry) => entry.command === 'restart')
@@ -2984,7 +3043,7 @@ scenario('the command menu lists /access only while permissionPresets is compose
   present.bot.start()
   await flush()
   const names = present.api.filter((call) => call.method === 'setMyCommands')[0].params.commands.map((e) => e.command)
-  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'access', 'help'])
+  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'access', 'help'])
   assert.match(botMessages('en', { access: true }).help, /\/access — permission mode/)
 })
 
@@ -3650,6 +3709,194 @@ scenario('/status shows the working directory in English and Russian', async () 
   assert.match(sentTexts(world.api).at(-1), /Рабочая область: ~\/dsh-reboot/)
 })
 
+function settingsContextWorld (options = {}) {
+  agentTeams.calls = []
+  const presets = [
+    { id: 'standard', name: 'Standard' },
+    { id: 'cordis', name: 'Cordis' },
+    ...(options.extraPresets ?? []),
+  ]
+  const agentPresets = options.agentPresetsService ?? {
+    list: () => ({ presets, defaultId: 'standard' }),
+    catalog: () => ({ presets, defaultId: 'standard' }),
+    defaultId: 'standard',
+  }
+  const built = fastProviderWorld({
+    ...options,
+    projectionValues: {
+      agentPreset: { currentValue: 'standard' },
+      agentTeam: { enabled: false },
+      ...(options.projectionValues ?? {}),
+    },
+    services: {
+      agentPresets,
+      agentTeams: {
+        setEnabled: (...args) => {
+          agentTeams.calls.push(args)
+        },
+      },
+      ...(options.services ?? {}),
+    },
+  })
+  if (options.injectDefaultCwd !== false) {
+    const { world } = built
+    const listed = world.controller.list.bind(world.controller)
+    world.controller.list = async (...args) => {
+      const answer = await listed(...args)
+      for (const item of answer.items ?? []) {
+        if (item.origin === 'main' && (item.cwd === undefined || item.cwd === '')) {
+          item.cwd = '/tmp/project'
+        }
+      }
+      return answer
+    }
+  }
+  return built
+}
+
+function settingsContextButton (api) {
+  return lastKeyboard(api)?.flat().find((row) => String(row.callback_data).match(/^k:[^:]+:nav$/))
+}
+
+function settingsPresetShortcut (api) {
+  return lastKeyboard(api)?.flat().find((row) => String(row.callback_data).match(/^s:[^:]+:e$/))
+}
+
+const agentTeams = { calls: [] }
+
+scenario('status idle wording is explicit in English and Russian', () => {
+  assert.equal(botMessages('en').statusIdle, 'Waiting for a message.')
+  assert.equal(botMessages('ru').statusIdle, 'Ожидает сообщения.')
+})
+
+scenario('formatTokenCount shortens large windows', () => {
+  assert.equal(formatTokenCount(200_000), '200k')
+  assert.equal(formatTokenCount(1_000_000), '1M')
+})
+
+scenario('agentPresetDisplayName maps known presets', () => {
+  const en = botMessages('en')
+  assert.equal(agentPresetDisplayName('standard', en), 'Standard mode')
+  assert.equal(agentPresetDisplayName('cordis', en), 'Creator mode')
+  assert.equal(agentPresetDisplayName('custom-id', en), 'custom-id')
+})
+
+scenario('extended /status names only the model id and offers chat settings', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Model: deepseek-flash/)
+  assert.doesNotMatch(text, /DeepSeek/)
+  assert.match(text, /Waiting for a message\./)
+  assert.match(text, /Context window: 200k/)
+  const keys = lastKeyboard(world.api)?.flat().map((row) => row.callback_data) ?? []
+  assert.ok(keys.includes('a:settings'))
+})
+
+scenario('/settings mirrors facts and opens context tiers', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Chat settings/)
+  assert.match(text, /Fast mode is changed in \/model/)
+  const contextButton = settingsContextButton(world.api)
+  assert.ok(contextButton !== undefined)
+  await world.bot.handle(readUpdate(press('42', '42', contextButton.callback_data)))
+  assert.match(sentTexts(world.api).at(-1), /Context window/)
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:\d+$/))
+  assert.ok(tier !== undefined)
+})
+
+scenario('a context tier write updates modelOptions and clears the cached window', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const contextButton = settingsContextButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', contextButton.callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  assert.deepEqual(mutateCalls[0].ops[0].value['deepseek-flash']?.context, '1m')
+  const edits = sentTexts(world.api).filter((line) => /Window for deepseek-flash/.test(line))
+  assert.ok(edits.length > 0)
+})
+
+scenario('agent preset apply reuses a blank session and keeps workspace', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld({
+    workspaces: [{ id: 'ws-demo', path: '/tmp/ws', sessionIds: ['new-1'] }],
+    agentPresetReturn: (request) => {
+      assert.equal(request.agentPreset, 'cordis')
+      assert.equal(request.sessionId, 'new-1')
+      return { sessionId: request.sessionId ?? 'new-1', agentPreset: 'cordis' }
+    },
+  })
+  world.controller.sessions = [{
+    sessionId: 'new-1',
+    origin: 'main',
+    blank: true,
+    workspaceId: 'ws-demo',
+    cwd: '/tmp/project',
+    projections: { values: { title: '' } },
+  }]
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 'new-1' }, locales: {}, workspaces: {} },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const settingsKeys = lastKeyboard(world.api)?.flat() ?? []
+  assert.ok(settingsKeys.length > 0, 'settings menu has buttons')
+  const modeButton = settingsPresetShortcut(world.api)
+  assert.ok(modeButton !== undefined, 'agent mode shortcut is offered')
+  await world.bot.handle(readUpdate(press('42', '42', modeButton.callback_data)))
+  const preset = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('e:'))
+  await world.bot.handle(readUpdate(press('42', '42', preset.callback_data)))
+  assert.equal(world.controller.createCalls.length, 1)
+  assert.equal(world.controller.createCalls[0].workspaceId, 'ws-demo')
+})
+
+scenario('/status reports unknown turn state when state() throws', async () => {
+  const world = makeWorld()
+  world.controller.state = async () => { throw new Error('unavailable') }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Turn state is unknown\./)
+  assert.doesNotMatch(text, /Waiting for a message\./)
+})
+
+scenario('teamwork toggles through resolveAgent without a confirmation step', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const on = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^t:.*:1$/))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(agentTeams.calls.length, 1)
+  const sessionId = world.controller.createCalls.at(-1)?.sessionId
+    ?? world.controller.sessions.at(-1)?.sessionId
+  assert.equal(agentTeams.calls[0].length ?? 2, 2)
+  assert.deepEqual(agentTeams.calls[0][0], { id: `agent:${sessionId}`, sessionId })
+  assert.equal(agentTeams.calls[0][1], true)
+  assert.equal(world.controller.resolveAgentCalls.at(-1), sessionId)
+  const teamLine = sentTexts(world.api).find((line) => /Agent teamwork/.test(line) && /on/.test(line))
+  assert.ok(teamLine !== undefined, 'team acknowledgement was edited into the message')
+})
+
 scenario('renderStatus names an unknown workspace honestly', () => {
   const messages = botMessages('en')
   const text = renderStatus({
@@ -3660,6 +3907,1207 @@ scenario('renderStatus names an unknown workspace honestly', () => {
     messages,
   })
   assert.match(text, /Workspace: unknown/)
+})
+
+scenario('status-fields', () => {
+  const messages = botMessages('en')
+  const contextStatusLine = formatContextStatusLine({
+    selected: '256k',
+    selectedTokens: 256000,
+    measured: 256000,
+    used: { contextWindow: 256000, projectedTokens: 30720 },
+  }, messages)
+  assert.match(contextStatusLine, /~30\.?\d*k used/)
+  assert.match(contextStatusLine, /\(12%\)/)
+  const lines = renderStatusFacts({
+    facts: {
+      session: { title: 'Demo' },
+      workspace: '~/demo',
+      model: { model: 'deepseek-flash' },
+      contextStatusLine,
+      reasoning: { offered: true, effortName: 'Low' },
+      fast: { offered: true, on: false },
+      access: 'Read only',
+      agentPreset: 'Creator mode',
+      agentTeam: true,
+    },
+    messages,
+  })
+  const text = lines.join('\n')
+  assert.match(text, /Thinking:/)
+  assert.match(text, /Agent mode: Creator mode/)
+  assert.match(text, /Agent teamwork: on/)
+})
+
+scenario('status-running', async () => {
+  const { world } = settingsContextWorld()
+  world.controller.runState = { running: true, queue: [1], pendingInput: [] }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.match(sentTexts(world.api).at(-1), /A turn is running\./)
+})
+
+scenario('status-unknown', async () => {
+  const world = makeWorld()
+  world.controller.state = async () => { throw new Error('unavailable') }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.match(sentTexts(world.api).at(-1), /Turn state is unknown\./)
+})
+
+scenario('preset-null', () => {
+  const messages = botMessages('en')
+  const label = messages.presetDefaultMark.replace('{mode}', agentPresetDisplayName('standard', messages))
+  const lines = renderStatusFacts({
+    facts: {
+      session: { title: 'Demo' },
+      model: { model: 'm' },
+      contextStatusLine: '256k',
+      reasoning: { offered: false },
+      fast: { offered: false },
+      agentPreset: label,
+    },
+    messages,
+  })
+  assert.match(lines.join('\n'), /Standard mode \(default\)/)
+})
+
+scenario('commands', async () => {
+  assert.ok(botCommands().includes('settings'))
+  assert.ok(botCommands().includes('status'))
+})
+
+scenario('strings-en', () => {
+  const en = botMessages('en')
+  for (const [key, expected] of Object.entries(PLAN_3_4_EN)) {
+    assert.equal(en[key], expected, `EN ${key}`)
+  }
+})
+
+scenario('strings-ru', () => {
+  const ru = botMessages('ru')
+  for (const [key, expected] of Object.entries(PLAN_3_4_RU)) {
+    assert.equal(ru[key], expected, `RU ${key}`)
+  }
+})
+
+scenario('context-redraw', async () => {
+  const { world, mutateCalls } = settingsContextWorld({
+    projectionValues: { contextPressure: { contextWindow: 1_000_000, projectedTokens: 40_000 } },
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    pinMergedAfterMutate: { modelOptions: { 'deepseek-flash': { fast: false, context: '200k' } } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.match(sentTexts(world.api).at(-1), /1M → 200k|1m → 200k/i)
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  assert.match(sentTexts(world.api).at(-1), /from the next request|со следующего запроса/)
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:0$/))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.match(sentTexts(world.api).at(-1), /200k/)
+})
+
+scenario('context-write', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  assert.deepEqual(mutateCalls[0].ops[0].value['deepseek-flash']?.context, '1m')
+})
+
+scenario('context-warn-low-fill', async () => {
+  const messages = botMessages('en')
+  const view = renderContextTiersMenu({
+    tiers: ['200k', '1m'],
+    selected: '1m',
+    fallbackId: '1m',
+    explicitTier: undefined,
+    menuId: 'm',
+    messages,
+    usedTokens: 40_000,
+  })
+  assert.doesNotMatch(view.text, /smaller than the current fill/)
+  const warned = view.markup.inline_keyboard.flat().find((row) => String(row.text).includes('⚠️'))
+  assert.equal(warned, undefined)
+  const { world } = settingsContextWorld({
+    projectionValues: { contextPressure: { contextWindow: 1_000_000, projectedTokens: 40_000 } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  assert.doesNotMatch(sentTexts(world.api).at(-1), /smaller than the current fill|меньше текущей заполненности/i)
+})
+
+scenario('context-warn', async () => {
+  const messages = botMessages('en')
+  const view = renderContextTiersMenu({
+    tiers: ['200k', '1m'],
+    selected: '1m',
+    fallbackId: '1m',
+    explicitTier: '1m',
+    menuId: 'm',
+    messages,
+    usedTokens: 450_000,
+  })
+  assert.match(view.text, /smaller than the current fill/)
+  const warned = view.markup.inline_keyboard.flat().find((row) => String(row.text).includes('⚠️'))
+  assert.ok(warned !== undefined)
+  const { world } = settingsContextWorld({
+    projectionValues: { contextPressure: { contextWindow: 1_000_000, projectedTokens: 450_000 } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const small = lastKeyboard(world.api).flat().find((row) => String(row.text).startsWith('⚠️'))
+  assert.ok(small !== undefined)
+  await world.bot.handle(readUpdate(press('42', '42', small.callback_data)))
+  const ack = sentTexts(world.api).find((line) => /may compact history|может сжать|smaller than this chat/i.test(line))
+  assert.ok(ack !== undefined)
+})
+
+scenario('context-tier-max-unsorted', () => {
+  assert.equal(resolvePreferredContextTier(['1m', '200k'], 'max'), '1m')
+  assert.equal(resolvePreferredContextTier(['1m', '200k'], '1M'), '1m')
+  assert.equal(resolvePreferredContextTier(['200k', '1m'], 'max'), '1m')
+})
+
+scenario('context-default-unset', async () => {
+  const { world, mutateCalls } = settingsContextWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false, context: '1m' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const defaultBtn = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':d'))
+  await world.bot.handle(readUpdate(press('42', '42', defaultBtn.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  const op = mutateCalls[0].ops[0]
+  if (op.op === 'set') {
+    assert.equal(op.value['deepseek-flash']?.context, undefined)
+  } else {
+    assert.equal(op.op, 'unset')
+  }
+})
+
+scenario('context-single-checkmark', () => {
+  const messages = botMessages('en')
+  const explicit = renderContextTiersMenu({
+    tiers: ['200k', '1m'],
+    selected: '1m',
+    fallbackId: '1m',
+    explicitTier: '1m',
+    menuId: 'm',
+    messages,
+    usedTokens: 40_000,
+  })
+  const explicitChecks = explicit.markup.inline_keyboard.flat().filter((row) => String(row.text).includes('✓'))
+  assert.equal(explicitChecks.length, 1)
+  assert.match(String(explicitChecks[0].text), /1m/)
+  const implicit = renderContextTiersMenu({
+    tiers: ['200k', '1m'],
+    selected: '1m',
+    fallbackId: '1m',
+    explicitTier: undefined,
+    menuId: 'm',
+    messages,
+    usedTokens: 40_000,
+  })
+  const implicitChecks = implicit.markup.inline_keyboard.flat().filter((row) => String(row.text).includes('✓'))
+  assert.equal(implicitChecks.length, 1)
+  assert.match(String(implicitChecks[0].text), /Default/)
+})
+
+scenario('context-default-label', async () => {
+  const messages = botMessages('en')
+  const prev = process.env.DSH_CURSOR_CONTEXT
+  process.env.DSH_CURSOR_CONTEXT = '200k'
+  try {
+    const { world } = settingsContextWorld()
+    world.bot.start()
+    await flush()
+    await world.bot.handle(readUpdate(message('42', '42', '/new')))
+    await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+    await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+    const button = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':d'))
+    assert.ok(button !== undefined)
+    assert.match(String(button.text), /Default \(200k\)/)
+  } finally {
+    if (prev === undefined) delete process.env.DSH_CURSOR_CONTEXT
+    else process.env.DSH_CURSOR_CONTEXT = prev
+  }
+  const line = formatContextStatusLine({ selected: '256k', measured: 256000 }, messages)
+  assert.equal(line, '256k')
+})
+
+scenario('context-model-changed', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const menuId = settingsContextButton(world.api).callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  world.controller.selection = { provider: 'deepseek', model: 'deepseek-pro', reasoningEffort: 'low' }
+  await world.bot.handle(readUpdate(press('42', '42', `k:${menuId}:0`)))
+  const stale = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(stale?.params?.text ?? ''), /out of date|устарел/i)
+})
+
+scenario('context-hidden', async () => {
+  const { world } = fastProviderWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: { 'deepseek-flash': { context: '256k' } },
+    services: {
+      settings: {
+        describe: () => [{
+          ns: 'llm-deepseek',
+          revision: 1,
+          value: {
+            liveCatalog: [{ id: 'deepseek-flash', hasFast: true, contextTiers: [{ id: '256k', tokens: 256000 }] }],
+            modelOptions: { 'deepseek-flash': { context: '256k' } },
+          },
+          user: {},
+          base: {},
+        }],
+      },
+      llm: { listConfigurableProviders: () => [{ provider: 'deepseek', settingsNs: 'llm-deepseek', settingsPath: [] }] },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  assert.equal(settingsContextButton(world.api), undefined)
+})
+
+scenario('context-cache-reset', async () => {
+  let resolveCount = 0
+  const { world, mutateCalls } = settingsContextWorld({
+    services: {
+      llm: {
+        listConfigurableProviders: () => [{ provider: 'deepseek', settingsNs: 'llm-deepseek', settingsPath: [] }],
+        async resolveModelInfo () {
+          resolveCount += 1
+          return { context: { contextWindow: resolveCount === 1 ? 1_000_000 : 200_000 } }
+        },
+      },
+    },
+    projectionValues: {},
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const key = 'deepseek\u0000deepseek-flash'
+  await world.bot.headerFor('42', 'answer')
+  assert.equal(world.bot.headerWindows.get(key), 1_000_000)
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:0$/))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  await world.bot.headerFor('42', 'answer')
+  assert.ok(resolveCount >= 2)
+  assert.equal(world.bot.headerWindows.get(key), 200_000)
+})
+
+scenario('fast-line', async () => {
+  const { world } = settingsContextWorld({ userModelOptions: { 'deepseek-flash': { fast: true, context: '256k' } } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.match(sentTexts(world.api).at(-1), /Fast mode: on/)
+})
+
+scenario('preset-blank-registry', async () => {
+  const { world } = settingsContextWorld({
+    workspaces: [{ id: 'ws-reg', path: '/tmp/ws', sessionIds: ['new-1'] }],
+  })
+  world.controller.create = async (request = {}) => {
+    world.controller.createCalls.push(request)
+    return { sessionId: request.sessionId ?? 'new-1', agentPreset: request.agentPreset }
+  }
+  world.controller.sessions = [{ sessionId: 'new-1', blank: true, workspaceId: 'ws-reg', projections: { values: { title: '' } } }]
+  world.records.set(CHAT_RECORD, { kind: 'grant', payload: { version: 1, chats: { 42: 'new-1' }, locales: {}, workspaces: {} } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[0].callback_data)))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
+  const req = world.controller.createCalls.at(-1)
+  assert.equal(req?.workspaceId, 'ws-reg')
+  assert.equal(req?.cwd, undefined)
+})
+
+scenario('preset-blank-cwd', async () => {
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({ sessionId: request.sessionId ?? 's-blank', agentPreset: request.agentPreset }),
+  })
+  world.controller.sessions = [{ sessionId: 's-blank', blank: true, cwd: '/tmp/project', workspaceId: 'ws1', projections: { values: { title: '' } } }]
+  world.records.set(CHAT_RECORD, { kind: 'grant', payload: { version: 1, chats: { 42: 's-blank' }, locales: {}, workspaces: {} } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
+  const lastCreate = world.controller.createCalls.at(-1)
+  assert.equal(lastCreate?.cwd, '/tmp/project')
+  assert.equal(lastCreate?.workspaceId, undefined)
+})
+
+scenario('preset-started', async () => {
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({ sessionId: 'new-started', agentPreset: request.agentPreset }),
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const prior = world.bot.bindings.get('42')
+  const session = world.controller.sessions.find((entry) => entry.sessionId === prior)
+  assert.ok(session !== undefined, `bound session ${prior}`)
+  session.blank = false
+  session.cwd = '/tmp/ws'
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  assert.match(sentTexts(world.api).at(-1), /fixed by the first message/)
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
+  await flush()
+  const created = world.controller.createCalls.find((call) => call.agentPreset === 'cordis')
+  assert.ok(created !== undefined)
+  assert.equal(created.sessionId, undefined)
+  assert.equal(created.cwd, '/tmp/ws')
+  assert.notEqual(world.bot.bindings.get('42'), prior)
+})
+
+scenario('preset-explicit', async () => {
+  const { world } = settingsContextWorld({
+    projectionValues: { agentPreset: 'cordis' },
+    agentPresetReturn: (request) => ({ sessionId: 's1', agentPreset: request.agentPreset }),
+  })
+  world.controller.sessions[0].sessionId = 's1'
+  world.controller.sessions[0].blank = false
+  world.records.set(CHAT_RECORD, { kind: 'grant', payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: {} } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
+  const note = sentTexts(world.api).find((t) => /Creator mode|Agent mode/.test(t))
+  assert.ok(note !== undefined)
+})
+
+scenario('preset-errors', async () => {
+  const { world } = settingsContextWorld()
+  const baseCreate = world.controller.create.bind(world.controller)
+  world.controller.create = async (request) => {
+    if (request.agentPreset !== undefined) throw new Error('create refused')
+    return baseCreate(request)
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
+  const stale = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(stale?.params?.text ?? ''), /Could not change the agent mode/)
+})
+
+scenario('preset-raced', async () => {
+  const { world } = settingsContextWorld()
+  world.controller.create = async (request) => {
+    await new Promise((resolve) => { setTimeout(resolve, 80) })
+    return { sessionId: request.sessionId ?? 's1', agentPreset: request.agentPreset }
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const data = lastKeyboard(world.api).flat()[1].callback_data
+  const first = world.bot.handle(readUpdate(press('42', '42', data)))
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  const busy = world.api.filter((call) => call.method === 'answerCallbackQuery').map((call) => call.params?.text).filter(Boolean)
+  assert.ok(busy.some((line) => /still being handled|ещё выполняется/.test(String(line))))
+  await first
+  await flush()
+})
+
+scenario('preset-not-applied', async () => {
+  const { world } = settingsContextWorld({
+    agentPresetReturn: () => ({ sessionId: 'new-mismatch', agentPreset: 'standard' }),
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const prior = world.bot.bindings.get('42')
+  const started = world.controller.sessions.find((entry) => entry.sessionId === prior)
+  assert.ok(started !== undefined, `bound session ${prior}`)
+  started.blank = false
+  started.cwd = '/tmp/project'
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
+  await flush()
+  const edited = world.api.filter((call) => call.method === 'editMessageText')
+    .map((call) => call.params?.text ?? '')
+    .find((line) => /was not applied|не применён/i.test(String(line)))
+  assert.ok(edited !== undefined)
+  assert.equal(world.bot.bindings.get('42'), 'new-mismatch')
+  assert.notEqual(world.bot.bindings.get('42'), prior)
+})
+
+scenario('preset-same-chat-defensive', async () => {
+  // Defensive (plan): same bound chat / sessionId, but create returns another agentPreset.
+  const { world } = settingsContextWorld({
+    workspaces: [{ id: 'ws1', title: 'Demo', path: '/tmp/project', sessionIds: ['s1'] }],
+    agentPresetReturn: (request) => ({
+      sessionId: request.sessionId ?? 's1',
+      agentPreset: 'standard',
+    }),
+  })
+  world.controller.sessions[0].sessionId = 's1'
+  world.controller.sessions[0].blank = false
+  world.controller.sessions[0].workspaceId = 'ws1'
+  world.records.set(CHAT_RECORD, { kind: 'grant', payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: {} } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const row = lastKeyboard(world.api).flat().find((btn) => /cordis|Creator/i.test(String(btn.text)))
+  assert.ok(row !== undefined)
+  await world.bot.handle(readUpdate(press('42', '42', row.callback_data)))
+  await flush()
+  const popup = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)?.params?.text
+  const body = sentTexts(world.api).at(-1)
+  assert.match(`${String(popup ?? '')} ${String(body ?? '')}`, /was not applied|не применён/i)
+})
+
+scenario('preset-hidden', async () => {
+  const { world } = fastProviderWorld({ services: { agentPresets: undefined } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  assert.equal(settingsPresetShortcut(world.api), undefined)
+  const oldId = world.bot.menus.put('42', { kind: 'agent-presets', sessionId: world.bot.bindings.get('42'), presets: [{ id: 'cordis' }] })
+  await world.bot.handle(readUpdate(press('42', '42', `e:${oldId}:0`)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer?.params?.text ?? ''), /out of date|устарел/i)
+})
+
+scenario('preset-conflict', async () => {
+  const err = Object.assign(new Error('settings conflict'), { code: 'SETTINGS_CONFLICT' })
+  const { world } = settingsContextWorld()
+  const baseCreate = world.controller.create.bind(world.controller)
+  world.controller.create = async (request) => {
+    if (request.agentPreset !== undefined) throw err
+    return baseCreate(request)
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer?.params?.text ?? ''), /was not applied|не применён/i)
+})
+
+scenario('preset-no-place', async () => {
+  const { world } = settingsContextWorld({ noArchive: true, injectDefaultCwd: false })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const session = world.controller.sessions.at(-1)
+  session.blank = false
+  delete session.workspaceId
+  delete session.cwd
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer?.params?.text ?? ''), /Could not tell this chat's workspace|определить рабочую область/i)
+})
+
+scenario('team-toggle', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
+  await world.bot.handle(readUpdate(press('42', '42', toggle.callback_data)))
+  assert.equal(agentTeams.calls.length, 1)
+  assert.deepEqual(agentTeams.calls[0][0], { id: `agent:${sessionId}`, sessionId })
+  assert.equal(agentTeams.calls[0][1], true)
+  assert.equal(world.controller.resolveAgentCalls.at(-1), sessionId)
+})
+
+scenario('team-resolve-error', async () => {
+  const { world } = settingsContextWorld()
+  world.controller.resolveAgent = async () => ({ error: 'no agent' })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
+  await world.bot.handle(readUpdate(press('42', '42', toggle.callback_data)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer?.params?.text ?? ''), /Could not change teamwork|no agent/)
+})
+
+scenario('team-hidden', async () => {
+  const { world } = settingsContextWorld({ services: { agentTeams: undefined } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  assert.ok(lastKeyboard(world.api).flat().every((row) => !String(row.callback_data).startsWith('t:')))
+})
+
+scenario('kind-check', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const refresh = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':r'))
+  const settingsId = refresh.callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const contextId = lastKeyboard(world.api).flat()[0].callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', `s:${settingsId}:e`)))
+  const agentMenuId = lastKeyboard(world.api).flat()[0].callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', `k:${settingsId}:0`)))
+  let stale = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(stale?.params?.text ?? ''), /out of date|устарел/i)
+  await world.bot.handle(readUpdate(press('42', '42', `e:${contextId}:0`)))
+  stale = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(stale?.params?.text ?? ''), /out of date|устарел/i)
+  await world.bot.handle(readUpdate(press('42', '42', `t:${agentMenuId}:1`)))
+  stale = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(stale?.params?.text ?? ''), /out of date|устарел/i)
+})
+
+scenario('double-tap', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':1'))
+  await Promise.all([
+    world.bot.handle(readUpdate(press('42', '42', tier.callback_data))),
+    world.bot.handle(readUpdate(press('42', '42', tier.callback_data))),
+  ])
+  await flush()
+  assert.equal(mutateCalls.length, 1)
+  const busy = world.api.filter((call) => call.method === 'answerCallbackQuery').map((c) => c.params?.text).filter(Boolean)
+  assert.ok(busy.some((line) => /still being handled|ещё выполняется/.test(String(line))))
+})
+
+function pushOtherBindingSession (world, sessionId = 's-other') {
+  world.controller.sessions.push({
+    sessionId,
+    origin: 'main',
+    blank: true,
+    projections: { values: { title: 'Other chat' } },
+  })
+  world.bot.bindings.set('42', sessionId)
+}
+
+async function assertStaleBindingPress (world, mutateCalls, callbackData) {
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  const sendsBefore = world.api.filter((call) => call.method === 'sendMessage').length
+  const createsBefore = world.controller.createCalls.length
+  const mutatesBefore = mutateCalls.length
+  await world.bot.handle(readUpdate(press('42', '42', callbackData)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+  assert.equal(world.api.filter((call) => call.method === 'sendMessage').length, sendsBefore)
+  assert.equal(world.controller.createCalls.length, createsBefore)
+  assert.equal(mutateCalls.length, mutatesBefore)
+}
+
+function tieredProviderSettings (layers = {}) {
+  const catalog = [{
+    id: 'deepseek-flash',
+    hasFast: true,
+    contextTiers: ['256k', '500k'],
+  }]
+  const llm = {
+    listConfigurableProviders: () => [{
+      provider: 'deepseek',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [],
+    }],
+  }
+  let revision = 1
+  const settings = {
+    describe: () => [{
+      ns: 'llm-deepseek',
+      revision,
+      value: {
+        liveCatalog: catalog,
+        modelOptions: { 'deepseek-flash': { fast: false } },
+        ...(layers.valueExtras ?? {}),
+      },
+      user: {
+        modelOptions: { 'deepseek-flash': { fast: false } },
+        ...(layers.user ?? {}),
+      },
+      base: {
+        modelOptions: {},
+        ...(layers.base ?? {}),
+      },
+    }],
+    async mutate () {
+      revision += 1
+    },
+  }
+  return { settings, llm }
+}
+
+scenario('stale-binding-k', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:0$/))
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, tier.callback_data)
+})
+
+scenario('stale-binding-s', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const refresh = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':r'))
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, refresh.callback_data)
+})
+
+scenario('stale-binding-s-m', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const model = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':m'))
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, model.callback_data)
+})
+
+scenario('stale-binding-s-e', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const preset = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':e'))
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, preset.callback_data)
+})
+
+scenario('stale-binding-s-a', async () => {
+  const { world, mutateCalls } = settingsContextWorld({
+    services: { permissionPresets: fakePermissionPresets() },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const access = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':a'))
+  assert.ok(access !== undefined)
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, access.callback_data)
+})
+
+scenario('stale-binding-e', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const pick = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('e:'))
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, pick.callback_data)
+})
+
+scenario('stale-binding-t', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
+  pushOtherBindingSession(world)
+  await assertStaleBindingPress(world, mutateCalls, toggle.callback_data)
+})
+
+scenario('team-button-label', () => {
+  const messages = botMessages('en')
+  const offView = renderSettings({
+    facts: { teamEnabled: false },
+    menuId: 'm',
+    messages,
+    offered: { team: true },
+  })
+  const onView = renderSettings({
+    facts: { teamEnabled: true },
+    menuId: 'm',
+    messages,
+    offered: { team: true },
+  })
+  const offBtn = offView.markup.inline_keyboard.flat().find((row) => String(row.callback_data).startsWith('t:'))
+  const onBtn = onView.markup.inline_keyboard.flat().find((row) => String(row.callback_data).startsWith('t:'))
+  assert.match(String(offBtn.text), /off → on/)
+  assert.match(String(onBtn.text), /on → off/)
+  assert.equal(offBtn.callback_data.endsWith(':1'), true)
+  assert.equal(onBtn.callback_data.endsWith(':0'), true)
+})
+
+scenario('context-status-untrusted-preference', () => {
+  const messages = botMessages('en')
+  const line = formatContextStatusLine({
+    selected: '500k',
+    selectedTokens: 500000,
+    measured: 256000,
+    trustSelected: false,
+  }, messages)
+  assert.equal(line, '256k')
+  assert.doesNotMatch(line, /→/)
+})
+
+scenario('context-menu-explicit-tier', async () => {
+  const tiered = tieredProviderSettings({
+    user: { modelOptions: { 'deepseek-flash': { fast: false, context: '256k' } } },
+  })
+  const { world } = settingsContextWorld({ services: { ...tiered } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const rows = lastKeyboard(world.api).flat()
+  const tier256 = rows.find((row) => /256k/.test(String(row.text)))
+  const tier500 = rows.find((row) => /500k/.test(String(row.text)))
+  assert.match(String(tier256?.text ?? ''), /✓/)
+  assert.doesNotMatch(String(tier500?.text ?? ''), /✓/)
+})
+
+scenario('context-default-unreliable-ack', async () => {
+  const messages = botMessages('en')
+  const tiered = tieredProviderSettings()
+  const { world } = settingsContextWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    projectionValues: {
+      contextPressure: { contextWindow: 500000, projectedTokens: 400000 },
+    },
+    services: { ...tiered },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const defaultBtn = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':d'))
+  assert.ok(defaultBtn !== undefined)
+  assert.doesNotMatch(String(defaultBtn.text), /500k/)
+  await world.bot.handle(readUpdate(press('42', '42', defaultBtn.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  const plainDefault = messages.contextSet
+    .replace('{model}', 'deepseek-flash')
+    .replace('{tier}', messages.contextDefaultPlain)
+  assert.ok(text.startsWith(plainDefault), `expected plain default ack, got: ${text.slice(0, 140)}`)
+  assert.doesNotMatch(text.slice(0, plainDefault.length + 40), /500k|⚠️/)
+})
+
+scenario('stale-k-nav-foreign-kind', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const settingsId = lastKeyboard(world.api).flat().find((row) => row.callback_data.startsWith('s:')).callback_data.split(':')[1]
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  await world.bot.handle(readUpdate(press('42', '42', `k:${settingsId}:nav`)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+  assert.match(
+    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)?.params?.text ?? ''),
+    /out of date|устарел/i,
+  )
+})
+
+scenario('stale-k-nav-expired', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const nav = settingsContextButton(world.api)
+  const menuId = nav.callback_data.split(':')[1]
+  world.bot.menus.byId.get(menuId).at = Date.now() - MENU_TTL_MS - 1
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  await world.bot.handle(readUpdate(press('42', '42', nav.callback_data)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+  assert.match(
+    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)?.params?.text ?? ''),
+    /out of date|устарел/i,
+  )
+})
+
+scenario('stale-k-nav-evicted', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const nav = settingsContextButton(world.api)
+  const contextMenuId = nav.callback_data.split(':')[1]
+  assert.ok(world.bot.menus.byId.has(contextMenuId))
+  for (let i = 0; i < MENU_CAP; i += 1) {
+    world.bot.menus.put('42', { kind: 'eviction-probe', i })
+  }
+  assert.equal(world.bot.menus.byId.has(contextMenuId), false)
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  await world.bot.handle(readUpdate(press('42', '42', nav.callback_data)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+  assert.match(
+    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)?.params?.text ?? ''),
+    /out of date|устарел/i,
+  )
+})
+
+scenario('context-unknown-no-guessed-tier', async () => {
+  const tiered = tieredProviderSettings()
+  const { world } = settingsContextWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: {},
+    projectionValues: {
+      contextPressure: { contextWindow: 256000, projectedTokens: 12_000 },
+    },
+    services: { ...tiered },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const text = sentTexts(world.api).at(-1)
+  assert.doesNotMatch(text, /500k/)
+  assert.doesNotMatch(text, /→|from the next request|со следующего запроса/)
+  assert.match(text, /Context window: 256k/)
+  const windowBtn = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':nav'))
+  assert.match(String(windowBtn?.text ?? ''), /256k/)
+  assert.doesNotMatch(String(windowBtn?.text ?? ''), /500k/)
+  await world.bot.handle(readUpdate(press('42', '42', windowBtn.callback_data)))
+  const menuText = sentTexts(world.api).at(-1)
+  assert.doesNotMatch(menuText, /Default \(500k\)/)
+  assert.match(lastKeyboard(world.api).flat()[0].text, /^Default( ✓)?$/)
+})
+
+scenario('context-preference-min', () => {
+  assert.equal(resolvePreferredContextTier(['256k', '500k'], 'min'), '256k')
+  assert.deepEqual(readContextPreference({ context: 'min' }), { preference: 'min', fallbackLabelReliable: true })
+  assert.equal(readContextPreference({}).fallbackLabelReliable, false)
+  const messages = botMessages('en')
+  const labeled = renderContextTiersMenu({
+    tiers: ['256k', '500k'],
+    selected: '256k',
+    fallbackId: '256k',
+    fallbackLabelReliable: true,
+    menuId: 'm',
+    messages,
+    usedTokens: 10_000,
+  })
+  assert.match(labeled.markup.inline_keyboard.flat()[0].text, /Default \(256k\)/)
+  const plain = renderContextTiersMenu({
+    tiers: ['256k', '500k'],
+    selected: '500k',
+    fallbackId: '500k',
+    fallbackLabelReliable: false,
+    menuId: 'm',
+    messages,
+    usedTokens: 10_000,
+  })
+  assert.match(plain.markup.inline_keyboard.flat()[0].text, /^Default( ✓)?$/)
+  assert.equal(formatContextDefaultLabel(messages, '500k', false), 'Default')
+})
+
+scenario('settings-ack-after-team-toggle', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^t:.*:1$/))
+  await world.bot.handle(readUpdate(press('42', '42', toggle.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  assert.match(text, /Agent teamwork.*on/i)
+  assert.match(text, /next step|More agents/i)
+  assert.match(text, /Chat settings/)
+})
+
+scenario('settings-ack-after-context-tier', async () => {
+  const messages = botMessages('en')
+  const tiered = tieredProviderSettings()
+  const { world } = settingsContextWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false, context: '256k' } },
+    services: { ...tiered },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const plainMenu = String(sentTexts(world.api).at(-1) ?? '')
+  assert.doesNotMatch(plainMenu, /Window for .+:.+— in every chat on this model\./)
+  assert.doesNotMatch(plainMenu, /Окно для .+:.+— во всех чатах этой модели\./)
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  const expectedAck = messages.contextSet
+    .replace('{model}', 'deepseek-flash')
+    .replace('{tier}', '500k')
+  assert.ok(text.startsWith(expectedAck), `banner must start with context ack, got: ${text.slice(0, 120)}`)
+  assert.match(text, /\n\n⚙️ Chat settings/)
+})
+
+scenario('settings-ack-after-preset', async () => {
+  const messages = botMessages('en')
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({ sessionId: 's1', agentPreset: request.agentPreset }),
+  })
+  world.controller.sessions[0].sessionId = 's1'
+  world.controller.sessions[0].blank = false
+  world.records.set(CHAT_RECORD, { kind: 'grant', payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: {} } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const plainMenu = String(sentTexts(world.api).at(-1) ?? '')
+  const presetAck = messages.presetSetHere.replace('{mode}', agentPresetDisplayName('cordis', messages))
+  assert.doesNotMatch(plainMenu, new RegExp(`^${presetAck.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis|Creator/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  assert.ok(text.startsWith(presetAck), `banner must start with preset ack, got: ${text.slice(0, 120)}`)
+  assert.match(text, /\n\n⚙️ Chat settings/)
+})
+
+scenario('settings-late-services', async () => {
+  const { world } = settingsContextWorld()
+  const originalGet = world.bot.ctx.get.bind(world.bot.ctx)
+  let servicesReady = false
+  world.bot.ctx.get = (name) => {
+    if ((name === 'settings' || name === 'llm') && !servicesReady) return undefined
+    return originalGet(name)
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  assert.match(sentTexts(world.api).at(-1), /still loading|ещё загружаются/i)
+  servicesReady = true
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  assert.match(sentTexts(world.api).at(-1), /Chat settings|Настройки чата/)
+})
+
+scenario('settings-late-services-keeps-banner', async () => {
+  const messages = botMessages('en')
+  const { world } = settingsContextWorld()
+  const originalGet = world.bot.ctx.get.bind(world.bot.ctx)
+  world.bot.ctx.get = (name) => {
+    if (name === 'settings' || name === 'llm') return undefined
+    return originalGet(name)
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const banner = messages.contextSet.replace('{model}', 'deepseek-flash').replace('{tier}', '500k')
+  await world.bot.refreshSettings('42', messages, 77, banner)
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  assert.match(text, new RegExp(`^${banner.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  assert.match(text, /still loading|Services are still loading/i)
+})
+
+scenario('stale-binding-k-nav', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const nav = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':nav'))
+  pushOtherBindingSession(world)
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  await world.bot.handle(readUpdate(press('42', '42', nav.callback_data)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
+})
+
+scenario('team-resolve-agent-string', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  assert.equal(typeof sessionId, 'string')
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
+  await world.bot.handle(readUpdate(press('42', '42', toggle.callback_data)))
+  assert.equal(world.controller.resolveAgentCalls.length, 1)
+  const resolveArg = world.controller.resolveAgentCalls[0]
+  assert.equal(typeof resolveArg, 'string')
+  assert.equal(resolveArg, sessionId)
+  assert.equal(agentTeams.calls.length, 1)
+  assert.deepEqual(agentTeams.calls[0][0], { id: `agent:${sessionId}`, sessionId })
+  assert.equal(agentTeams.calls[0][1], true)
+})
+
+scenario('settings-busy-after-stale-k', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  await world.bot.handle(readUpdate(press('42', '42', 'k:does-not-exist:0')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:1$/))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+})
+
+scenario('settings-busy-after-stale-e', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({
+      sessionId: 'new-after-stale-e',
+      agentPreset: request.agentPreset,
+    }),
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const prior = world.bot.bindings.get('42')
+  const session = world.controller.sessions.find((entry) => entry.sessionId === prior)
+  assert.ok(session !== undefined)
+  session.blank = false
+  session.cwd = '/tmp/project'
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const agentMenuId = lastKeyboard(world.api).flat()[0].callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', `e:does-not-exist:0`)))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
+  await flush()
+  const created = world.controller.createCalls.find((call) => call.agentPreset === 'cordis')
+  assert.ok(created !== undefined)
+  assert.equal(created.sessionId, undefined)
+})
+
+scenario('settings-busy-after-stale-t', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
+  const toggleId = toggle.callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', `t:does-not-exist:1`)))
+  await world.bot.handle(readUpdate(press('42', '42', `t:${toggleId}:1`)))
+  assert.equal(agentTeams.calls.length, 1)
+})
+
+scenario('preset-running-new-chat', async () => {
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({ sessionId: 'new-running', agentPreset: request.agentPreset }),
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const prior = world.bot.bindings.get('42')
+  const session = world.controller.sessions.find((entry) => entry.sessionId === prior)
+  assert.ok(session !== undefined)
+  session.blank = false
+  session.cwd = '/tmp/ws'
+  world.controller.runState = { running: true, queue: [], pendingInput: [] }
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
+  await flush()
+  const created = world.controller.createCalls.find((call) => call.agentPreset === 'cordis')
+  assert.ok(created !== undefined)
+  assert.equal(created.sessionId, undefined)
+  assert.notEqual(world.bot.bindings.get('42'), prior)
+  const refusal = sentTexts(world.api).find((line) => /was not applied.*running|идёт ход/i.test(String(line)))
+  assert.equal(refusal, undefined)
+})
+
+scenario('denied', async () => {
+  const { world } = settingsContextWorld({ users: ['42'] })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
+  await world.bot.handle(readUpdate(press('99', '99', toggle.callback_data)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer?.params?.text ?? ''), /only answers its owner|только владельцу/i)
+})
+
+scenario('callbacks-fit', () => {
+  const messages = botMessages('en')
+  const view = renderSettings({
+    facts: { contextTierLabel: '256k', teamEnabled: false },
+    menuId: 'menu.1',
+    messages,
+    offered: { context: true, agentPreset: true, team: true, access: true },
+    contextMenuId: 'ctx.1',
+  })
+  assertCallbacksFit(view.markup.inline_keyboard)
 })
 
 scenario('renderWorkspaceList uses shortPath when title is missing', () => {
@@ -3680,8 +5128,16 @@ scenario('renderWorkspaceList uses shortPath when title is missing', () => {
   assert.equal(workspaceLabel(entry, HOME), `~/bare`)
 })
 
+const planOnly = process.env.PLAN_ONLY === '1'
+const planNames = planOnly
+  ? new Set(String(process.env.PLAN_NAMES ?? '').split(',').filter((name) => name !== ''))
+  : null
+
 let failed = 0
+let ran = 0
 for (const { name, run } of scenarios) {
+  if (planNames !== null && !planNames.has(name)) continue
+  ran += 1
   try {
     await run()
     console.log(`ok   ${name}`)
@@ -3691,5 +5147,6 @@ for (const { name, run } of scenarios) {
   }
 }
 
-console.log(`bot: ${String(scenarios.length - failed)}/${String(scenarios.length)} scenarios passed`)
+const total = planNames === null ? scenarios.length : ran
+console.log(`bot: ${String(total - failed)}/${String(total)} scenarios passed`)
 process.exit(failed === 0 ? 0 : 1)
