@@ -3183,7 +3183,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						if (onMountedWait != null) onMountedWait(null);
 						queueMicrotask(runFinish);
 					});
-					if (onMountedWait != null && !seen) onMountedWait(unsubscribe);
+					if (seen) unsubscribe();
+					else if (onMountedWait != null) onMountedWait(unsubscribe);
 				} catch {
 					queueMicrotask(runFinish);
 				}

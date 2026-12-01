@@ -2784,11 +2784,11 @@ async function test14_session_restore_generations () {
     hostS.dispatch('popstate', { type: 'popstate', state: { ma: 'nav', place: placeRestore, seq: hostS.history.state.seq } })
     await settle()
     assert.equal(subscribeGens, 1, 'test 14 sync mounted store opens one subscription')
-    assert.deepEqual(mountStops, [], 'test 14 sync mounted notify during subscribe uses noop unsubscribe')
+    assert.deepEqual(mountStops, [1], 'test 14 sync mounted notify unsubscribes real stop once after subscribe returns')
     handleS.stop()
     assert.deepEqual(
       mountStops,
-      [],
+      [1],
       'test 14 sync mounted notify does not re-register onMountedWait stop for dispose',
     )
   }
