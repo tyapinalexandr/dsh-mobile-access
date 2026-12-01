@@ -23,7 +23,7 @@ import {
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { PLAN_3_4_EN, PLAN_3_4_RU } from './plan-3-4-strings.mjs'
 import { readUpdate } from '../webhook.js'
-import { cordisLikeBotContext } from './cordis-like-ctx.mjs'
+import { cordisLikeInjectContext } from './cordis-like-ctx.mjs'
 
 // Deliberately synthetic: every Bot API call in this file goes to a stub, and a
 // realistic literal in a public repository is the kind of string scanners lift.
@@ -248,7 +248,7 @@ function makeWorld (options = {}) {
       records.delete(key)
     },
   }
-  const ctx = cordisLikeBotContext({
+  const ctx = cordisLikeInjectContext({
     credentials,
     sessionController: controller,
     fileUploads: uploadService,
@@ -4929,6 +4929,32 @@ scenario('settings-ack-after-preset', async () => {
   const text = String(edited?.params?.text ?? '')
   assert.ok(text.startsWith(presetAck), `banner must start with preset ack, got: ${text.slice(0, 120)}`)
   assert.match(text, /\n\n⚙️ Chat settings/)
+})
+
+scenario('settings-refresh-frozen-layout', async () => {
+  const { world } = settingsContextWorld()
+  let pass = 0
+  const orig = world.bot.settingsOffered.bind(world.bot)
+  world.bot.settingsOffered = async (chatId) => {
+    pass += 1
+    if (pass <= 2) return { context: false, agentPreset: true, team: true, access: true }
+    return { context: true, agentPreset: true, team: true, access: true }
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const layoutOf = (rows) => rows.map((row) => {
+    const parts = String(row.callback_data).split(':')
+    return `${parts[0]}:${parts[parts.length - 1]}`
+  })
+  const before = lastKeyboard(world.api).flat()
+  assert.equal(before.some((row) => String(row.callback_data).match(/^k:[^:]+:nav$/)), false)
+  const refresh = before.find((row) => String(row.callback_data).endsWith(':r'))
+  await world.bot.handle(readUpdate(press('42', '42', refresh.callback_data)))
+  const after = lastKeyboard(world.api).flat()
+  assert.deepEqual(layoutOf(after), layoutOf(before), 'refresh must not insert new keyboard rows')
+  world.bot.settingsOffered = orig
 })
 
 scenario('settings-late-services', async () => {

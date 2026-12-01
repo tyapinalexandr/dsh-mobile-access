@@ -2510,9 +2510,7 @@ async function pickerScenarios () {
     // is told to wait (nothing is queued for later replay).
     //
     // Brief-reply and premount log asserts below hit the same `ctx.logger` the bot
-    // receives from `index.js:2844`: `logTelegramBot` and `runtime.warn`
-    // (`bot-runtime.js:3862`) differ only in message prefix (`mobile access: telegram bot:`
-    // vs legacy `mobile access: Telegram …` on the same object).
+    // receives from `index.js:2844` (`logTelegramBot` and `runtime.warn`, `bot-runtime.js:3862`).
     assert.equal(typeof disposeBot, 'function', 'the runtime hands back a disposer')
     disposeBot()
     outbound.length = 0
@@ -2523,6 +2521,51 @@ async function pickerScenarios () {
     assert.equal(controller.created, 1, 'and nothing reaches the Session controller')
     assert.match(sentTexts().join('\n'), /still loading|ещё загружается/i)
     assert.match(warnings.join('\n'), /mobile access: telegram bot:.*arrived before bot runtime mounted/)
+
+    outbound.length = 0
+    warnings.length = 0
+    await deliver({
+      update_id: (counter += 1),
+      callback_query: {
+        id: 'cb-premount-private',
+        data: 'k:0',
+        from: from(CHAT, 'ru'),
+        message: { message_id: counter, chat: { id: CHAT, type: 'private' } },
+      },
+    })
+    await settle()
+    assert.equal(
+      outbound.some((call) => (
+        call.method === 'answerCallbackQuery'
+        && /still loading|ещё загружается/i.test(String(call.body?.text ?? ''))
+      )),
+      true,
+      'premount brief callback answers allowlisted private chats',
+    )
+    assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
+
+    const realReadRecord = ctx.credentials.readRecord
+    outbound.length = 0
+    warnings.length = 0
+    ctx.credentials.readRecord = async (key) => {
+      if (key === 'mobile-access/telegram-users') throw new Error('grant store cold')
+      return realReadRecord(key)
+    }
+    try {
+      await deliver(message('/status'))
+      await settle()
+      assert.equal(
+        outbound.some((call) => (
+          call.method === 'sendMessage'
+          && /still loading|ещё загружается/i.test(String(call.body?.text ?? ''))
+        )),
+        true,
+        'premount brief reply still answers when the allowlist cannot be read yet',
+      )
+      assert.match(warnings.join('\n'), /allowlist unreadable/)
+    } finally {
+      ctx.credentials.readRecord = realReadRecord
+    }
 
     outbound.length = 0
     warnings.length = 0

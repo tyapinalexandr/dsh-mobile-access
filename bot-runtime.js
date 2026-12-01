@@ -189,16 +189,14 @@ export class TelegramBot {
    *   operator's own messages and the turn's final answer. Read on every use,
    *   because the switch is flipped in Settings while this Host runs.
    * @param options.logger - host logger; every failure that costs a message is reported here.
-   * @param options.beforeHandle - optional one-shot hook for integration tests only.
    */
-  constructor ({ ctx, readToken, readUsers, readArchive = () => undefined, readEcho = async () => false, logger, beforeHandle }) {
+  constructor ({ ctx, readToken, readUsers, readArchive = () => undefined, readEcho = async () => false, logger }) {
     this.ctx = ctx
     this.readToken = readToken
     this.readUsers = readUsers
     this.readArchive = readArchive
     this.readEcho = readEcho
     this.logger = logger
-    this.beforeHandle = typeof beforeHandle === 'function' ? beforeHandle : undefined
     this.bindings = new Map()
     this.chats = new Map()
     this.locales = new Map()
@@ -334,7 +332,6 @@ export class TelegramBot {
    * @param update - a classified update from `readUpdate`.
    */
   async handle (update) {
-    if (this.beforeHandle !== undefined) this.beforeHandle(update)
     // A start that could not reach Telegram leaves the note. The next update
     // is the retry: waiting for another process start would usually outlive
     // the ten-minute note.
@@ -1181,7 +1178,13 @@ export class TelegramBot {
       return
     }
     const facts = await this.collectFacts(chatId, messages)
-    const offered = await this.settingsOffered(chatId)
+    let offered = await this.settingsOffered(chatId)
+    if (options.frozenOffered !== undefined) {
+      offered = options.frozenOffered
+    } else if (options.edit !== undefined) {
+      const frozen = this.menus.latestSettingsOffered(chatId)
+      if (frozen !== undefined) offered = frozen
+    }
     const model = facts?.model
     const tier = this.contextTierOf(model)
     let contextMenuId
@@ -1206,8 +1209,8 @@ export class TelegramBot {
   }
 
   /** Redraw the settings overview in place. */
-  async refreshSettings (chatId, messages, edit, banner) {
-    await this.showSettings(chatId, messages, { edit, banner })
+  async refreshSettings (chatId, messages, edit, banner, frozenOffered) {
+    await this.showSettings(chatId, messages, { edit, banner, frozenOffered })
   }
 
   /** Cancel the running turn of the bound Session. */
@@ -2376,7 +2379,7 @@ export class TelegramBot {
       return
     }
     if (action === 'r') {
-      await this.refreshSettings(update.chatId, messages, update.messageId)
+      await this.refreshSettings(update.chatId, messages, update.messageId, undefined, menu.offered)
       return
     }
     await this.say(update.chatId, messages.menuStale)

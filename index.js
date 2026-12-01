@@ -2663,7 +2663,7 @@ export async function apply (ctx) {
         if (webhookView.menuBot !== bot) {
           const menu = await setChatMenuButton({ token, button: COMMAND_MENU_BUTTON })
           if (menu.ok) Object.assign(webhookView, { menuBot: bot })
-          else ctx.logger.warn(`mobile access: Telegram refused the command menu button: ${menu.description}`)
+          else logTelegramBot(ctx.logger, `refused the command menu button: ${menu.description}`)
         }
         for (const chatId of chats) {
           const current = await getChatMenuButton({ token, chatId })
@@ -2674,7 +2674,7 @@ export async function apply (ctx) {
           if (current.button.type === 'commands') continue
           const fixed = await setChatMenuButton({ token, chatId, button: COMMAND_MENU_BUTTON })
           if (!fixed.ok) {
-            ctx.logger.warn(`mobile access: Telegram refused the command menu button in one chat: ${fixed.description}`)
+            logTelegramBot(ctx.logger, `refused the command menu button in one chat: ${fixed.description}`)
           }
         }
       }
@@ -2786,17 +2786,30 @@ export async function apply (ctx) {
     if (update.kind !== 'message' && update.kind !== 'callback') return
     const chatType = update.chatType || ''
     if (chatType !== 'private') {
-      logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} chat=${update.chatId} user=${update.userId} reason=not-private`)
+      logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} reason=not-private`)
       return
     }
-    const allowed = await readTelegramUsers(ctx.credentials).catch(() => [])
-    if (!isAllowedUser(update.userId, allowed)) {
-      logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} chat=${update.chatId} user=${update.userId} reason=not-allowlisted`)
+    let allowed
+    try {
+      allowed = await readTelegramUsers(ctx.credentials)
+    } catch (cause) {
+      logTelegramBot(ctx.logger, `brief webhook reply allowlist unreadable path=${path} error=${errorKind(cause)}`)
+      allowed = undefined
+    }
+    if (allowed !== undefined && !isAllowedUser(update.userId, allowed)) {
+      logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} reason=not-allowlisted`)
       return
     }
-    const state = await telegramState().catch(() => undefined)
-    const token = state?.token
-    if (token === undefined) return
+    let token = ''
+    try {
+      token = (await telegramState()).token
+    } catch (cause) {
+      logTelegramBot(ctx.logger, `brief webhook reply token state failed path=${path} error=${errorKind(cause)}`)
+    }
+    if (token === '') {
+      logTelegramBot(ctx.logger, `brief webhook reply skipped path=${path} reason=no-token`)
+      return
+    }
     const messages = botMessages(update.locale)
     const text = path === 'premount' ? messages.botRuntimeLoading : messages.settingsHandleFailed
     try {
@@ -2902,14 +2915,14 @@ export async function apply (ctx) {
     if (update_.kind === 'ignored') return
     const runtime = botRuntime
     if (runtime === undefined) {
-      logTelegramBot(ctx.logger, `Telegram update ${update_.kind} chat=${update_.chatId} user=${update_.userId} arrived before bot runtime mounted`)
+      logTelegramBot(ctx.logger, `update ${update_.kind} arrived before bot runtime mounted`)
       await briefWebhookReply(update_, 'premount')
       return
     }
     try {
       await runtime.handle(update_)
     } catch (cause) {
-      runtime.warn(`Telegram update handle failed path=handle chat=${update_.chatId} user=${update_.userId} error=${errorKind(cause)}`)
+      runtime.warn(`update handle failed path=handle error=${errorKind(cause)}`)
       await briefWebhookReply(update_, 'handle')
     }
   }

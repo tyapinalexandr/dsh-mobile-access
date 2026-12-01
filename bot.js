@@ -1548,6 +1548,22 @@ export function renderStatusFacts ({ facts, messages }) {
  * @param options.offered - which optional rows exist in the settings store.
  * @returns Bot API markup, or undefined when empty.
  */
+/**
+ * Union of optional settings rows so an in-place refresh does not shift buttons.
+ *
+ * @param a - earlier `offered` flags.
+ * @param b - fresh flags from the Host.
+ * @returns merged flags: a row stays once it appeared.
+ */
+export function mergeSettingsOffered (a, b) {
+  return {
+    context: a?.context === true || b?.context === true,
+    agentPreset: a?.agentPreset === true || b?.agentPreset === true,
+    team: a?.team === true || b?.team === true,
+    access: a?.access === true || b?.access === true,
+  }
+}
+
 export function renderSettingsKeyboard ({ menuId, messages, offered = {} }) {
   const rows = []
   rows.push(button(messages.menuSettingsButton, 'a:settings'))
@@ -2072,6 +2088,24 @@ export class MenuStore {
     const value = this.get(id, chatId)
     if (value !== undefined) this.byId.delete(id)
     return value
+  }
+
+  /**
+   * `offered` from the newest live settings menu in one chat.
+   *
+   * @param chatId - chat being edited in place.
+   * @returns the flags stored with that message, or undefined.
+   */
+  latestSettingsOffered (chatId) {
+    let best
+    const at = this.now()
+    for (const entry of this.byId.values()) {
+      if (entry.chatId !== chatId || entry.value?.kind !== 'settings') continue
+      if (at - entry.at > this.ttlMs) continue
+      if (best === undefined || entry.at > best.at) best = entry
+    }
+    const offered = best?.value?.offered
+    return offered !== undefined && typeof offered === 'object' ? { ...offered } : undefined
   }
 
   /** Drop expired menus, then the oldest ones above the cap, for one chat. */
