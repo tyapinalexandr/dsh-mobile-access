@@ -2617,12 +2617,12 @@ async function test14_session_restore_generations () {
   assert.ok(host.history.state.seq < seqA + 5, 'test 14 generation seq bounded')
   handle.stop()
   {
-    let mountNotify = null
     let subscribeGens = 0
     const mountStops = []
+    const mountNotifies = {}
+    const focusTargets = []
     let toggleExpandedCalls = 0
-    let focusCalls = 0
-    const base = navigationHostRight({ rightOpen: true, tabId: 'dock-shared', tabKind: 'file' })
+    const base = navigationHostRight({ rightOpen: true, tabId: 'dock-b', tabKind: 'file' })
     const { host: host2, ctx: ctx2, world: world2 } = base
     const prior = ctx2.get.bind(ctx2)
     ctx2.get = (name) => {
@@ -2631,13 +2631,13 @@ async function test14_session_restore_generations () {
         return {
           ...v,
           toggleExpanded () { toggleExpandedCalls += 1; v.toggleExpanded?.() },
-          focus () { focusCalls += 1; v.focus?.() },
+          focus (id) { focusTargets.push(id); v.focus?.(id) },
           mounted: {
             getSnapshot: () => true,
             subscribe (fn) {
               const gen = subscribeGens += 1
               const stop = () => { mountStops.push(gen) }
-              mountNotify = fn
+              mountNotifies[gen] = fn
               return stop
             },
           },
@@ -2651,10 +2651,19 @@ async function test14_session_restore_generations () {
     await settle()
     act(host2, () => { world2.session = 'B' })
     await settle()
-    const sharedTab = { id: 'dock-shared', kind: 'file' }
-    const placeB = { ...host2.history.state.place, session: 'B', rightbar: 'open', rightbarTab: { ...sharedTab } }
     host2.history.back()
-    const placeA = { ...host2.history.state.place, session: 'A', rightbar: 'open', rightbarTab: { ...sharedTab } }
+    const placeA = {
+      ...host2.history.state.place,
+      session: 'A',
+      rightbar: 'open',
+      rightbarTab: { id: 'dock-b', kind: 'file' },
+    }
+    const placeB = {
+      ...host2.history.state.place,
+      session: 'B',
+      rightbar: 'open',
+      rightbarTab: { id: 'dock-c', kind: 'file' },
+    }
     const seqA2 = host2.history.state.seq
     const navA = { ma: 'nav', place: placeA, seq: seqA2 }
     const navB = { ma: 'nav', place: placeB, seq: seqA2 - 1 }
@@ -2662,13 +2671,20 @@ async function test14_session_restore_generations () {
     assert.equal(world2.session, 'A', 'test 14 first popstate applies session A synchronously')
     host2.dispatch('popstate', { type: 'popstate', state: navB })
     assert.equal(world2.session, 'B', 'test 14 second popstate in same restore wins with session B')
-    assert.equal(toggleExpandedCalls, 0, 'test 14 aborted generation does not run toggleExpanded')
-    assert.equal(focusCalls, 0, 'test 14 aborted generation does not run focus')
-    mountNotify?.()
+    assert.deepEqual(focusTargets, ['dock-c'], 'test 14 winner B applyRightbarPlace focuses dock-c once before mount')
+    assert.equal(toggleExpandedCalls, 0, 'test 14 generation A does not toggle R (A matches current open tab)')
+    mountNotifies[2]?.()
     await settle()
     assert.equal(world2.session, 'B', 'test 14 mounted finish keeps winning generation B')
     assert.equal(subscribeGens, 2, 'test 14 twin popstates open two mounted subscriptions in one wait')
-    assert.deepEqual(mountStops, [2], 'test 14 winning generation drops its mount subscription after first notify')
+    assert.deepEqual(mountStops, [1, 2], 'test 14 superseded gen 1 dropped then gen 2 after notify')
+    const focusAfterWinner = focusTargets.length
+    const pushesAfterWinner = host2.history.pushes
+    mountNotifies[1]?.()
+    await settle()
+    assert.equal(world2.session, 'B', 'test 14 stale gen-1 mount notify does not change session away from B')
+    assert.equal(focusTargets.length, focusAfterWinner, 'test 14 stale gen-1 mount notify does not focus again')
+    assert.equal(host2.history.pushes, pushesAfterWinner, 'test 14 stale gen-1 mount notify does not replace history')
     assert.equal(host2.history.state.place.session, 'B', 'test 14 history reflects winning place B after mount')
     handle2.stop()
   }

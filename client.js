@@ -3171,6 +3171,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (!(missingRight && target.rightbar === "none")) applyRightbarPlace(ctx, target);
 			}
 			const mounted = sidebarRightSnap?.mounted;
+			const onMountedWait = typeof opts?.onMountedWait === "function" ? opts.onMountedWait : null;
 			if (mounted != null && typeof mounted.subscribe === "function" && target.rightbar !== "none") {
 				let seen = false;
 				try {
@@ -3178,8 +3179,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						if (seen) return;
 						seen = true;
 						stop();
+						if (onMountedWait != null) onMountedWait(null);
 						queueMicrotask(runFinish);
 					});
+					if (onMountedWait != null) onMountedWait(stop);
 				} catch {
 					queueMicrotask(runFinish);
 				}
@@ -3347,6 +3350,17 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const stored = history?.state;
 			if (!(stored?.ma === "nav" && sameNavigationPlace(stored.place, place))) remember(place, "replaceState");
 			let restoreGen = 0;
+			let pendingRestoreMountStop = null;
+			const dropPendingRestoreMount = () => {
+				if (typeof pendingRestoreMountStop !== "function") return;
+				const stop = pendingRestoreMountStop;
+				pendingRestoreMountStop = null;
+				try {
+					stop();
+				} catch {
+					// The service may refuse to unsubscribe.
+				}
+			};
 			let disposed = false;
 			const timers = [];
 			const commit = (event) => {
@@ -3412,6 +3426,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				historyIndex = indexNow;
 				if (overlayBack.tryConsumePop(arrived, { forward })) return;
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
+				dropPendingRestoreMount();
 				const gen = restoreGen + 1;
 				restoreGen = gen;
 				restoring = true;
@@ -3423,6 +3438,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					applyNavigationPlace(ctx, view, arrived.place, {
 						restoreGen: gen,
 						generation: gen,
+						onMountedWait: (stop) => {
+							pendingRestoreMountStop = stop;
+						},
 						after: (fresh) => {
 							if (gen !== restoreGen || disposed) return;
 							place = fresh;
