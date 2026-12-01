@@ -2158,6 +2158,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				startX = touch.clientX;
 				startY = touch.clientY;
 			};
+			const closeFromAnywhere = (action, state, direction) => {
+				if (action === "closeL" && state.L === "open") return true;
+				if (action === "closeR" && state.R === "open" && direction === "right") return true;
+				return false;
+			};
 			const onMove = (event) => {
 				if (!tracking || decided) return;
 				const touch = event.touches?.[0];
@@ -2174,6 +2179,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					mode: "edge",
 					envFacts: envFacts(),
 				});
+				if (closeFromAnywhere(action, state, verdict.direction) && scrollableAncestor(origin, verdict.direction) != null) {
+					return reset();
+				}
 				if (action != null && executePanelAction(ctx, view.document, action)) recordUserGesture(event);
 				reset();
 			};
@@ -2188,8 +2196,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		}
 
 		/**
-		 * On a narrow screen with the right panel open, a left swipe that
-		 * starts in the left strip always closes that panel (§3.4).
+		 * On a narrow screen with the right panel open, a right swipe that
+		 * starts in the session panel’s left strip closes R (§3.4).
 		 *
 		 * @param {object} ctx
 		 * @param {object} view
@@ -2200,18 +2208,22 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let startY = 0;
 			let tracking = false;
 			let decided = false;
+			let startTarget = null;
 			const reset = () => {
 				tracking = false;
 				decided = false;
+				startTarget = null;
 			};
 			const onStart = (event) => {
 				if (event.touches == null || event.touches.length !== 1) return reset();
 				const touch = event.touches[0];
 				const state = readPanelGestureState(ctx, view.document);
-				if (!state.narrow || state.R !== "open" || touch.clientX > DRAWER_EDGE_PX) return reset();
+				if (!state.narrow || state.R !== "open") return reset();
+				if (!inGuaranteedCloseStrip(view.document, event.target ?? touch.target, touch.clientX)) return reset();
 				tracking = true;
 				startX = touch.clientX;
 				startY = touch.clientY;
+				startTarget = event.target ?? touch.target ?? null;
 			};
 			const onMove = (event) => {
 				if (!tracking || decided) return;
@@ -2220,9 +2232,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const verdict = classifyTouch({ dx: touch.clientX - startX, dy: touch.clientY - startY });
 				if (verdict.kind === "pending") return;
 				decided = true;
-				if (verdict.kind !== "swipe" || verdict.direction !== "left") return reset();
+				if (verdict.kind !== "swipe" || verdict.direction !== "right") return reset();
 				const action = panelSwipeAction(readPanelGestureState(ctx, view.document), {
-					direction: "left",
+					direction: "right",
 					guaranteedStrip: true,
 					startX,
 					width: win.innerWidth,
@@ -2265,90 +2277,113 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		}
 
 		/**
-		 * Overlay Back: each open overlay is a history step; Back closes before
-		 * the main navigation place moves. Escape is tried three times before
-		 * the mask is clicked.
+		 * Overlay Back (§5.1–5.2): one history stub per open overlay at the
+		 * current navigation place. Returns hooks for {@link installBackInApp}.
 		 *
 		 * @param {object} ctx
 		 * @param {object} view
-		 * @param {{ remember?: Function, place?: object, restoring?: () => boolean }} hooks
+		 * @param {{ placeRef: { current: object }, pushOverlay: Function, restoring: () => boolean }} hooks
 		 */
 		function installOverlayBack(ctx, view, hooks) {
 			const doc = view.document;
 			const root = doc?.documentElement;
-			if (root == null || typeof view.window?.MutationObserver !== "function") return () => {};
-			const overlayMarks = new WeakMap();
-			const pendingOverlays = new Set();
+			if (root == null || typeof view.window?.MutationObserver !== "function") {
+				return {
+					tryConsumePop: () => false,
+					stop: () => {},
+				};
+			}
+			let overlayMarks = 0;
+			let lastDomCount = 0;
 			let pendingPush = false;
+			const pendingStubs = [];
 			let swallowUntil = 0;
+			let escapePasses = 0;
+			const isSwallowing = () => Date.now() < swallowUntil;
 			const bumpSwallow = () => { swallowUntil = Date.now() + 400; };
 			const dispatchEscape = () => {
 				if (typeof doc.dispatchEvent !== "function") return;
 				const ViewEvent = doc.defaultView?.KeyboardEvent ?? globalThis.KeyboardEvent;
-				for (let i = 0; i < 3; i += 1) {
+				const limit = Math.min(3, Math.max(1, overlayMarks));
+				for (let i = 0; i < limit; i += 1) {
 					const event = typeof ViewEvent === "function"
 						? new ViewEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
 						: { type: "keydown", key: "Escape", isTrusted: false, bubbles: true };
 					doc.dispatchEvent(event);
+					escapePasses += 1;
 				}
 				bumpSwallow();
 			};
-			const overlayNodes = () => {
-				if (typeof doc.querySelectorAll !== "function") return [];
-				const found = [];
-				for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
-					if (isGestureOverlayNode(node)) found.push(node);
+			const domCount = () => countGestureOverlays(doc);
+			const flushPending = () => {
+				if (pendingPush) {
+					if (!(isSwallowing() || hooks.restoring())) {
+						hooks.pushOverlay();
+						overlayMarks += 1;
+						pendingPush = false;
+					}
+					return;
 				}
-				return found;
+				if (isSwallowing() || hooks.restoring()) return;
+				while (pendingStubs.length > 0) {
+					hooks.pushOverlay();
+					overlayMarks += 1;
+					pendingStubs.shift();
+				}
 			};
 			const syncOverlays = () => {
-				if (typeof hooks?.restoring === "function" && hooks.restoring() === true) return;
-				for (const node of overlayNodes()) {
-					if (!overlayMarks.has(node)) {
-						overlayMarks.set(node, true);
-						pendingOverlays.add(node);
-						pendingPush = true;
+				const count = domCount();
+				if (count > lastDomCount) {
+					if (isSwallowing() || hooks.restoring()) pendingStubs.push("stub");
+					else {
+						hooks.pushOverlay();
+						overlayMarks += 1;
 					}
+				} else if (count < lastDomCount && overlayMarks > 0) {
+					overlayMarks = Math.max(0, overlayMarks - (lastDomCount - count));
 				}
-				for (const node of [...pendingOverlays]) {
-					if (!node.isConnected && node.parent == null && node.parentElement == null) {
-						pendingOverlays.delete(node);
-					}
-				}
-				if (pendingPush && typeof hooks?.remember === "function" && hooks.place != null) {
-					const next = readNavigationPlace(ctx, view);
-					if (typeof hooks.same === "function" && hooks.same(hooks.place, next)) return;
-					hooks.remember(next, "pushState");
-					pendingPush = false;
-				}
+				lastDomCount = count;
+				flushPending();
 			};
 			const observer = new view.window.MutationObserver(() => syncOverlays());
 			try {
 				observer.observe(root, { childList: true, subtree: true });
 			} catch {
-				return () => {};
+				return { tryConsumePop: () => false, stop: () => {} };
 			}
 			syncOverlays();
-			const onPopOverlay = () => {
-				if (pendingOverlays.size === 0) return false;
-				dispatchEscape();
-				return true;
-			};
 			const capture = { capture: true, passive: false };
 			const swallow = (event) => {
-				if (Date.now() > swallowUntil) return;
+				if (!isSwallowing()) return;
 				if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
 				if (typeof event.preventDefault === "function") event.preventDefault();
 			};
-			const stopPop = listen(view.window, "popstate", () => {
-				if (onPopOverlay()) bumpSwallow();
-			});
 			const stopKeys = listen(view.window, "keydown", swallow, capture);
-			return () => {
-				observer.disconnect();
-				stopPop();
-				stopKeys();
-				pendingOverlays.clear();
+			const tryConsumePop = (arrived) => {
+				const open = overlayMarks > 0 || domCount() > 0;
+				if (arrived?.ma === "overlay" || open) {
+					dispatchEscape();
+					if (arrived?.ma === "overlay" && overlayMarks > 0) overlayMarks -= 1;
+					return true;
+				}
+				return false;
+			};
+			const tick = () => {
+				if (isSwallowing()) return;
+				flushPending();
+			};
+			const swallowTimer = setInterval(tick, 50);
+			return {
+				tryConsumePop,
+				overlayMarks: () => overlayMarks,
+				escapePasses: () => escapePasses,
+				stop: () => {
+					observer.disconnect();
+					stopKeys();
+					clearInterval(swallowTimer);
+					overlayMarks = 0;
+					pendingStubs.length = 0;
+				},
 			};
 		}
 
@@ -2410,14 +2445,145 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const narrow = isNarrowDrawer(doc);
 			const shut = sidebarShut(doc);
 			const L = shut === true ? "shut" : shut === false ? "open" : "unknown";
-			const rb = readRightbarInPlace(ctx);
-			return { narrow, L, R: rb.rightbar, session: readMainSession(ctx) != null, rightbarTab: rb.rightbarTab };
+			const session = readMainSession(ctx) != null;
+			let R = "none";
+			if (session && sidebarRightOf(ctx) != null) {
+				const expanded = readRightbarInPlace(ctx).rightbar;
+				R = expanded === "open" ? "open" : expanded === "shut" ? "shut" : "none";
+			}
+			return { narrow, L, R, session };
+		}
+
+		/**
+		 * Table §3.1 without edge strips or overlay vetoes.
+		 *
+		 * @param {boolean} narrow
+		 * @param {"open" | "shut" | "unknown"} L
+		 * @param {"open" | "shut" | "none"} R
+		 * @param {boolean} session
+		 * @param {"left" | "right"} direction
+		 * @returns {"openL" | "closeL" | "openR" | "closeR" | null}
+		 */
+		function corePanelAction(narrow, L, R, session, direction) {
+			const Lopen = L === "open";
+			const Lshut = L === "shut";
+			const Ropen = R === "open";
+			const Rshut = R === "shut";
+			if (Lopen && Ropen) {
+				if (direction === "left") return "closeL";
+				return null;
+			}
+			if (Ropen && Lshut) {
+				if (direction === "right") return "closeR";
+				return null;
+			}
+			if (!narrow && session && (Rshut || R === "none")) {
+				if (direction === "left") return "openR";
+				if (direction === "right" && Lshut) return "openL";
+				return null;
+			}
+			if (!narrow && Ropen) {
+				if (direction === "right") return "closeR";
+				if (direction === "left" && Lopen) return "closeL";
+				return null;
+			}
+			if (Lopen && !Ropen) {
+				if (direction === "left") return "closeL";
+				return null;
+			}
+			if (narrow && !session) {
+				if (direction === "right" && Lshut) return "openL";
+				return null;
+			}
+			if (session && Lshut && (Rshut || R === "none")) {
+				if (direction === "right") return "openL";
+				return null;
+			}
+			if (!narrow && Lshut && direction === "right") return "openL";
+			return null;
+		}
+
+		/** @param {Document | object | null | undefined} doc @param {object | null | undefined} target @param {number} clientX */
+		function inGuaranteedCloseStrip(doc, target, clientX) {
+			if (doc == null || typeof doc.querySelector !== "function") return false;
+			const session = doc.querySelector("[data-sidebar-right-session]");
+			if (session == null) return false;
+			for (let node = target; node != null; node = parentOf(node)) {
+				if (node === session) break;
+				if (typeof node.getAttribute === "function" && node.getAttribute("data-dockkit-strip") != null) return false;
+			}
+			let inset = 0;
+			if (typeof session.getBoundingClientRect === "function") {
+				inset = Number(session.getBoundingClientRect().left ?? 0);
+			} else if (typeof session.layoutLeft === "number") {
+				inset = session.layoutLeft;
+			}
+			const x = Number(clientX);
+			return x >= inset && x < inset + RIGHT_PANEL_EDGE_PX;
+		}
+
+		/** @param {Document | object | null | undefined} doc */
+		function countGestureOverlays(doc) {
+			if (doc == null || typeof doc.querySelectorAll !== "function") return 0;
+			let count = 0;
+			for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
+				if (isGestureOverlayNode(node)) count += 1;
+			}
+			return count;
+		}
+
+		/**
+		 * Edge constraints from §3.3 applied after {@link corePanelAction}.
+		 *
+		 * @param {"openL" | "closeL" | "openR" | "closeR" | null} action
+		 * @param {object} state
+		 * @param {object} edge
+		 */
+		function constrainEdgePanelAction(action, state, edge) {
+			const { narrow, L, R, session } = state;
+			const { direction, fromLeftEdge, fromRightEdge, fromMiddle, edgeSwipeOff, facts, startX, width } = edge;
+			if (L === "open" && R === "open" && direction === "left" && fromMiddle && !narrow) {
+				return "closeL";
+			}
+			if (action == null) {
+				if (L === "shut" && direction === "right" && fromLeftEdge && edgeSwipeOff !== true) return "openL";
+				if (session && (R === "shut" || R === "none") && direction === "right" && fromRightEdge
+					&& !leaveToSystemForward(facts, startX, width)) return "openR";
+				if (R === "open" && direction === "right") return "closeR";
+				if (L === "open" && direction === "left") return "closeL";
+				return null;
+			}
+			if (action === "openL" && !(L === "shut" && direction === "right" && fromLeftEdge && edgeSwipeOff !== true)) {
+				if (session && (R === "shut" || R === "none") && direction === "right" && fromRightEdge
+					&& !leaveToSystemForward(facts, startX, width)) return "openR";
+				return null;
+			}
+			if (action === "openR" && !(session && direction === "right" && fromRightEdge && !leaveToSystemForward(facts, startX, width))) {
+				return null;
+			}
+			if (action === "closeR" && R === "open" && direction === "right") return "closeR";
+			if (action === "closeL" && direction === "left") return "closeL";
+			if (action === "closeR" && direction !== "right") return null;
+			return action;
+		}
+
+		/** @param {"openL" | "closeL" | "openR" | "closeR" | null} action @param {object} state @param {object} input */
+		function constrainAnywherePanelAction(action, state, input) {
+			const { direction, fromRightEdge, facts, startX, width, fromEdge, edgeSwipeOff } = input;
+			if (fromEdge === true && direction === "right" && edgeSwipeOff === true) return null;
+			if (direction === "right" && fromRightEdge && leaveToSystemForward(facts, startX, width)) return null;
+			let next = action;
+			const { session, R } = state;
+			if (next == null && session && (R === "shut" || R === "none") && direction === "right" && fromRightEdge
+				&& !leaveToSystemForward(facts, startX, width)) {
+				next = "openR";
+			}
+			return next;
 		}
 
 		/**
 		 * Which panel a horizontal gesture should move. `null` means the swipe
-		 * is ignored. Narrow both-open (M2) and wide both-open (1б) close the
-		 * right panel on a left swipe before the left column moves.
+		 * is ignored.
 		 *
 		 * @param {object} state - {@link readPanelGestureState}.
 		 * @param {object} input
@@ -2426,35 +2592,41 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		function panelSwipeAction(state, input) {
 			const direction = input?.direction;
 			if (direction !== "left" && direction !== "right") return null;
-			const { narrow, L, R, session } = state;
 			const startX = Number(input?.startX ?? 0);
 			const width = Number(input?.width ?? 0);
 			const mode = String(input?.mode ?? "anywhere");
 			const fromLeftEdge = startX <= DRAWER_EDGE_PX;
 			const fromRightEdge = width > 0 && startX >= width - RIGHT_PANEL_EDGE_PX;
-			const facts = input?.envFacts;
-			if (input?.guaranteedStrip === true && narrow && R === "open" && direction === "left") return "closeR";
-			if (mode === "edge") {
-				if (L === "shut" && direction === "right") {
-					if (!fromLeftEdge) return null;
-					if (input?.edgeSwipeOff === true) return null;
-					return "openL";
-				}
-				if (L === "open" && direction === "left") return "closeL";
-				if (session && R === "shut" && direction === "right" && fromRightEdge && !leaveToSystemForward(facts, startX, width)) {
-					return "openR";
-				}
-				if (R === "open" && direction === "left" && fromRightEdge) return "closeR";
+			const fromMiddle = !fromLeftEdge && !fromRightEdge;
+			if (input?.guaranteedStrip === true) {
+				if (state.narrow && state.R === "open" && direction === "right") return "closeR";
 				return null;
 			}
-			if (input?.fromEdge === true && direction === "right" && input?.edgeSwipeOff === true) return null;
-			if (direction === "right" && fromRightEdge && leaveToSystemForward(facts, startX, width)) return null;
-			if (session && R !== "open" && direction === "right" && fromRightEdge) return "openR";
-			if (L === "shut" && R !== "open" && direction === "right") return "openL";
-			if (R === "open" && direction === "left") return "closeR";
-			if (L === "open" && R !== "open" && direction === "left") return "closeL";
-			if (L === "open" && R === "open" && direction === "left") return "closeR";
-			return null;
+			let action = corePanelAction(state.narrow, state.L, state.R, state.session, direction);
+			if (mode === "edge") {
+				action = constrainEdgePanelAction(action, state, {
+					direction,
+					fromLeftEdge,
+					fromRightEdge,
+					fromMiddle,
+					edgeSwipeOff: input?.edgeSwipeOff === true,
+					facts: input?.envFacts,
+					startX,
+					width,
+				});
+			} else {
+				action = constrainAnywherePanelAction(action, state, {
+					direction,
+					fromRightEdge,
+					fromLeftEdge,
+					facts: input?.envFacts,
+					startX,
+					width,
+					fromEdge: input?.fromEdge === true,
+					edgeSwipeOff: input?.edgeSwipeOff === true,
+				});
+			}
+			return action;
 		}
 
 		/** @param {object | null | undefined} ctx */
@@ -2846,19 +3018,30 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				}
 			};
 			sidebarPollTimer = setInterval(pollSidebar, SIDEBAR_POLL_MS);
+			const placeRef = { current: place };
 			let histSeq = Number(history?.state?.seq ?? 0);
-			const remember = (next, method) => {
+			const remember = (next, method, ma = "nav") => {
 				const fn = history?.[method];
 				if (typeof fn !== "function") return;
 				histSeq += 1;
+				const payloadPlace = ma === "nav" ? next : placeRef.current;
 				try {
-					fn.call(history, { ma: "nav", place: next, seq: histSeq }, "", view.location?.href ?? "");
-					place = next;
+					fn.call(history, { ma, place: payloadPlace, seq: histSeq }, "", view.location?.href ?? "");
+					if (ma === "nav") {
+						place = next;
+						placeRef.current = next;
+					}
 				} catch {
 					// The browser refused the entry. The screen stays, and the
 					// next Back is the browser's.
 				}
 			};
+			const pushOverlay = () => remember(placeRef.current, "pushState", "overlay");
+			const overlayBack = installOverlayBack(ctx, view, {
+				placeRef,
+				pushOverlay,
+				restoring: () => restoring,
+			});
 			const stored = history?.state;
 			if (!(stored?.ma === "nav" && sameNavigationPlace(stored.place, place))) remember(place, "replaceState");
 			let restoreGen = 0;
@@ -2911,6 +3094,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			onUserGesture = onGesture;
 			const onPop = (event) => {
 				const arrived = event?.state ?? history?.state;
+				if (overlayBack.tryConsumePop(arrived)) return;
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
 				const gen = restoreGen + 1;
 				restoreGen = gen;
@@ -2939,7 +3123,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const onTabChip = (event) => {
 				const target = event?.target;
 				if (target == null || typeof target.closest !== "function") return;
-				if (target.closest("[data-sidebar-right-tab], [data-rightbar-tab-chip]") == null) return;
+				if (target.closest('[role="tab"][data-dockkit-tab]') == null) return;
 				commit(event);
 			};
 			const stops = [
@@ -2954,12 +3138,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				listen(win, "pointerup", commit),
 				listen(win, "touchend", commit),
 				listen(win, "popstate", onPop),
-				installOverlayBack(ctx, view, {
-					remember,
-					place,
-					restoring: () => restoring,
-					same: sameNavigationPlace,
-				}),
+				overlayBack.stop,
 			];
 			const watch = (source) => {
 				if (typeof source?.subscribe !== "function") return;

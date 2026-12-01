@@ -381,9 +381,9 @@ saving the bot token or the account list cannot change them.
   `data-sidebar` attribute. With a chat on screen, a right swipe that starts in
   the rightmost 28px opens the session panel through `sidebarRight.toggleExpanded()`
   — the plugin never calls `layout.openRightbar` or `closeRightbar`. When both
-  panels are open, a left swipe closes the right one first. On a narrow screen
-  with the right panel open, a left swipe that starts in the left 28px always
-  closes that panel (the guaranteed close strip). Pop-up layers (`role="dialog"`
+  panels are open, a left swipe closes the left column first (phone and wide). On
+  a narrow screen with the right panel open, a right swipe from the session
+  panel’s left 28px closes that panel (the guaranteed close strip). Pop-up layers (`role="dialog"`
   with `aria-modal`, menus and model pickers) block list gestures; Back closes
   them first (Escape is tried three times) before the main place changes.
 - **Trackpad swipe** is two fingers. Fingers moving right open the sidebar,

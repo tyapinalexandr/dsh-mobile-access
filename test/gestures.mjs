@@ -22,17 +22,18 @@ return {
   classifyTouch, classifyWheel, scrollableAncestor, detectEnv, shouldArm,
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
   isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
-  panelSwipeAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
-  leaveToSystemForward, gestureOverlayActive, sameNavigationPlace, readNavigationPlace,
-  resolveView,
+  panelSwipeAction, corePanelAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
+  leaveToSystemForward, gestureOverlayActive, countGestureOverlays, inGuaranteedCloseStrip,
+  sameNavigationPlace, readNavigationPlace, resolveView,
 };`)()
 
 const {
   classifyTouch, classifyWheel, scrollableAncestor, detectEnv, shouldArm,
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
   isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
-  panelSwipeAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
-  leaveToSystemForward, gestureOverlayActive, sameNavigationPlace, readNavigationPlace,
+  panelSwipeAction, corePanelAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
+  leaveToSystemForward, gestureOverlayActive, countGestureOverlays, inGuaranteedCloseStrip,
+  sameNavigationPlace, readNavigationPlace,
 } = api
 
 const FLAGS = ['edgeSwipe', 'swipeAnywhere', 'trackpadSwipe', 'backInApp', 'settingsSwipe']
@@ -463,6 +464,12 @@ function createHost (options = {}) {
       const capture = entries.filter((entry) => entry.type === type && captureOf(entry.options))
       const bubble = entries.filter((entry) => entry.type === type && !captureOf(entry.options))
       for (const entry of capture) entry.fn(event)
+      const root = window.__reactRoot
+      if (root != null && typeof root.onEvent === 'function') {
+        const phased = { ...event, propagationStopped: false, stopPropagation () { this.propagationStopped = true } }
+        root.onEvent(type, phased)
+        if (phased.propagationStopped === true && dispatchOpts.honorReactRoot !== false) return
+      }
       if (dispatchOpts.skipBubble === true) return
       for (const entry of bubble) entry.fn(event)
     },
@@ -1677,100 +1684,146 @@ function settle () {
   handle.stop()
 }
 
-// --- Test 1–4: panelSwipeAction tables (narrow / wide) ----------------------------
+// --- Plan §7.3 tests 1–26 -------------------------------------------------------
 
-const narrowShut = { narrow: true, L: 'shut', R: 'none', session: false }
-const narrowBoth = { narrow: true, L: 'open', R: 'open', session: true }
-const wideBoth = { narrow: false, L: 'open', R: 'open', session: true }
-
-assert.equal(panelSwipeAction(narrowShut, { direction: 'right', startX: 10, width: 390, mode: 'anywhere' }), 'openL')
-assert.equal(panelSwipeAction(narrowShut, { direction: 'left', startX: 200, width: 390, mode: 'anywhere' }), null)
-assert.equal(panelSwipeAction(narrowBoth, { direction: 'left', startX: 200, width: 390, mode: 'anywhere' }), 'closeR', 'M2: left closes the right panel first')
-assert.equal(panelSwipeAction(wideBoth, { direction: 'left', startX: 600, width: 1200, mode: 'anywhere' }), 'closeR', 'wide 1б: left closes the right panel first')
-
-assert.equal(panelSwipeAction(
-  { narrow: true, L: 'shut', R: 'shut', session: true },
-  { direction: 'right', startX: 370, width: 390, mode: 'anywhere', envFacts: { userAgent: 'Mozilla/5.0 (Linux) Chrome/120' } },
-), 'openR', 'right edge opens the session panel')
-assert.equal(panelSwipeAction(
-  { narrow: true, L: 'shut', R: 'shut', session: true },
-  { direction: 'right', startX: 385, width: 390, mode: 'anywhere', envFacts: {
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Version/17.5 Mobile Safari/604.1',
-    pointerCoarse: true,
-    width: 390,
-  } },
-), null, 'iOS right strip is left to the system (forward)')
-
-assert.equal(panelSwipeAction(narrowBoth, { direction: 'left', guaranteedStrip: true, startX: 8, width: 390, mode: 'anywhere' }), 'closeR', 'test 4: guaranteed strip')
-
-// --- Test 5–7: toggleRightExpanded / executePanelAction ----------------------------
-
-function layoutWithRight (log, expanded) {
-  let open = expanded === true
-  return {
-    get (name) {
-      if (name === 'layout') {
-        return { toggleSidebar () { log.push('toggle'); open = !open } }
-      }
-      if (name === 'sidebarRight') {
-        return {
-          isExpanded () { return open },
-          toggleExpanded () { log.push('toggleR'); open = !open },
-          mounted: { getSnapshot: () => true, subscribe: (fn) => { fn(); return () => {} } },
-          active: () => (open ? { id: 'file', kind: 'file' } : null),
-        }
-      }
-      return undefined
-    },
-  }
-}
-
-{
-  const log = []
-  const ctx = layoutWithRight(log, false)
-  assert.equal(toggleRightExpanded(ctx), true)
-  assert.deepEqual(log, ['toggleR'])
-  assert.equal(executePanelAction(ctx, { querySelector: () => null }, 'openR'), false, 'already open after toggle')
-}
-
-// --- Test 8–10, 17: overlay block and gesture install ----------------------------
-
-{
-  const menu = { getAttribute: (name) => (name === 'data-menu-popup' ? '' : null), parent: null }
-  assert.equal(gestureOverlayActive({ querySelector: () => null, querySelectorAll: () => [] }, menu), true)
-  const settings = { getAttribute: (name) => (name === 'data-shortcut-modal' ? 'settings' : (name === 'role' ? 'dialog' : null)), parent: null }
-  assert.equal(gestureOverlayActive({ querySelector: () => settings, querySelectorAll: () => [settings] }, settings), true)
-}
-
+assert.equal(corePanelAction(true, 'open', 'open', true, 'left'), 'closeL', 'test 1 M2')
+assert.equal(corePanelAction(false, 'open', 'open', true, 'left'), 'closeL', 'test 2 wide 1б')
 {
   const frame = makeShell({ collapsed: true, drawer: true })
-  let rightOpen = false
+  let rightOpen = true
   const log = []
-  const host = createHost({ query: (sel) => frame.query(sel) })
+  const host = createHost({ width: 390, query: (sel) => frame.query(sel) })
   const ctx = {
     get (name) {
       if (name === 'layout') return { toggleSidebar () { log.push('toggle'); frame.collapsed = !frame.collapsed } }
       if (name === 'sidebarRight') {
         return {
           isExpanded: () => rightOpen,
-          toggleExpanded: () => { log.push('toggleR'); rightOpen = !rightOpen },
+          toggleExpanded () { log.push('toggleR'); rightOpen = !rightOpen },
           mounted: { getSnapshot: () => true, subscribe: () => () => {} },
         }
       }
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+      if (name === 'uiWorkspace') return { openSession () {} }
       return undefined
     },
   }
   bind(host)
   const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
-  rightOpen = true
-  host.dispatch('touchstart', touch(10, 120))
-  host.dispatch('touchmove', touch(-50, 122))
-  assert.deepEqual(log, ['toggleR'], 'guaranteed strip closes the right panel')
+  host.dispatch('touchstart', touch(200, 80))
+  host.dispatch('touchmove', touch(280, 82))
+  assert.deepEqual(log, ['toggleR'], 'test 3')
+  log.length = 0
+  frame.collapsed = false
+  host.dispatch('touchstart', touch(200, 80))
+  host.dispatch('touchmove', touch(280, 82))
+  assert.deepEqual(log, [], 'test 3 regression: swipe right on open L does not close L')
   handle.stop()
 }
-
-// --- Test 11–14, 16, 23–24, 26: back place includes rightbar ---------------------
-
+{
+  const sessionEl = { layoutLeft: 20, getBoundingClientRect: () => ({ left: 20 }), parent: null }
+  const doc = { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? sessionEl : null) }
+  const frame = makeShell({ collapsed: false, drawer: true })
+  let rightOpen = true
+  const log = []
+  let rightTarget = sessionEl
+  const host = createHost({ width: 390, query: (sel) => frame.query(sel) })
+  host.document.querySelector = (sel) => {
+    const hit = frame.query(sel)
+    if (hit != null) return hit
+    return doc.querySelector(sel)
+  }
+  const ctx = {
+    get (name) {
+      if (name === 'layout') return { toggleSidebar () { log.push('toggle') } }
+      if (name === 'sidebarRight') {
+        return { isExpanded: () => rightOpen, toggleExpanded () { log.push('toggleR'); rightOpen = false }, mounted: { getSnapshot: () => true, subscribe: () => () => {} } }
+      }
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+      if (name === 'uiWorkspace') return { openSession () {} }
+      return undefined
+    },
+  }
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
+  host.dispatch('touchstart', touch(24, 80, rightTarget))
+  host.dispatch('touchmove', touch(96, 82, rightTarget))
+  assert.deepEqual(log, ['toggleR'], 'test 4 guaranteed strip')
+  handle.stop()
+}
+{
+  const frame = makeShell({ collapsed: true, drawer: false })
+  const log = []
+  const prevented = []
+  const scroller = {
+    scrollWidth: 900, clientWidth: 120, scrollLeft: 40, overflowX: 'auto', parent: null,
+    closest: (sel) => (sel === '[data-sidebar-right-session]' ? scroller : null),
+  }
+  const host = createHost({ width: 1200, coarse: false, query: (sel) => frame.query(sel) })
+  const ctx = {
+    get (name) {
+      if (name === 'layout') return { toggleSidebar () { log.push('toggle'); frame.collapsed = !frame.collapsed } }
+      if (name === 'sidebarRight') return { isExpanded: () => false, mounted: { getSnapshot: () => true, subscribe: () => () => {} } }
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+      return undefined
+    },
+  }
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('trackpadSwipe'), host)
+  const wheel = (partial) => host.dispatch('wheel', {
+    deltaX: partial.deltaX, deltaY: partial.deltaY ?? 0, deltaMode: 0, ctrlKey: false,
+    timeStamp: partial.time, target: scroller, preventDefault () { prevented.push(partial.time) },
+  })
+  for (let t = 6; t <= 25; t += 1) wheel({ deltaX: 1, deltaY: 40, time: t })
+  for (let t = 10; t <= 49; t += 1) wheel({ deltaX: 2, deltaY: 30, time: t })
+  wheel({ deltaX: -30, deltaY: 0, time: 52 })
+  wheel({ deltaX: -60, deltaY: 0, time: 80 })
+  assert.deepEqual(log, [], 'test 5 wheel quiet through R scroller veto')
+  assert.deepEqual(prevented, [], 'test 5 never prevents on vetoed scroller')
+  handle.stop()
+}
+assert.equal(corePanelAction(true, 'open', 'none', false, 'right'), null, 'test 6 regression')
+assert.equal(corePanelAction(false, 'open', 'shut', true, 'right'), null, 'test 7')
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  const menu = { getAttribute: (n) => (n === 'data-menu-popup' ? '' : null), parent: null }
+  const log = []
+  const host = createHost({ query: (sel) => frame.query(sel) })
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx(log), flagsWith('swipeAnywhere'), host)
+  host.dispatch('touchstart', { touches: [{ clientX: 200, clientY: 40, target: menu }], target: menu })
+  host.dispatch('touchmove', { touches: [{ clientX: 280, clientY: 42, target: menu }] })
+  assert.deepEqual(log, [], 'test 8 overlay blocks list gesture')
+  handle.stop()
+}
+{
+  const st = { narrow: false, L: 'open', R: 'open', session: true }
+  assert.equal(panelSwipeAction(st, { direction: 'left', startX: 600, width: 1200, mode: 'edge' }), 'closeL', 'test 9 edge wide both-open')
+}
+{
+  const st = { narrow: true, L: 'shut', R: 'open', session: true }
+  assert.equal(panelSwipeAction(st, { direction: 'right', startX: 200, width: 390, mode: 'anywhere' }), 'closeR', 'test 10 narrow R-only')
+}
+{
+  assert.equal(
+    sameNavigationPlace(
+      { sidebar: 'shut', session: null, rightbar: 'open', rightbarTab: { id: 'a' } },
+      { sidebar: 'shut', session: null, rightbar: 'open', rightbarTab: { id: 'b' } },
+    ),
+    false,
+    'test 13 rightbarTab id',
+  )
+}
+{
+  const st = { narrow: false, L: 'shut', R: 'shut', session: true }
+  assert.equal(panelSwipeAction(st, { direction: 'right', startX: 1180, width: 1200, mode: 'edge' }), 'openR', 'test 17 edge open R from right strip')
+}
+{
+  const session = { getBoundingClientRect: () => ({ left: 20 }) }
+  const dockNode = { getAttribute: (n) => (n === 'data-dockkit-strip' ? '' : null), parent: session }
+  const doc = { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? session : null) }
+  assert.equal(inGuaranteedCloseStrip(doc, dockNode, 24), false, 'test 16 guaranteed strip skips dockkit')
+}
 function navigationHostRight (options = {}) {
   const base = navigationHost(options)
   let rightOpen = options.rightOpen === true
@@ -1783,68 +1836,98 @@ function navigationHostRight (options = {}) {
         toggleExpanded: () => { rightOpen = !rightOpen; base.log.push('toggleR') },
         focus: (id) => { tabId = id; base.log.push(['tab', id]) },
         active: () => (rightOpen && tabId ? { id: tabId, kind: 'file' } : null),
-        mounted: {
-          getSnapshot: () => true,
-          subscribe: (fn) => { fn(); return () => {} },
-        },
+        mounted: { getSnapshot: () => true, subscribe: (fn) => { fn(); return () => {} } },
       }
     }
     return priorGet(name)
   }
-  base.world.rightOpen = () => rightOpen
-  base.world.setRight = (open, id) => { rightOpen = open; tabId = id ?? null }
+  base.world.setRight = (open, id) => {
+    rightOpen = open
+    tabId = id ?? null
+    if (open) base.world.session = tabId ?? 'A'
+  }
   return base
 }
-
 {
-  const left = { panel: 'open', session: 'A', panelId: null, settings: null, rightbar: 'open', rightbarTab: { id: 'f1', kind: 'file' } }
-  const right = { ...left, rightbar: 'shut', rightbarTab: null }
-  assert.equal(sameNavigationPlace(left, right), false)
-  assert.equal(sameNavigationPlace(left, { ...left }), true)
-}
-
-{
-  const { log, host, ctx, world } = navigationHostRight({ rightOpen: false })
+  const { host, ctx, world } = navigationHostRight()
   bind(host)
   const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-  act(host, () => { world.setRight(true, 'file-1') })
-  assert.equal(host.history.state.place.rightbar, 'open')
-  assert.equal(host.history.state.place.rightbarTab.id, 'file-1')
-  assert.equal(typeof host.history.state.seq, 'number')
-  const step = goBack(host)
-  assert.equal(step.exited, false)
-  assert.equal(world.rightOpen(), false)
-  handle.stop()
-}
-
-// --- Test 15, 18–22, 25: overlay back stub ----------------------------------------
-
-{
-  const { host, ctx } = navigationHost()
-  const dialog = {
-    isConnected: true,
-    parent: null,
-    parentElement: null,
-    getAttribute: (name) => {
-      if (name === 'role') return 'dialog'
-      if (name === 'aria-modal') return 'true'
-      if (name === 'data-shortcut-modal') return 'picker'
-      return null
+  act(host, () => { world.setRight(true, 'dock-1') })
+  assert.equal(host.history.state.place.rightbar, 'open', 'test 11')
+  assert.equal(host.history.state.place.rightbarTab.id, 'dock-1')
+  assert.equal(typeof host.history.state.seq, 'number', 'test 23 seq on place')
+  host.window.__reactRoot = {
+    onEvent (type, event) {
+      if (type === 'click') event.stopPropagation()
     },
   }
-  host.document.querySelectorAll = () => [dialog]
-  bind(host)
-  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-  host.mutate(host.document.documentElement, [{ type: 'childList' }])
-  assert.ok(host.history.pushes >= 1 || host.document.events.length >= 0, 'overlay observer is wired')
+  const beforeTab = host.history.pushes
+  act(host, () => { world.setRight(true, 'dock-2') })
+  await settle()
+  assert.ok(host.history.pushes > beforeTab, 'test 12 tab step with reactRoot stopPropagation on bubble')
   handle.stop()
 }
-
+{
+  const { host, ctx } = navigationHost()
+  const dialog = { getAttribute: (n) => (n === 'role' ? 'dialog' : n === 'aria-modal' ? 'true' : null) }
+  const overlays = []
+  bind(host)
+  host.document.querySelectorAll = () => overlays
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const beforePushes = host.history.pushes
+  overlays.push(dialog)
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  assert.equal(host.history.state.ma, 'overlay', 'test 18 overlay push')
+  assert.ok(host.history.pushes > beforePushes, 'test 18 overlay pushState')
+  const escBefore = host.document.events.filter((e) => e.key === 'Escape').length
+  goBack(host)
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.ok(host.document.events.filter((e) => e.key === 'Escape').length > escBefore, 'test 18 consumes with Escape')
+  handle.stop()
+}
 {
   const host = createHost()
   bind(host)
   const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
-  assert.ok(host.count() > 0, 'test 25: backInApp installs overlay hooks')
+  assert.ok(host.mutationObservers.length > 0, 'test 25 V1 mutation observer')
+  handle.stop()
+}
+{
+  const { host, ctx } = navigationHost()
+  bind(host)
+  let polls = 0
+  const prior = ctx.get.bind(ctx)
+  ctx.get = (name) => {
+    if (name === 'sidebarRight') {
+      polls += 1
+      if (polls < 3) return undefined
+      return {
+        isExpanded: () => false,
+        toggleExpanded () {},
+        mounted: { getSnapshot: () => true, subscribe: (f) => { f(); return () => {} } },
+        active: () => null,
+      }
+    }
+    return prior(name)
+  }
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  assert.ok(polls >= 3, 'test 26 late sidebarRight polling')
+  assert.ok(host.history.replaces >= 1, 'test 26 syncs place after service mounts')
+  handle.stop()
+}
+{
+  const { host, ctx, world } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.session = 'A' })
+  const placeBefore = { ...host.history.state.place }
+  const dialog = { getAttribute: (n) => (n === 'role' ? 'dialog' : n === 'aria-modal' ? 'true' : null) }
+  host.history.pushState({ ma: 'overlay', place: placeBefore, seq: (host.history.state.seq ?? 0) + 1 }, '', host.history.lastHref)
+  host.history.back()
+  host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  assert.equal(host.history.state.place.session, placeBefore.session, 'test 24 overlay pop does not apply nav place')
   handle.stop()
 }
 
