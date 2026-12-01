@@ -67,7 +67,7 @@ const RESTART_REASONS_RU = new Map([
  * @returns a fresh list; callers may reorder it without touching the next call.
  */
 export function botCommands ({ restart = false, access = false } = {}) {
-  const commands = ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive']
+  const commands = ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive']
   if (access === true) commands.push('access')
   if (restart === true) commands.push('restart')
   commands.push('help')
@@ -130,6 +130,7 @@ const EN = {
     '/stop — stop the running turn',
     '/model — choose the model and the thinking level',
     '/status — what this chat is doing',
+    '/settings — chat settings',
     '/chats — pick the chat to work in',
     '/archive — open an archived chat',
     '/help — this text',
@@ -192,7 +193,8 @@ const EN = {
   fastRefused:
     'Could not change fast mode: provider settings changed or are busy. Nothing was changed, try again',
   fastFailed: 'Could not change fast mode',
-  statusIdle: 'Idle.',
+  statusIdle: 'Waiting for a message.',
+  statusUnknown: 'Turn state is unknown.',
   statusRunning: 'A turn is running.',
   statusQueued: 'Queued messages',
   statusChat: 'Chat',
@@ -263,6 +265,66 @@ const EN = {
     'A chat was created on the Host but could not be attached to this workspace. This Telegram chat is still bound to the previous one.',
   workspaceNotFound: 'This workspace was not found. Send /workspace again.',
   workspaceCreateFailed: 'Could not start a chat in this workspace',
+  settingsCommand: '/settings — chat settings',
+  settingsTitle: '⚙️ Chat settings',
+  settingsScopeNote:
+    'The context window and Fast mode apply to this model in every chat. Fast mode is changed in /model.',
+  settingsRefresh: '🔄 Refresh',
+  settingsBusy: 'The previous tap is still being handled.',
+  settingsServicesLoading: 'Services are still loading. Try again in a few seconds.',
+  botRuntimeLoading: 'The bot is still loading. Try again in a moment.',
+  settingsHandleFailed: 'Could not handle that. Try again in a moment.',
+  settingsModelButton: '🧠 Model and thinking',
+  contextButton: '🪟 Window: {tier} ⌄ (all chats)',
+  presetButton: '🤖 Mode: {mode} ⌄',
+  teamButtonOn: '👥 Agent teamwork: off → on',
+  teamButtonOff: '👥 Agent teamwork: on → off',
+  settingsAccessButton: '🔐 Access: {mode}',
+  contextTitle: 'Context window for {model}',
+  contextScope: 'Changes this model in every chat, including the DSH window.',
+  contextDefault: 'Default ({tier})',
+  contextDefaultPlain: 'Default',
+  contextHint: 'Tap a size.',
+  contextSmallWarn:
+    '⚠️ smaller than the current fill (~{used}): DSH may compact history on the next step',
+  contextSet: 'Window for {model}: {tier} — in every chat on this model.',
+  contextSetSmall:
+    'Window for {model}: {tier} — in every chat. ⚠️ Smaller than this chat\'s fill (~{used}); chats with long histories may be compacted.',
+  contextPending: '{from} → {to} from the next request',
+  contextUsed: '~{used} used',
+  contextFailed: 'Could not change the context window',
+  contextRefused:
+    'Could not change the window: provider settings changed or are busy. Nothing was changed, try again',
+  contextUnchanged: 'Context window did not change: currently',
+  presetTitle: 'Agent mode',
+  presetHint: 'Tap a mode.',
+  presetStartedHint:
+    'The mode is fixed by the first message. Pick a mode and I will start a new chat in the same workspace; its model and access will be the defaults.',
+  presetNewChat: 'New chat in «{mode}». The previous chat is unchanged.',
+  presetSetHere: 'Agent mode: {mode}',
+  presetNotAppliedNew:
+    'A new chat was created, but «{mode}» was not applied (DSH: {actual}). The previous chat is unchanged.',
+  presetNotApplied: '«{mode}» was not applied (DSH: {actual}).',
+  presetBroken: 'unavailable',
+  presetFailed: 'Could not change the agent mode',
+  presetNoPlace: 'Could not tell this chat\'s workspace; the mode was not changed.',
+  teamSet: 'Agent teamwork: {state}',
+  teamNextStep: 'Takes effect from the agent\'s next step.',
+  teamCostNote: 'More agents means more tokens.',
+  teamLabel: 'Agent teamwork',
+  teamFailed: 'Could not change agent teamwork',
+  menuSettingsButton: 'Chat settings',
+  statusContext: 'Context window',
+  statusReasoning: 'Thinking',
+  statusFast: 'Fast mode',
+  statusAccess: 'Access',
+  statusAgentMode: 'Agent mode',
+  presetStandard: 'Standard mode',
+  presetPtc: 'PTC mode',
+  presetMinimal: 'Minimal mode',
+  presetCordis: 'Creator mode',
+  presetDefaultMark: '{mode} (default)',
+  presetDefaultUnknown: 'default',
 }
 
 const RU = {
@@ -274,6 +336,7 @@ const RU = {
     '/stop — остановить текущий ход',
     '/model — модель и уровень размышления',
     '/status — что происходит в чате',
+    '/settings — настройки чата',
     '/chats — выбрать чат',
     '/archive — открыть архивный чат',
     '/help — эта справка',
@@ -336,7 +399,8 @@ const RU = {
   fastRefused:
     'Не удалось изменить Быстрый режим: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
   fastFailed: 'Не удалось изменить Быстрый режим',
-  statusIdle: 'Свободен.',
+  statusIdle: 'Ожидает сообщения.',
+  statusUnknown: 'Состояние хода неизвестно.',
   statusRunning: 'Идёт ход.',
   statusQueued: 'Сообщений в очереди',
   statusChat: 'Чат',
@@ -407,6 +471,66 @@ const RU = {
     'Чат на Host создан, но к этой области не прикреплён. Этот Telegram-чат по-прежнему привязан к прежнему.',
   workspaceNotFound: 'Область не найдена, откройте /workspace заново.',
   workspaceCreateFailed: 'Не удалось начать чат в этой области',
+  settingsCommand: '/settings — настройки чата',
+  settingsTitle: '⚙️ Настройки чата',
+  settingsScopeNote:
+    'Окно и Быстрый — общие для этой модели во всех чатах. Быстрый меняется в /model.',
+  settingsRefresh: '🔄 Обновить',
+  settingsBusy: 'Предыдущее нажатие ещё выполняется.',
+  settingsServicesLoading: 'Сервисы ещё загружаются. Повторите через несколько секунд.',
+  botRuntimeLoading: 'Бот ещё загружается. Повторите чуть позже.',
+  settingsHandleFailed: 'Не удалось обработать запрос. Повторите чуть позже.',
+  settingsModelButton: '🧠 Модель и размышление',
+  contextButton: '🪟 Окно: {tier} ⌄ (все чаты)',
+  presetButton: '🤖 Режим: {mode} ⌄',
+  teamButtonOn: '👥 Совместная работа: выкл → вкл',
+  teamButtonOff: '👥 Совместная работа: вкл → выкл',
+  settingsAccessButton: '🔐 Доступ: {mode}',
+  contextTitle: 'Контекстное окно для {model}',
+  contextScope: 'Меняется для этой модели во всех чатах, включая окно DSH.',
+  contextDefault: 'По умолчанию ({tier})',
+  contextDefaultPlain: 'По умолчанию',
+  contextHint: 'Нажмите размер.',
+  contextSmallWarn:
+    '⚠️ меньше текущей заполненности (~{used}): DSH может сжать историю на следующем шаге',
+  contextSet: 'Окно для {model}: {tier} — во всех чатах этой модели.',
+  contextSetSmall:
+    'Окно для {model}: {tier} — во всех чатах. ⚠️ Это меньше, чем занято в этом чате (~{used}); в чатах с большой историей DSH может её сжать.',
+  contextPending: '{from} → {to} со следующего запроса',
+  contextUsed: 'занято ~{used}',
+  contextFailed: 'Не удалось изменить контекстное окно',
+  contextRefused:
+    'Не удалось изменить окно: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
+  contextUnchanged: 'Контекстное окно не изменилось: сейчас',
+  presetTitle: 'Режим агента',
+  presetHint: 'Нажмите режим.',
+  presetStartedHint:
+    'Режим фиксируется первым сообщением. Выберите режим — начну новый чат в той же рабочей области; модель и доступ в нём будут по умолчанию.',
+  presetNewChat: 'Новый чат в режиме «{mode}». Прежний чат не изменился.',
+  presetSetHere: 'Режим агента: {mode}',
+  presetNotAppliedNew:
+    'Создан новый чат, но режим «{mode}» в нём не применён (DSH: {actual}). Прежний чат не изменился.',
+  presetNotApplied: 'Режим «{mode}» не применён (DSH: {actual}).',
+  presetBroken: 'недоступен',
+  presetFailed: 'Не удалось сменить режим агента',
+  presetNoPlace: 'Не удалось определить рабочую область этого чата, режим не изменён.',
+  teamSet: 'Совместная работа агентов: {state}',
+  teamNextStep: 'Действует со следующего шага агента.',
+  teamCostNote: 'Больше агентов — выше расход токенов.',
+  teamLabel: 'Совместная работа агентов',
+  teamFailed: 'Не удалось изменить совместную работу агентов',
+  menuSettingsButton: 'Настройки чата',
+  statusContext: 'Контекстное окно',
+  statusReasoning: 'Размышление',
+  statusFast: 'Быстрый',
+  statusAccess: 'Доступ',
+  statusAgentMode: 'Режим агента',
+  presetStandard: 'Стандартный режим',
+  presetPtc: 'Режим PTC',
+  presetMinimal: 'Минимальный режим',
+  presetCordis: 'Режим автора',
+  presetDefaultMark: '{mode} (по умолчанию)',
+  presetDefaultUnknown: 'по умолчанию',
 }
 
 /**
@@ -982,6 +1106,231 @@ export function tokenText (value) {
   return `${String(Math.round((value / scale) * 10) / 10)}${unit}`
 }
 
+/** @see tokenText */
+export const formatTokenCount = tokenText
+
+const AGENT_PRESET_NAME_KEYS = new Map([
+  ['standard', 'presetStandard'],
+  ['ptc', 'presetPtc'],
+  ['minimal', 'presetMinimal'],
+  ['cordis', 'presetCordis'],
+])
+
+/**
+ * The display name of one agent preset id in the sender's language.
+ *
+ * @param id - preset id from `agentPresets`.
+ * @param messages - the sender's table.
+ * @returns a one-line label.
+ */
+export function agentPresetDisplayName (id, messages) {
+  const key = typeof id === 'string' ? AGENT_PRESET_NAME_KEYS.get(id) : undefined
+  if (key !== undefined && typeof messages[key] === 'string') return messages[key]
+  return typeof id === 'string' && id !== '' ? id : messages.headerUnknown
+}
+
+/**
+ * @param value - token count.
+ * @returns true when `value` is a positive finite number.
+ */
+function finiteTokens (value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+/**
+ * Catalog context tiers in display order with stable ids.
+ *
+ * @param tiers - raw catalog tiers.
+ * @returns normalized tier rows.
+ */
+/**
+ * Token count for a provider context tier id such as `200k` or `1m`.
+ *
+ * @param id - tier id.
+ * @returns tokens, or undefined when unknown.
+ */
+export function contextTierIdToTokens (id) {
+  if (typeof id !== 'string' || id === '') return undefined
+  const match = /^(\d+(?:\.\d+)?)([km])?$/i.exec(id)
+  if (match === null) return undefined
+  let amount = Number(match[1])
+  if (!Number.isFinite(amount)) return undefined
+  const suffix = match[2]?.toLowerCase()
+  if (suffix === 'k') amount *= 1000
+  else if (suffix === 'm') amount *= 1_000_000
+  return Math.round(amount)
+}
+
+export function normalizeContextTiers (tiers) {
+  const list = Array.isArray(tiers) ? tiers : []
+  const out = []
+  for (const tier of list) {
+    if (typeof tier === 'string' && tier !== '') {
+      const tokens = contextTierIdToTokens(tier)
+      out.push({
+        id: tier,
+        ...(tokens !== undefined ? { tokens } : {}),
+        label: tier,
+      })
+      continue
+    }
+    if (tier === null || typeof tier !== 'object') continue
+    const id = typeof tier.id === 'string' ? tier.id : ''
+    if (id === '' && tier.default !== true) continue
+    out.push(tier)
+  }
+  return out
+}
+
+/**
+ * Pick the tier the provider would use for one preference (`max`, an id, or unknown).
+ *
+ * @param tiers - raw or normalized catalog tiers.
+ * @param preference - config or environment preference.
+ * @returns tier id, or undefined when the catalog is empty.
+ */
+export function resolvePreferredContextTier (tiers, preference) {
+  const normalized = normalizeContextTiers(tiers)
+  if (normalized.length === 0) return undefined
+  const pref = typeof preference === 'string' && preference !== '' ? preference.toLowerCase() : 'max'
+  // Same end state as an unknown tier id: walk to the smallest catalog row (provider default for `min`).
+  if (pref === 'min') {
+    let smallest = normalized[0]
+    for (const row of normalized) {
+      const rowTok = row.tokens ?? Number.POSITIVE_INFINITY
+      const smallTok = smallest.tokens ?? Number.POSITIVE_INFINITY
+      if (rowTok < smallTok) smallest = row
+    }
+    return typeof smallest.id === 'string' ? smallest.id : undefined
+  }
+  if (pref === 'max') {
+    let best = normalized[0]
+    for (const row of normalized) {
+      const rowTok = row.tokens ?? 0
+      const bestTok = best.tokens ?? 0
+      if (rowTok > bestTok) best = row
+    }
+    return typeof best.id === 'string' ? best.id : undefined
+  }
+  const hit = normalized.find((row) => typeof row.id === 'string' && row.id.toLowerCase() === pref)
+  if (hit !== undefined) return hit.id
+  let smallest = normalized[0]
+  for (const row of normalized) {
+    const rowTok = row.tokens ?? Number.POSITIVE_INFINITY
+    const smallTok = smallest.tokens ?? Number.POSITIVE_INFINITY
+    if (rowTok < smallTok) smallest = row
+  }
+  return typeof smallest.id === 'string' ? smallest.id : undefined
+}
+
+/**
+ * Global context preference from env or provider config (`min`, `max`, or a tier id).
+ *
+ * Mirrors cursor-dsh-provider `preferredContext` (src/models.ts:101–110): env overrides
+ * `config.context`; when neither is set, preference is unknown — do not invent a tier label.
+ *
+ * @param config - provider settings root from `settings.describe`.
+ * @param envValue - `DSH_CURSOR_CONTEXT` when set.
+ * @returns preference string and whether a default-tier label is trustworthy.
+ */
+export function readContextPreference (config, envValue = process.env.DSH_CURSOR_CONTEXT) {
+  if (typeof envValue === 'string' && envValue.trim() !== '') {
+    const preference = envValue.trim().toLowerCase()
+    return { preference, fallbackLabelReliable: true }
+  }
+  const raw = config !== null && typeof config === 'object' && typeof config.context === 'string'
+    ? config.context.trim()
+    : ''
+  if (raw !== '') {
+    return { preference: raw.toLowerCase(), fallbackLabelReliable: true }
+  }
+  return { preference: 'max', fallbackLabelReliable: false }
+}
+
+/** Button/line label for the «default» context tier row. */
+export function formatContextDefaultLabel (messages, tierLabel, fallbackLabelReliable) {
+  if (fallbackLabelReliable === true && typeof tierLabel === 'string' && tierLabel !== '') {
+    return messages.contextDefault.replace('{tier}', tierLabel)
+  }
+  return messages.contextDefaultPlain
+}
+
+/**
+ * Fill level from DSH `contextPressure` (alpha.2 projection).
+ *
+ * @param pressure - `values.contextPressure`.
+ * @returns token count, or undefined.
+ */
+export function contextPressureUsed (pressure) {
+  if (pressure === null || typeof pressure !== 'object') return undefined
+  const raw = pressure.projectedTokens ?? pressure.pressureTokens
+  return finiteTokens(raw) ? raw : undefined
+}
+
+/**
+ * Short label for one tier from its token count or catalog fields.
+ *
+ * @param tier - one catalog tier.
+ * @returns a label such as `200k`, or undefined.
+ */
+export function tierLabelFromTokens (tier) {
+  if (tier === null || typeof tier !== 'object') return undefined
+  if (typeof tier.label === 'string' && tier.label !== '') return tier.label
+  if (typeof tier.name === 'string' && tier.name !== '') return tier.name
+  const tokens = tier.tokens ?? tier.contextWindow
+  if (finiteTokens(tokens)) return formatTokenCount(tokens)
+  const id = typeof tier.id === 'string' ? tier.id : ''
+  return id === '' ? undefined : id
+}
+
+/**
+ * One context-window status line for `/status` and `/settings`.
+ *
+ * @param options.selected - selected tier label.
+ * @param options.measured - measured window in tokens.
+ * @param options.used - `contextPressure` or `{ percent }`.
+ * @param options.pending - pending tokens.
+ * @param options.messages - message count in the Session.
+ * @param messages - the sender's table.
+ * @returns one line fragment without the field name.
+ */
+export function formatContextStatusLine (
+  { selected, selectedTokens, measured, used, messages: messageCount, trustSelected = true },
+  messages,
+) {
+  const parts = []
+  const trust = trustSelected !== false
+  const sel = trust && typeof selected === 'string' && selected !== '' ? selected : undefined
+  const measTok = finiteTokens(measured) ? measured : undefined
+  const measLabel = measTok !== undefined ? formatTokenCount(measTok) : undefined
+  const selTok = trust && finiteTokens(selectedTokens) ? selectedTokens : undefined
+  const pending = trust && measTok !== undefined && selTok !== undefined && measTok !== selTok
+  if (pending && sel !== undefined && measLabel !== undefined) {
+    parts.push(messages.contextPending.replace('{from}', measLabel).replace('{to}', sel))
+  } else if (sel !== undefined) {
+    parts.push(sel)
+  } else if (measLabel !== undefined) {
+    parts.push(measLabel)
+  }
+  const usedTok = used !== null && typeof used === 'object'
+    ? contextPressureUsed(used)
+    : (finiteTokens(used) ? used : undefined)
+  if (finiteTokens(usedTok)) {
+  const usedLabel = formatTokenCount(usedTok)
+  const usedPart = messages.contextUsed.replace('{used}', usedLabel)
+  parts.push(usedPart)
+    let cap = selTok ?? measTok
+    if (!finiteTokens(cap) && used !== null && typeof used === 'object') {
+      cap = used.contextWindow
+    }
+    if (finiteTokens(cap)) {
+      const pct = (usedTok / cap) * 100
+      if (Number.isFinite(pct)) parts.push(`(${Math.round(pct)}%)`)
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : messages.headerUnknown
+}
+
 /**
  * A directory as a phone-sized chat shows it: the home directory becomes `~`.
  *
@@ -1140,8 +1489,9 @@ export function renderGreeting ({ hasChat, messages }) {
  * The confirmation a `/restart` shows before anything is restarted.
  *
  * One button, and its payload is `x:<menuId>:0`. The letter is unused by the
- * other menus (`a`, `c`, `m`, `r`, `y`, `q`); `d`, `p`, `f`, `g` and `n` are
- * reserved for other commands and must not be taken here. The runtime stores
+ * other menus (`a`, `c`, `m`, `r`, `y`, `q`); `d`, `p`, `f`, `g`, `n`, `s`, `k`,
+ * `e` and `t` are reserved for other commands and must not be taken here. The
+ * runtime stores
  * the menu as `kind: 'restart-confirm'`, and a press whose record is anything
  * else is stale rather than a restart.
  *
@@ -1157,34 +1507,204 @@ export function renderRestartConfirm ({ menuId, messages }) {
 }
 
 /**
+ * Extra fact lines for `/status` and `/settings`.
+ *
+ * @param options.facts - values from {@link collectFacts} on the runtime side.
+ * @param options.messages - the sender's table.
+ * @returns lines without the chat title and running state.
+ */
+export function renderStatusFacts ({ facts, messages }) {
+  const lines = []
+  const directory = typeof facts?.workspace === 'string' && facts.workspace !== ''
+    ? facts.workspace
+    : messages.headerUnknown
+  lines.push(`${messages.statusChat}: ${shortTitle(facts?.session?.title, messages)}`)
+  lines.push(`${messages.headerWorkspace}: ${directory}`)
+  const modelId = facts?.model?.model
+  lines.push(`${messages.statusModel}: ${typeof modelId === 'string' && modelId !== '' ? modelId : messages.statusDefaultModel}`)
+  const contextLine = typeof facts?.contextStatusLine === 'string' && facts.contextStatusLine !== ''
+    ? facts.contextStatusLine
+    : messages.headerUnknown
+  lines.push(`${messages.statusContext}: ${contextLine}`)
+  lines.push(`${messages.statusReasoning}: ${reasoningText(facts?.reasoning, messages)}`)
+  lines.push(`${messages.statusFast}: ${fastText(facts?.fast, messages)}`)
+  if (facts?.access !== undefined) {
+    lines.push(`${messages.statusAccess}: ${facts.access}`)
+  }
+  if (facts?.agentPreset !== undefined) {
+    lines.push(`${messages.statusAgentMode}: ${facts.agentPreset}`)
+  }
+  if (facts?.agentTeam !== undefined) {
+    lines.push(`${messages.teamLabel}: ${facts.agentTeam === true ? messages.headerOn : messages.headerOff}`)
+  }
+  return lines
+}
+
+/**
+ * Inline keyboard for `/status` and related menus.
+ *
+ * @param options.menuId - id when the settings row opens a submenu store.
+ * @param options.messages - the sender's table.
+ * @param options.offered - which optional rows exist in the settings store.
+ * @returns Bot API markup, or undefined when empty.
+ */
+export function renderSettingsKeyboard ({ menuId, messages, offered = {} }) {
+  const rows = []
+  rows.push(button(messages.menuSettingsButton, 'a:settings'))
+  return keyboard(rows)
+}
+
+/**
+ * The settings overview and the buttons into its submenus.
+ *
+ * @param options.facts - collected values for the bound chat.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @param options.offered - which optional buttons to draw.
+ * @returns `{ text, markup }`.
+ */
+export function renderSettings ({ facts, menuId, messages, offered = {}, contextMenuId }) {
+  const lines = [messages.settingsTitle, '', ...renderStatusFacts({ facts: { ...facts, session: facts?.session }, messages })]
+  lines.push('', messages.settingsScopeNote)
+  const rows = []
+  rows.push(button(messages.settingsModelButton, `s:${menuId}:m`))
+  if (offered.context === true && typeof contextMenuId === 'string' && contextMenuId !== '') {
+    const tier = typeof facts?.contextTierLabel === 'string' && facts.contextTierLabel !== ''
+      ? facts.contextTierLabel
+      : messages.headerUnknown
+    const label = messages.contextButton.replace('{tier}', tier)
+    rows.push(button(label, `k:${contextMenuId}:nav`))
+  }
+  if (offered.agentPreset === true) {
+    const mode = typeof facts?.agentPreset === 'string' && facts.agentPreset !== ''
+      ? facts.agentPreset
+      : messages.headerUnknown
+    rows.push(button(messages.presetButton.replace('{mode}', mode), `s:${menuId}:e`))
+  }
+  if (offered.access === true) {
+    const access = typeof facts?.access === 'string' && facts.access !== ''
+      ? facts.access
+      : messages.headerUnknown
+    rows.push(button(messages.settingsAccessButton.replace('{mode}', access), `s:${menuId}:a`))
+  }
+  if (offered.team === true) {
+    const on = facts?.teamEnabled === true
+    rows.push(button(on ? messages.teamButtonOff : messages.teamButtonOn, `t:${menuId}:${on ? '0' : '1'}`))
+  }
+  rows.push(button(messages.settingsRefresh, `s:${menuId}:r`))
+  return { text: lines.join('\n'), markup: rows.length === 0 ? undefined : keyboard(rows) }
+}
+
+/**
+ * Context window sizes offered for the current model.
+ *
+ * @param options.tiers - catalog tiers in display order.
+ * @param options.selected - selected tier id, when known.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup, tiers }`.
+ */
+export function renderContextTiersMenu ({
+  tiers, selected, fallbackId, explicitTier, fallbackLabelReliable, menuId, messages, usedTokens, modelId,
+}) {
+  const list = normalizeContextTiers(tiers)
+  const model = typeof modelId === 'string' && modelId !== '' ? modelId : messages.headerUnknown
+  const lines = [messages.contextTitle.replace('{model}', model), '', messages.contextScope, '']
+  const anyTierBelowFill = finiteTokens(usedTokens) && list.some((tier) => {
+    const tierTokens = tier.tokens ?? tier.contextWindow
+    return finiteTokens(tierTokens) && tierTokens < usedTokens
+  })
+  if (anyTierBelowFill) {
+    lines.push(messages.contextSmallWarn.replace('{used}', formatTokenCount(usedTokens)), '')
+  }
+  const rows = []
+  if (typeof fallbackId === 'string' && fallbackId !== '') {
+    const fbRow = list.find((row) => row.id === fallbackId)
+    const fbLabel = tierLabelFromTokens(fbRow) ?? fallbackId
+    const defaultLabel = formatContextDefaultLabel(messages, fbLabel, fallbackLabelReliable)
+    const defaultCurrent = explicitTier === undefined
+    lines.splice(3, 0, `· ${defaultLabel}${defaultCurrent ? ` · ${messages.current}` : ''}`, '')
+    rows.push(button(
+      `${defaultLabel}${defaultCurrent ? ' ✓' : ''}`,
+      `k:${menuId}:d`,
+    ))
+  }
+  list.forEach((tier, index) => {
+    const id = typeof tier.id === 'string' ? tier.id : ''
+    if (id === '' && tier.default !== true) return
+    const label = tierLabelFromTokens(tier) ?? id
+    const isCurrent = explicitTier === id
+    const tierTokens = tier.tokens ?? tier.contextWindow
+    const warn = finiteTokens(usedTokens) && finiteTokens(tierTokens) && tierTokens < usedTokens
+    const prefix = warn ? '⚠️ ' : ''
+    lines.push(`${String(index + 1)}. ${prefix}${label}${isCurrent ? ` · ${messages.current}` : ''}`)
+    rows.push(button(`${prefix}${label}${isCurrent ? ' ✓' : ''}`, `k:${menuId}:${String(index)}`))
+  })
+  lines.push('', messages.contextHint)
+  return { text: lines.join('\n'), markup: keyboard(rows), tiers: list }
+}
+
+/**
+ * Agent mode presets offered for the bound chat.
+ *
+ * @param options.presets - catalog entries in catalog order.
+ * @param options.current - current preset id, when known.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup, presets }`.
+ */
+export function renderAgentPresetsMenu ({ presets, current, menuId, messages, started = false }) {
+  const list = Array.isArray(presets) ? presets : []
+  const lines = [messages.presetTitle, '']
+  if (started === true) lines.push(messages.presetStartedHint, '')
+  const rows = []
+  list.forEach((preset, index) => {
+    if (preset === null || typeof preset !== 'object') return
+    const id = typeof preset.id === 'string' ? preset.id : ''
+    if (id === '') return
+    const label = typeof preset.name === 'string' && preset.name !== ''
+      ? preset.name
+      : agentPresetDisplayName(id, messages)
+    const isCurrent = current === id
+    lines.push(`${String(index + 1)}. ${label}${isCurrent ? ` · ${messages.current}` : ''}`)
+    rows.push(button(`${label}${isCurrent ? ' ✓' : ''}`, `e:${menuId}:${String(index)}`))
+  })
+  lines.push('', messages.presetHint)
+  return { text: lines.join('\n'), markup: keyboard(rows), presets: list }
+}
+
+/**
  * What `/status` prints.
  *
  * @param options.session - the bound Session summary, when there is one.
  * @param options.state - `SessionState` from the controller, when it answered.
  * @param options.model - the selection in effect, when known.
  * @param options.workspace - the Session directory, already shortened for display.
+ * @param options.facts - optional extra facts for the extended block.
  * @param options.messages - the sender's table.
- * @returns one message text.
+ * @returns one message text, or `{ text, markup }` when a keyboard is requested.
  */
-export function renderStatus ({ session, state, model, workspace, messages }) {
+export function renderStatus ({ session, state, model, workspace, facts, messages, keyboard: withKeyboard = false, menuId, offered }) {
   if (session === undefined) return messages.startNoChats
-  const directory = typeof workspace === 'string' && workspace !== '' ? workspace : messages.headerUnknown
-  const lines = [
-    `${messages.statusChat}: ${shortTitle(session.title, messages)}`,
-    `${messages.headerWorkspace}: ${directory}`,
-    `${messages.statusModel}: ${model === undefined ? messages.statusDefaultModel : model.model}`,
-  ]
+  const mergedFacts = facts ?? {
+    session,
+    workspace,
+    model,
+  }
+  const lines = renderStatusFacts({ facts: mergedFacts, messages })
   if (state === undefined) {
-    lines.push(messages.statusIdle)
+    lines.push(messages.statusUnknown)
   } else {
     lines.push(state.running === true ? messages.statusRunning : messages.statusIdle)
-    // `queue` is the messages waiting for the turn to end; `pendingInput` counts
-    // the forwarded requests (approvals, questions) and would name a different
-    // number here.
     const queued = Array.isArray(state.queue) ? state.queue.length : 0
     if (queued > 0) lines.push(`${messages.statusQueued}: ${String(queued)}`)
   }
-  return lines.join('\n')
+  const text = lines.join('\n')
+  if (withKeyboard !== true) return text
+  return {
+    text,
+    markup: renderSettingsKeyboard({ menuId, messages, offered }),
+  }
 }
 
 /**
@@ -1551,6 +2071,24 @@ export class MenuStore {
     const value = this.get(id, chatId)
     if (value !== undefined) this.byId.delete(id)
     return value
+  }
+
+  /**
+   * `offered` from the newest live settings menu in one chat.
+   *
+   * @param chatId - chat being edited in place.
+   * @returns the flags stored with that message, or undefined.
+   */
+  latestSettingsOffered (chatId) {
+    let best
+    const at = this.now()
+    for (const entry of this.byId.values()) {
+      if (entry.chatId !== chatId || entry.value?.kind !== 'settings') continue
+      if (at - entry.at > this.ttlMs) continue
+      if (best === undefined || entry.at > best.at) best = entry
+    }
+    const offered = best?.value?.offered
+    return offered !== undefined && typeof offered === 'object' ? { ...offered } : undefined
   }
 
   /** Drop expired menus, then the oldest ones above the cap, for one chat. */

@@ -639,7 +639,8 @@ Telegram redeliver the same update; the secret Telegram must present in
 | `/stop` | cancel the running turn |
 | `/model` | pick a model, its thinking level when the model offers one, then fast mode when the provider offers it for that model |
 | `/access` | permission mode for the bound chat; only while `permissionPresets` is composed |
-| `/status` | the chat in effect, its model and what it is doing |
+| `/status` | the chat in effect, its model, context window, thinking, fast mode, and what it is doing; a **Chat settings** button opens the same overview as `/settings` |
+| `/settings` | change the context window (global per model), agent mode, teamwork, model and permission mode from the phone |
 | `/chats` | list this machine's chats and switch to one |
 | `/archive` | list the archived chats; picking one restores it and switches to it |
 | `/restart` | restart the desktop app; only while a restart is available |
@@ -849,6 +850,7 @@ trusted — not even a field that would only change the wording.
 The input-row button is written together with the webhook: the token is already
 checked by then, and nothing else is a reason to spend a Bot API call on it. The
 list it opens is `setMyCommands`: `/new`, `/stop`, `/model`, `/status`,
+`/settings`,
 `/chats`, `/archive` and `/help`, in English and the same list in Russian, in
 the order they are used. `/access` is inserted after `/model` while
 `permissionPresets` is composed, and removed when it is not. `/restart` is

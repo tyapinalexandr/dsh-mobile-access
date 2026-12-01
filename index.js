@@ -160,6 +160,8 @@ import {
   normaliseBotToken,
   readBotIdentity,
   setWebhook,
+  sendMessage,
+  answerCallbackQuery,
 } from './telegram.js'
 import {
   MINI_APP_BODY_LIMIT,
@@ -1889,6 +1891,35 @@ function firstLine (cause) {
   return text.split('\n').find((line) => line.trim() !== '') ?? 'unknown error'
 }
 
+/** Error class or name only — never log {@link firstLine} from webhook handling. */
+function errorKind (cause) {
+  if (cause instanceof Error) {
+    const name = typeof cause.name === 'string' && cause.name !== '' ? cause.name : undefined
+    const ctor = typeof cause.constructor?.name === 'string' ? cause.constructor.name : undefined
+    return name ?? ctor ?? 'Error'
+  }
+  if (cause === null) return 'null'
+  return typeof cause
+}
+
+/**
+ * Write through the same logger line shape as the Telegram bot runtime.
+ *
+ * On DSH hosts the plugin `ctx.logger` and the bot’s own operational lines
+ * share this channel; plain `mobile access: Telegram …` lines did not show up in
+ * host logs during live runs.
+ *
+ * @param logger - host logger from `apply` or the injected bot context.
+ * @param message - single-line payload; never includes secrets or error text.
+ */
+function logTelegramBot (logger, message) {
+  try {
+    logger?.warn?.(`mobile access: telegram bot: ${message}`)
+  } catch {
+    // Best effort and must not break delivery handling.
+  }
+}
+
 /**
  * Install the tailnet and public publications, the sign-in, the entry document
  * and the Settings route.
@@ -2620,7 +2651,7 @@ export async function apply (ctx) {
       // resetting the delivery queue.
       const settleMenu = async (token) => {
         const chats = await readTelegramUsers(ctx.credentials).catch((cause) => {
-          ctx.logger.warn(`mobile access: could not read the allowed Telegram accounts: ${firstLine(cause)}`)
+          logTelegramBot(ctx.logger, `could not read the allowed Telegram accounts: ${errorKind(cause)}`)
           return []
         })
         // The identity of one check: another bot or another allowlist makes the
@@ -2632,18 +2663,18 @@ export async function apply (ctx) {
         if (webhookView.menuBot !== bot) {
           const menu = await setChatMenuButton({ token, button: COMMAND_MENU_BUTTON })
           if (menu.ok) Object.assign(webhookView, { menuBot: bot })
-          else ctx.logger.warn(`mobile access: Telegram refused the command menu button: ${menu.description}`)
+          else logTelegramBot(ctx.logger, `refused the command menu button: ${menu.description}`)
         }
         for (const chatId of chats) {
           const current = await getChatMenuButton({ token, chatId })
           if (!current.ok) {
-            ctx.logger.warn(`mobile access: could not read the menu button of one chat: ${current.description}`)
+            logTelegramBot(ctx.logger, `could not read the menu button of one chat: ${current.description}`)
             continue
           }
           if (current.button.type === 'commands') continue
           const fixed = await setChatMenuButton({ token, chatId, button: COMMAND_MENU_BUTTON })
           if (!fixed.ok) {
-            ctx.logger.warn(`mobile access: Telegram refused the command menu button in one chat: ${fixed.description}`)
+            logTelegramBot(ctx.logger, `refused the command menu button in one chat: ${fixed.description}`)
           }
         }
       }
@@ -2745,6 +2776,54 @@ export async function apply (ctx) {
   let botRuntime
 
   /**
+   * Tell the sender something went wrong without details — used when the runtime
+   * is not mounted yet or `handle` threw before answering.
+   *
+   * @param update - classified update from {@link readUpdate}.
+   * @param path - log tag: `premount` or `handle`.
+   */
+  const briefWebhookReply = async (update, path) => {
+    if (update.kind !== 'message' && update.kind !== 'callback') return
+    const chatType = update.chatType || ''
+    if (chatType !== 'private') {
+      logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} reason=not-private`)
+      return
+    }
+    let allowed
+    try {
+      allowed = await readTelegramUsers(ctx.credentials)
+    } catch {
+      logTelegramBot(ctx.logger, 'brief webhook reply allowlist unreadable')
+      return
+    }
+    if (allowed !== undefined && !isAllowedUser(update.userId, allowed)) {
+      logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} reason=not-allowlisted`)
+      return
+    }
+    let token = ''
+    try {
+      token = (await telegramState()).token
+    } catch (cause) {
+      logTelegramBot(ctx.logger, `brief webhook reply token state failed path=${path} error=${errorKind(cause)}`)
+    }
+    if (token === '') {
+      logTelegramBot(ctx.logger, `brief webhook reply skipped path=${path} reason=no-token`)
+      return
+    }
+    const messages = botMessages(update.locale)
+    const text = path === 'premount' ? messages.botRuntimeLoading : messages.settingsHandleFailed
+    try {
+      if (update.kind === 'callback' && update.callbackId !== '') {
+        await answerCallbackQuery({ token, callbackId: update.callbackId, text })
+      } else if (update.kind === 'message' && update.chatId !== '') {
+        await sendMessage({ token, chatId: update.chatId, text })
+      }
+    } catch {
+      // Best effort: the HTTP response is already acknowledged.
+    }
+  }
+
+  /**
    * The bot runtime, mounted once the services it talks to exist.
    *
    * It needs the Session controller (prompt, cancel, model selection), the file
@@ -2836,21 +2915,15 @@ export async function apply (ctx) {
     if (update_.kind === 'ignored') return
     const runtime = botRuntime
     if (runtime === undefined) {
-      try {
-        ctx.logger.warn('mobile access: a Telegram update arrived before the bot runtime was mounted; it was acknowledged and dropped')
-      } catch {
-        // Logging is best effort and must not break the receiver.
-      }
+      logTelegramBot(ctx.logger, `update ${update_.kind} arrived before bot runtime mounted`)
+      await briefWebhookReply(update_, 'premount')
       return
     }
     try {
       await runtime.handle(update_)
     } catch (cause) {
-      try {
-        ctx.logger.warn(`mobile access: a Telegram update failed: ${firstLine(cause)}`)
-      } catch {
-        // Logging is best effort.
-      }
+      runtime.warn(`update handle failed path=handle error=${errorKind(cause)}`)
+      await briefWebhookReply(update_, 'handle')
     }
   }
 
@@ -3872,7 +3945,7 @@ export async function apply (ctx) {
     if (!verified.ok) {
       // The reason names the check, not the payload: the log is not the place for
       // a signed user object.
-      ctx.logger.warn(`mobile access: a Mini App launch was refused: ${describeInitDataFailure(verified.reason)}`)
+      logTelegramBot(ctx.logger, `Mini App launch refused reason=${String(verified.reason)}`)
       reply(400, 'refused', MINI_APP_TEXTS.refused)
       return
     }
@@ -3884,7 +3957,7 @@ export async function apply (ctx) {
     try {
       allowed = await readTelegramUsers(ctx.credentials)
     } catch (cause) {
-      ctx.logger.warn(`mobile access: the Telegram allowlist cannot be read: ${firstLine(cause)}`)
+      logTelegramBot(ctx.logger, `Mini App allowlist unreadable: ${errorKind(cause)}`)
       reply(403, 'denied', texts.denied)
       return
     }
