@@ -187,8 +187,9 @@ const mutations = [
       return src.replace(
         `if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
 \t\t\t\t\tif (latePopTimer != null) clearTimeout(latePopTimer);
+\t\t\t\t\tconst expectAtPop = expectSeq;
 \t\t\t\t\tlatePopTimer = setTimeout(() => {
-\t\t\t\t\t\tif (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);
+\t\t\t\t\t\tif (Number(history?.state?.seq ?? 0) !== expectAtPop) bumpSwallow(1);
 \t\t\t\t\t\tlatePopTimer = null;
 \t\t\t\t\t}, 1000);
 \t\t\t\t}`,

@@ -3652,16 +3652,6 @@ async function test25_overlayLifecycle () {
       assert.equal(hostLost.history.pushes, pushesBeforeClose, 'test 25 lost popstate: pre-go(-1) stub is not the queued flush proof')
       hostLost.history.go(-1)
       assert.equal(hostLost.history.state.seq, expectSeq, 'test 25 lost popstate: history.state stays at expectSeq with no popstate event')
-      hostLost.dispatch('popstate', { type: 'popstate', state: { ma: 'nav', place: hostLost.history.state.place, seq: expectSeq - 11 } })
-      const pushesBeforeK10Clock = hostLost.history.pushes
-      clock.advance(1000)
-      await settle()
-      hostLost.dispatch('click', { type: 'click', isTrusted: true })
-      const k10Dlg = fakeOverlay({}, hostLost.document, { escapesToClose: 0 })
-      hostLost.document.querySelectorAll = () => [k10Dlg]
-      hostLost.mutate(hostLost.document.documentElement, [{ type: 'childList' }])
-      await settle()
-      assert.equal(hostLost.history.pushes, pushesBeforeK10Clock, 'test 25 K10 stale seq timer swallow queues overlay before flush')
       clock.advance(1000)
       await settle()
       assert.equal(hostLost.history.pushes, pushesBeforeQueue + 1, 'test 25 lost popstate: one overlay stub after 1000ms swallow flush')
@@ -3704,6 +3694,35 @@ async function test25_overlayLifecycle () {
       hostLate.history.commitGoIndex?.()
       assert.equal(hostLate.history.state.ma, 'nav', 'test 25 late popstate: deferred go index applies after consume')
       handleLate.stop()
+    } finally {
+      clock.restore()
+    }
+  }
+  {
+    const clock = installFakeNow()
+    try {
+      const { host: hostK10, ctx: ctxK10, world: worldK10 } = navigationHost()
+      bind(hostK10)
+      const handleK10 = installNavigationGestures(ctxK10, flagsWith('backInApp'), hostK10)
+      act(hostK10, () => { worldK10.session = 'A' })
+      await settle()
+      act(hostK10, () => { worldK10.session = 'B' })
+      await settle()
+      const expectSeqK10 = hostK10.history.state.seq
+      const staleNav = {
+        ma: 'nav',
+        place: { ...hostK10.history.state.place, session: 'A' },
+        seq: expectSeqK10 - 3,
+      }
+      hostK10.dispatch('popstate', { type: 'popstate', state: staleNav })
+      await settle()
+      const pushesAfterStale = hostK10.history.pushes
+      clock.advance(1000)
+      await settle()
+      act(hostK10, () => { worldK10.session = 'C' })
+      await settle()
+      assert.equal(hostK10.history.pushes, pushesAfterStale, 'test 25 K10 stale seq refills swallow at 1s so session C stays deferred')
+      handleK10.stop()
     } finally {
       clock.restore()
     }

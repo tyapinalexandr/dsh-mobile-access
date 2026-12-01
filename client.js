@@ -2630,8 +2630,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				}
 				if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
 					if (latePopTimer != null) clearTimeout(latePopTimer);
+					const expectAtPop = expectSeq;
 					latePopTimer = setTimeout(() => {
-						if (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);
+						if (Number(history?.state?.seq ?? 0) !== expectAtPop) bumpSwallow(1);
 						latePopTimer = null;
 					}, 1000);
 				}
