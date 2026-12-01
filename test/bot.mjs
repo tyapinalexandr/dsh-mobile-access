@@ -4730,6 +4730,24 @@ scenario('context-preference-min-user-layer', async () => {
   assert.doesNotMatch(String(button.text), /500k/)
 })
 
+scenario('context-preference-min-base-layer', async () => {
+  const tiered = tieredProviderSettings({ base: { context: 'min' } })
+  const { world } = settingsContextWorld({
+    userModelOptions: { 'deepseek-flash': { fast: false } },
+    baseModelOptions: {},
+    services: { ...tiered },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const button = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':d'))
+  assert.ok(button !== undefined)
+  assert.match(String(button.text), /Default \(256k\)/)
+  assert.doesNotMatch(String(button.text), /500k/)
+})
+
 scenario('context-unknown-no-guessed-tier', async () => {
   const tiered = tieredProviderSettings()
   const { world } = settingsContextWorld({
@@ -4802,6 +4820,7 @@ scenario('settings-ack-after-team-toggle', async () => {
 })
 
 scenario('settings-ack-after-context-tier', async () => {
+  const messages = botMessages('en')
   const tiered = tieredProviderSettings()
   const { world } = settingsContextWorld({
     userModelOptions: { 'deepseek-flash': { fast: false, context: '256k' } },
@@ -4811,17 +4830,23 @@ scenario('settings-ack-after-context-tier', async () => {
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const plainMenu = String(sentTexts(world.api).at(-1) ?? '')
+  assert.doesNotMatch(plainMenu, /Window for .+:.+— in every chat on this model\./)
+  assert.doesNotMatch(plainMenu, /Окно для .+:.+— во всех чатах этой модели\./)
   await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
   const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':1'))
   await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
   const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
   const text = String(edited?.params?.text ?? '')
-  assert.match(text, /Context window|context window|Окно/i)
-  assert.match(text, /500k|1m|200k/)
-  assert.match(text, /Chat settings|Настройки чата/)
+  const expectedAck = messages.contextSet
+    .replace('{model}', 'deepseek-flash')
+    .replace('{tier}', '500k')
+  assert.ok(text.startsWith(expectedAck), `banner must start with context ack, got: ${text.slice(0, 120)}`)
+  assert.match(text, /\n\n⚙️ Chat settings/)
 })
 
 scenario('settings-ack-after-preset', async () => {
+  const messages = botMessages('en')
   const { world } = settingsContextWorld({
     agentPresetReturn: (request) => ({ sessionId: 's1', agentPreset: request.agentPreset }),
   })
@@ -4831,15 +4856,16 @@ scenario('settings-ack-after-preset', async () => {
   world.bot.start()
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const plainMenu = String(sentTexts(world.api).at(-1) ?? '')
+  const presetAck = messages.presetSetHere.replace('{mode}', agentPresetDisplayName('cordis', messages))
+  assert.doesNotMatch(plainMenu, new RegExp(`^${presetAck.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
   await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
   const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis|Creator/i.test(String(row.text)))
   await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data)))
-  const texts = world.api
-    .filter((call) => call.method === 'editMessageText')
-    .map((call) => String(call.params?.text ?? ''))
-  const text = texts.findLast((line) => /Chat settings|Настройки чата/.test(line)) ?? ''
-  assert.match(text, /Agent mode:|Creator mode|Режим агента/i)
-  assert.match(text, /Chat settings|Настройки чата/)
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  assert.ok(text.startsWith(presetAck), `banner must start with preset ack, got: ${text.slice(0, 120)}`)
+  assert.match(text, /\n\n⚙️ Chat settings/)
 })
 
 scenario('settings-late-services', async () => {
