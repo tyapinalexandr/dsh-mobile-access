@@ -40,7 +40,15 @@ const mutations = [
       const start = src.indexOf('function installMenuWheel')
       const end = src.indexOf('function installSettingsGestures', start)
       if (start < 0 || end < 0) return src
-      const chunk = src.slice(start, end).replaceAll('feedQuiet(event);', 'wheelState = null;')
+      const chunk = src.slice(start, end).replace(
+        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t\treturn;
+\t\t\t\t}`,
+        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t}`,
+      )
       return src.slice(0, start) + chunk + src.slice(end)
     },
     testHint: '5',
@@ -49,17 +57,30 @@ const mutations = [
     id: 'M5b',
     name: 'quiet coast does not feed classifyWheel ticks',
     apply (src) {
-      return src.replace(
-        `const deltaX = Number(event.deltaX) || 0;
-\t\t\t\twheelState = classifyWheel(wheelState, {
-\t\t\t\t\tdeltaX,
-\t\t\t\t\tdeltaY: Number(event.deltaY) || 0,
-\t\t\t\t\tdeltaMode: event.deltaMode,
-\t\t\t\t\tctrlKey: event.ctrlKey === true,
-\t\t\t\t\ttime,
-\t\t\t\t}).state;`,
-        'wheelState = null;',
+      const start = src.indexOf('function installMenuWheel')
+      const end = src.indexOf('function installSettingsGestures', start)
+      if (start < 0 || end < 0) return src
+      let chunk = src.slice(start, end)
+      const fqStart = chunk.indexOf('const feedQuiet = (event) => {')
+      const fqEnd = chunk.indexOf('};', fqStart) + 2
+      if (fqStart < 0) return src
+      chunk = chunk.slice(0, fqStart)
+        + `const feedQuiet = (event) => {
+\t\t\t\tif (wheelState?.quietUntil == null) return;
+\t\t\t\tconst time = sampleTime(event);
+\t\t\t\tif (time >= wheelState.quietUntil) return;
+\t\t\t};`
+        + chunk.slice(fqEnd)
+      chunk = chunk.replace(
+        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t\treturn;
+\t\t\t\t}`,
+        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t}`,
       )
+      return src.slice(0, start) + chunk + src.slice(end)
     },
     testHint: '5',
   },
