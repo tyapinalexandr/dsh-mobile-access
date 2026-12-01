@@ -22,6 +22,7 @@ const PLAN = [
   'context-redraw', 'context-write', 'context-warn', 'context-default-label', 'context-model-changed',
   'context-hidden', 'context-cache-reset', 'fast-line', 'preset-blank-registry', 'preset-blank-cwd',
   'preset-started', 'preset-explicit', 'preset-errors', 'preset-raced', 'preset-not-applied',
+  'preset-same-chat-defensive',
   'preset-hidden', 'preset-conflict', 'preset-no-place', 'team-toggle', 'team-resolve-error',
   'team-hidden', 'kind-check', 'double-tap', 'stale-binding', 'denied', 'callbacks-fit',
 ]

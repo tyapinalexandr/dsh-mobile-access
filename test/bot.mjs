@@ -4170,6 +4170,30 @@ scenario('preset-not-applied', async () => {
   assert.match(String(answer?.params?.text ?? ''), /not changed.*running/i)
 })
 
+scenario('preset-same-chat-defensive', async () => {
+  // Defensive (plan): same bound chat / sessionId, but create returns another agentPreset.
+  const { world } = settingsContextWorld({
+    workspaces: [{ id: 'ws1', title: 'Demo', path: '/tmp/project', sessionIds: ['s1'] }],
+    agentPresetReturn: (request) => ({
+      sessionId: request.sessionId ?? 's1',
+      agentPreset: 'standard',
+    }),
+  })
+  world.controller.sessions[0].sessionId = 's1'
+  world.controller.sessions[0].blank = false
+  world.controller.sessions[0].workspaceId = 'ws1'
+  world.records.set(CHAT_RECORD, { kind: 'grant', payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: {} } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
+  const row = lastKeyboard(world.api).flat().find((btn) => /cordis|Creator/i.test(String(btn.text)))
+  assert.ok(row !== undefined)
+  await world.bot.handle(readUpdate(press('42', '42', row.callback_data)))
+  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.match(String(answer?.params?.text ?? ''), /not changed.*kept|не изменён.*оставил/i)
+})
+
 scenario('preset-hidden', async () => {
   const { world } = fastProviderWorld()
   world.bot.start()
