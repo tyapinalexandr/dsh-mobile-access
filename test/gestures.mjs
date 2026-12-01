@@ -1198,6 +1198,9 @@ function act (host, change) {
   frame.collapsed = true
   host.dispatch('pointerdown', { type: 'pointerdown', pointerType: 'touch', isTrusted: true })
   assert.equal(history.pushes, 0, 'a touch pointerdown does not record a step')
+  frame.collapsed = false
+  host.dispatch('pointerup', { type: 'pointerup', isTrusted: true })
+  assert.equal(history.pushes, 1, 'a trusted pointerup that changes the place records exactly one step')
   assert.equal(history.state.ma, 'nav', 'the first screen keeps the current URL entry')
   handle.stop()
 }
