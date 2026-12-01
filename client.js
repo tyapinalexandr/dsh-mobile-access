@@ -2076,6 +2076,49 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			}
 		}
 
+		/** @param {object | null | undefined} ctx */
+		function sidebarRightOf(ctx) {
+			const service = serviceOf(ctx, "sidebarRight");
+			return service === undefined ? null : service;
+		}
+
+		/**
+		 * Right panel and active tab for navigation place. `"none"` while the
+		 * service is missing or no session is on screen.
+		 *
+		 * @param {object | null | undefined} ctx
+		 */
+		function readRightbarInPlace(ctx) {
+			const service = sidebarRightOf(ctx);
+			if (service == null) return { rightbar: "none", rightbarTab: null };
+			let mounted;
+			try {
+				mounted = service.mounted?.getSnapshot?.();
+			} catch {
+				return { rightbar: "none", rightbarTab: null };
+			}
+			if (mounted === undefined) return { rightbar: "none", rightbarTab: null };
+			let expanded = false;
+			try {
+				expanded = service.isExpanded() === true;
+			} catch {
+				return { rightbar: "none", rightbarTab: null };
+			}
+			const rightbar = expanded ? "open" : "shut";
+			let rightbarTab = null;
+			if (expanded) {
+				try {
+					const tab = service.active?.();
+					if (tab != null && typeof tab === "object" && tab.id != null) {
+						rightbarTab = { id: tab.id, kind: tab.kind ?? null };
+					}
+				} catch {
+					// The face threw. The panel state is still known.
+				}
+			}
+			return { rightbar, rightbarTab };
+		}
+
 		/**
 		 * The session the main view is showing, from the sessions list.
 		 * `retainedBy.mainView` is the shell's own mark for that view. No mark
@@ -2163,6 +2206,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				session: readMainSession(ctx),
 				panelId: readPanelId(ctx, doc),
 				settings: readSettingsId(ctx, doc),
+				...readRightbarInPlace(ctx),
 			};
 		}
 
@@ -2314,6 +2358,58 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let place = readNavigationPlace(ctx, view);
 			let restoring = false;
 			let activatedAt = 0;
+			const installedAt = Date.now();
+			let sidebarProbeLogged = false;
+			let sidebarPollTimer = null;
+			let sidebarPollStopped = false;
+			const logSidebarProbe = (service) => {
+				if (sidebarProbeLogged) return;
+				sidebarProbeLogged = true;
+				const appearedAfterMs = Date.now() - installedAt;
+				let expanded = false;
+				try {
+					expanded = service.isExpanded() === true;
+				} catch {
+					expanded = false;
+				}
+				console.info("[mobile-access] sidebarRight", {
+					appearedAfterMs,
+					isExpanded: typeof service.isExpanded === "function",
+					toggleExpanded: typeof service.toggleExpanded === "function",
+					active: typeof service.active === "function",
+					focus: typeof service.focus === "function",
+					mounted: typeof service.mounted?.getSnapshot === "function",
+					isExpandedNow: expanded,
+				});
+			};
+			const syncPlaceAfterSidebar = () => {
+				if (disposed || restoring) return;
+				if (sidebarRightOf(ctx) == null) return;
+				const next = readNavigationPlace(ctx, view);
+				remember(next, "replaceState");
+				const service = sidebarRightOf(ctx);
+				if (service != null) logSidebarProbe(service);
+			};
+			const SIDEBAR_POLL_MS = 250;
+			const SIDEBAR_POLL_MAX_MS = 15000;
+			const pollSidebar = () => {
+				if (disposed || sidebarPollStopped) return;
+				if (sidebarRightOf(ctx) != null) {
+					syncPlaceAfterSidebar();
+					sidebarPollStopped = true;
+					if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
+					return;
+				}
+				if (Date.now() - installedAt >= SIDEBAR_POLL_MAX_MS) {
+					sidebarPollStopped = true;
+					if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
+					if (!sidebarProbeLogged) {
+						sidebarProbeLogged = true;
+						console.info("[mobile-access] sidebarRight: none after 15000 ms");
+					}
+				}
+			};
+			sidebarPollTimer = setInterval(pollSidebar, SIDEBAR_POLL_MS);
 			const remember = (next, method) => {
 				const fn = history?.[method];
 				if (typeof fn !== "function") return;
@@ -2416,6 +2512,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			watch(serviceOf(ctx, "layout")?.panelInfo);
 			return () => {
 				disposed = true;
+				sidebarPollStopped = true;
+				if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
 				if (onUserGesture === onGesture) onUserGesture = null;
 				for (const timer of timers) clearTimeout(timer);
 				for (const stop of stops) stop();
