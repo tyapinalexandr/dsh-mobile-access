@@ -63,6 +63,7 @@ import {
   normalizeContextTiers,
   resolvePreferredContextTier,
   contextPressureUsed,
+  readContextPreference,
   shortPath,
   shortTitle,
   turnEndNote,
@@ -1152,11 +1153,24 @@ export class TelegramBot {
     await this.say(chatId, view.text, view.markup)
   }
 
+  /** Whether optional Host services needed for `/settings` are registered yet. */
+  settingsServicesReady () {
+    const llm = this.lookup('llm')
+    const settings = this.lookup('settings')
+    return llm !== undefined && settings !== undefined
+      && typeof llm.listConfigurableProviders === 'function'
+      && typeof settings.describe === 'function'
+  }
+
   /** Show the chat settings overview and shortcuts into its submenus. */
   async showSettings (chatId, messages, options = {}) {
     const sessionId = this.bindings.get(chatId)
     if (sessionId === undefined) {
       await this.say(chatId, messages.startNoChats)
+      return
+    }
+    if (!this.settingsServicesReady()) {
+      await this.say(chatId, messages.settingsServicesLoading)
       return
     }
     const facts = await this.collectFacts(chatId, messages)
@@ -1174,12 +1188,16 @@ export class TelegramBot {
     }
     const menuId = this.menus.put(chatId, { kind: 'settings', sessionId, offered, contextMenuId })
     const view = renderSettings({ facts, menuId, messages, offered, contextMenuId })
-    await this.deliver(chatId, view.text, view.markup, options.edit)
+    let text = view.text
+    if (typeof options.banner === 'string' && options.banner !== '') {
+      text = `${options.banner}\n\n${text}`
+    }
+    await this.deliver(chatId, text, view.markup, options.edit)
   }
 
   /** Redraw the settings overview in place. */
-  async refreshSettings (chatId, messages, edit) {
-    await this.showSettings(chatId, messages, { edit })
+  async refreshSettings (chatId, messages, edit, banner) {
+    await this.showSettings(chatId, messages, { edit, banner })
   }
 
   /** Cancel the running turn of the bound Session. */
@@ -1765,13 +1783,20 @@ export class TelegramBot {
       const baseOptions = baseRoot !== null && typeof baseRoot === 'object' ? baseRoot.modelOptions : undefined
       const merged = mergedModelLayer(userOptions, baseOptions, selection.model)
       const saved = typeof merged?.context === 'string' && merged.context !== '' ? merged.context : undefined
-      const preference = readContextFallback(pack.config)
-      const fallback = resolvePreferredContextTier(tiers, preference)
+      const pref = readContextPreference(pack.config)
+      const fallback = resolvePreferredContextTier(tiers, pref.preference)
       const explicit = saved !== undefined && tiers.some((candidate) => candidate.id === saved)
         ? saved
         : undefined
       const selected = explicit ?? fallback
-      return { offered: true, selected, explicit, fallback, tiers }
+      return {
+        offered: true,
+        selected,
+        explicit,
+        fallback,
+        fallbackLabelReliable: pref.fallbackLabelReliable,
+        tiers,
+      }
     } catch {
       return undefined
     }
@@ -1801,7 +1826,15 @@ export class TelegramBot {
     if (config === null || typeof config !== 'object') return undefined
     const userRoot = pathOf(row?.user, entry.settingsPath)
     const baseRoot = pathOf(row?.base, entry.settingsPath)
-    return { entry, row, config, userRoot, baseRoot }
+    const mergedContext = (userRoot !== null && typeof userRoot === 'object'
+      && typeof userRoot.context === 'string' && userRoot.context !== '')
+      ? userRoot.context
+      : (baseRoot !== null && typeof baseRoot === 'object'
+        && typeof baseRoot.context === 'string' && baseRoot.context !== ''
+        ? baseRoot.context
+        : (typeof config.context === 'string' && config.context !== '' ? config.context : undefined))
+    const mergedConfig = mergedContext !== undefined ? { ...config, context: mergedContext } : config
+    return { entry, row, config: mergedConfig, userRoot, baseRoot }
   }
 
   /**
@@ -2369,6 +2402,7 @@ export class TelegramBot {
       selected: tier.selected,
       fallbackId: tier.fallback,
       explicitTier: tier.explicit,
+      fallbackLabelReliable: tier.fallbackLabelReliable,
       menuId,
       messages,
       usedTokens: used,
@@ -2418,6 +2452,12 @@ export class TelegramBot {
   /** Write one context tier for the model in the context-tier menu. */
   async pickContextTier (callbackId, update, menuId, index, messages) {
     if (index === 'nav') {
+      const menu = this.menus.get(menuId, update.chatId)
+      const boundNav = this.bindings.get(update.chatId)
+      if (menu?.sessionId !== undefined && menu.sessionId !== boundNav) {
+        await this.answerCall(callbackId, messages.menuStale)
+        return
+      }
       await this.answerCall(callbackId, undefined)
       await this.openContextFromSettings(update.chatId, messages, { edit: update.messageId })
       return
@@ -2489,7 +2529,7 @@ export class TelegramBot {
           .replace('{used}', isTokenCount(used) ? formatTokenCount(used) : String(used))
         : messages.contextSet.replace('{model}', fill.model).replace('{tier}', fill.tier)
       await this.replace(update, line)
-      await this.refreshSettings(update.chatId, messages, update.messageId)
+      await this.refreshSettings(update.chatId, messages, update.messageId, line)
     } finally {
       this.settingsBusy.delete(busyKey)
     }
@@ -2529,8 +2569,9 @@ export class TelegramBot {
       const outcome = await this.applyAgentPreset(update.chatId, preset.id, messages, { started: menu.started === true })
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
-      await this.replace(update, outcome.text ?? messages.presetSetHere)
-      await this.refreshSettings(update.chatId, messages, update.messageId)
+      const ack = outcome.text ?? messages.presetSetHere
+      await this.replace(update, ack)
+      await this.refreshSettings(update.chatId, messages, update.messageId, ack)
     } finally {
       this.settingsBusy.delete(busyKey)
     }
@@ -2573,7 +2614,7 @@ export class TelegramBot {
         } catch { /* state unknown */ }
       }
       await this.replace(update, line)
-      await this.refreshSettings(update.chatId, messages, update.messageId)
+      await this.refreshSettings(update.chatId, messages, update.messageId, line)
     } finally {
       this.settingsBusy.delete(busyKey)
     }
@@ -4052,7 +4093,7 @@ function sparseModelOptionField (userOptions, baseOptions, modelId, field, wante
     ? modelFastOn(baseOptions, modelId)
     : (typeof mergedBase?.context === 'string' && mergedBase.context !== ''
       ? mergedBase.context
-      : readContextFallback(null))
+      : readContextPreference(null).preference)
   const equals = field === 'fast'
     ? baseValue === wanted
     : (wanted === null
@@ -4084,14 +4125,6 @@ function sparseModelOptionField (userOptions, baseOptions, modelId, field, wante
 /** Backward-compatible fast toggle helper. */
 function sparseModelOptions (userOptions, baseOptions, modelId, wantedOn) {
   return sparseModelOptionField(userOptions, baseOptions, modelId, 'fast', wantedOn)
-}
-
-/** Default context tier from config and environment. */
-function readContextFallback (config) {
-  const raw = typeof process.env.DSH_CURSOR_CONTEXT === 'string' && process.env.DSH_CURSOR_CONTEXT !== ''
-    ? process.env.DSH_CURSOR_CONTEXT
-    : (config !== null && typeof config === 'object' && typeof config.context === 'string' ? config.context : 'max')
-  return raw
 }
 
 /**

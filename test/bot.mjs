@@ -16,6 +16,7 @@ import {
   MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
   renderAccessMenu, renderFastMenu, renderStatus, renderStatusFacts, renderSettings, renderContextTiersMenu,
   renderAgentPresetsMenu, agentPresetDisplayName, formatTokenCount, formatContextStatusLine, resolvePreferredContextTier,
+  readContextPreference, formatContextDefaultLabel,
   renderWorkspaceList, workspaceButtonLabel, workspaceLabel,
   workspaceStatus,
 } from '../bot.js'
@@ -4595,6 +4596,103 @@ scenario('stale-binding-t', async () => {
   const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
   pushOtherBindingSession(world)
   await assertStaleBindingPress(world, mutateCalls, toggle.callback_data)
+})
+
+scenario('team-button-label', () => {
+  const messages = botMessages('en')
+  const offView = renderSettings({
+    facts: { teamEnabled: false },
+    menuId: 'm',
+    messages,
+    offered: { team: true },
+  })
+  const onView = renderSettings({
+    facts: { teamEnabled: true },
+    menuId: 'm',
+    messages,
+    offered: { team: true },
+  })
+  const offBtn = offView.markup.inline_keyboard.flat().find((row) => String(row.callback_data).startsWith('t:'))
+  const onBtn = onView.markup.inline_keyboard.flat().find((row) => String(row.callback_data).startsWith('t:'))
+  assert.match(String(offBtn.text), /off → on/)
+  assert.match(String(onBtn.text), /on → off/)
+  assert.equal(offBtn.callback_data.endsWith(':1'), true)
+  assert.equal(onBtn.callback_data.endsWith(':0'), true)
+})
+
+scenario('context-preference-min', () => {
+  assert.equal(resolvePreferredContextTier(['256k', '500k'], 'min'), '256k')
+  assert.deepEqual(readContextPreference({ context: 'min' }), { preference: 'min', fallbackLabelReliable: true })
+  assert.equal(readContextPreference({}).fallbackLabelReliable, false)
+  const messages = botMessages('en')
+  const labeled = renderContextTiersMenu({
+    tiers: ['256k', '500k'],
+    selected: '256k',
+    fallbackId: '256k',
+    fallbackLabelReliable: true,
+    menuId: 'm',
+    messages,
+    usedTokens: 10_000,
+  })
+  assert.match(labeled.markup.inline_keyboard.flat()[0].text, /Default \(256k\)/)
+  const plain = renderContextTiersMenu({
+    tiers: ['256k', '500k'],
+    selected: '500k',
+    fallbackId: '500k',
+    fallbackLabelReliable: false,
+    menuId: 'm',
+    messages,
+    usedTokens: 10_000,
+  })
+  assert.match(plain.markup.inline_keyboard.flat()[0].text, /^Default( ✓)?$/)
+  assert.equal(formatContextDefaultLabel(messages, '500k', false), 'Default')
+})
+
+scenario('settings-ack-after-team-toggle', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^t:.*:1$/))
+  await world.bot.handle(readUpdate(press('42', '42', toggle.callback_data)))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  const text = String(edited?.params?.text ?? '')
+  assert.match(text, /Agent teamwork.*on/i)
+  assert.match(text, /next step|More agents/i)
+  assert.match(text, /Chat settings/)
+})
+
+scenario('settings-late-services', async () => {
+  const { world } = settingsContextWorld()
+  const originalGet = world.bot.ctx.get.bind(world.bot.ctx)
+  let servicesReady = false
+  world.bot.ctx.get = (name) => {
+    if ((name === 'settings' || name === 'llm') && !servicesReady) return undefined
+    return originalGet(name)
+  }
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  assert.match(sentTexts(world.api).at(-1), /still loading|ещё загружаются/i)
+  servicesReady = true
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  assert.match(sentTexts(world.api).at(-1), /Chat settings|Настройки чата/)
+})
+
+scenario('stale-binding-k-nav', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const nav = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':nav'))
+  pushOtherBindingSession(world)
+  const editsBefore = world.api.filter((call) => call.method === 'editMessageText').length
+  await world.bot.handle(readUpdate(press('42', '42', nav.callback_data)))
+  assert.equal(world.api.filter((call) => call.method === 'editMessageText').length, editsBefore)
 })
 
 scenario('team-resolve-agent-string', async () => {

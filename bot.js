@@ -271,6 +271,7 @@ const EN = {
     'The context window and Fast mode apply to this model in every chat. Fast mode is changed in /model.',
   settingsRefresh: '🔄 Refresh',
   settingsBusy: 'The previous tap is still being handled.',
+  settingsServicesLoading: 'Services are still loading. Try again in a few seconds.',
   settingsModelButton: '🧠 Model and thinking',
   contextButton: '🪟 Window: {tier} ⌄ (all chats)',
   presetButton: '🤖 Mode: {mode} ⌄',
@@ -280,6 +281,7 @@ const EN = {
   contextTitle: 'Context window for {model}',
   contextScope: 'Changes this model in every chat, including the DSH window.',
   contextDefault: 'Default ({tier})',
+  contextDefaultPlain: 'Default',
   contextHint: 'Tap a size.',
   contextSmallWarn:
     '⚠️ smaller than the current fill (~{used}): DSH may compact history on the next step',
@@ -473,6 +475,7 @@ const RU = {
     'Окно и Быстрый — общие для этой модели во всех чатах. Быстрый меняется в /model.',
   settingsRefresh: '🔄 Обновить',
   settingsBusy: 'Предыдущее нажатие ещё выполняется.',
+  settingsServicesLoading: 'Сервисы ещё загружаются. Повторите через несколько секунд.',
   settingsModelButton: '🧠 Модель и размышление',
   contextButton: '🪟 Окно: {tier} ⌄ (все чаты)',
   presetButton: '🤖 Режим: {mode} ⌄',
@@ -482,6 +485,7 @@ const RU = {
   contextTitle: 'Контекстное окно для {model}',
   contextScope: 'Меняется для этой модели во всех чатах, включая окно DSH.',
   contextDefault: 'По умолчанию ({tier})',
+  contextDefaultPlain: 'По умолчанию',
   contextHint: 'Нажмите размер.',
   contextSmallWarn:
     '⚠️ меньше текущей заполненности (~{used}): DSH может сжать историю на следующем шаге',
@@ -1185,6 +1189,15 @@ export function resolvePreferredContextTier (tiers, preference) {
   const normalized = normalizeContextTiers(tiers)
   if (normalized.length === 0) return undefined
   const pref = typeof preference === 'string' && preference !== '' ? preference.toLowerCase() : 'max'
+  if (pref === 'min') {
+    let smallest = normalized[0]
+    for (const row of normalized) {
+      const rowTok = row.tokens ?? Number.POSITIVE_INFINITY
+      const smallTok = smallest.tokens ?? Number.POSITIVE_INFINITY
+      if (rowTok < smallTok) smallest = row
+    }
+    return typeof smallest.id === 'string' ? smallest.id : undefined
+  }
   if (pref === 'max') {
     let best = normalized[0]
     for (const row of normalized) {
@@ -1203,6 +1216,38 @@ export function resolvePreferredContextTier (tiers, preference) {
     if (rowTok < smallTok) smallest = row
   }
   return typeof smallest.id === 'string' ? smallest.id : undefined
+}
+
+/**
+ * Global context preference from env or provider config (`min`, `max`, or a tier id).
+ *
+ * Mirrors cursor-dsh-provider `preferredContext` (models.ts:96–111): env overrides
+ * `config.context`; when neither is set, preference is unknown — do not invent a tier label.
+ *
+ * @param config - provider settings root from `settings.describe`.
+ * @param envValue - `DSH_CURSOR_CONTEXT` when set.
+ * @returns preference string and whether a default-tier label is trustworthy.
+ */
+export function readContextPreference (config, envValue = process.env.DSH_CURSOR_CONTEXT) {
+  if (typeof envValue === 'string' && envValue.trim() !== '') {
+    const preference = envValue.trim().toLowerCase()
+    return { preference, fallbackLabelReliable: true }
+  }
+  const raw = config !== null && typeof config === 'object' && typeof config.context === 'string'
+    ? config.context.trim()
+    : ''
+  if (raw !== '') {
+    return { preference: raw.toLowerCase(), fallbackLabelReliable: true }
+  }
+  return { preference: 'max', fallbackLabelReliable: false }
+}
+
+/** Button/line label for the «default» context tier row. */
+export function formatContextDefaultLabel (messages, tierLabel, fallbackLabelReliable) {
+  if (fallbackLabelReliable === true && typeof tierLabel === 'string' && tierLabel !== '') {
+    return messages.contextDefault.replace('{tier}', tierLabel)
+  }
+  return messages.contextDefaultPlain
 }
 
 /**
@@ -1539,7 +1584,7 @@ export function renderSettings ({ facts, menuId, messages, offered = {}, context
   }
   if (offered.team === true) {
     const on = facts?.teamEnabled === true
-    rows.push(button(on ? messages.teamButtonOn : messages.teamButtonOff, `t:${menuId}:${on ? '0' : '1'}`))
+    rows.push(button(on ? messages.teamButtonOff : messages.teamButtonOn, `t:${menuId}:${on ? '0' : '1'}`))
   }
   rows.push(button(messages.settingsRefresh, `s:${menuId}:r`))
   return { text: lines.join('\n'), markup: rows.length === 0 ? undefined : keyboard(rows) }
@@ -1555,7 +1600,7 @@ export function renderSettings ({ facts, menuId, messages, offered = {}, context
  * @returns `{ text, markup, tiers }`.
  */
 export function renderContextTiersMenu ({
-  tiers, selected, fallbackId, explicitTier, menuId, messages, usedTokens, modelId,
+  tiers, selected, fallbackId, explicitTier, fallbackLabelReliable, menuId, messages, usedTokens, modelId,
 }) {
   const list = normalizeContextTiers(tiers)
   const model = typeof modelId === 'string' && modelId !== '' ? modelId : messages.headerUnknown
@@ -1571,10 +1616,11 @@ export function renderContextTiersMenu ({
   if (typeof fallbackId === 'string' && fallbackId !== '') {
     const fbRow = list.find((row) => row.id === fallbackId)
     const fbLabel = tierLabelFromTokens(fbRow) ?? fallbackId
+    const defaultLabel = formatContextDefaultLabel(messages, fbLabel, fallbackLabelReliable)
     const defaultCurrent = explicitTier === undefined
-    lines.splice(3, 0, `· ${messages.contextDefault.replace('{tier}', fbLabel)}${defaultCurrent ? ` · ${messages.current}` : ''}`, '')
+    lines.splice(3, 0, `· ${defaultLabel}${defaultCurrent ? ` · ${messages.current}` : ''}`, '')
     rows.push(button(
-      `${messages.contextDefault.replace('{tier}', fbLabel)}${defaultCurrent ? ' ✓' : ''}`,
+      `${defaultLabel}${defaultCurrent ? ' ✓' : ''}`,
       `k:${menuId}:d`,
     ))
   }
