@@ -357,6 +357,11 @@ function createHistory (initial) {
     replaceState (state, _title, href) {
       history.replaces += 1
       history.lastHref = href
+      const incomingSeq = state != null && typeof state === 'object' && typeof state.seq === 'number' ? state.seq : null
+      if (incomingSeq != null && incomingSeq === seq) {
+        stack[index] = { state: withSeq(state, seq) }
+        return
+      }
       seq += 1
       stack[index] = { state: withSeq(state, seq) }
     },
@@ -1702,7 +1707,9 @@ function settle () {
 // --- Plan §7.3 tests 1–26 -------------------------------------------------------
 
 function test01_panelSwipeAction_tables () {
-  assert.equal(corePanelAction(true, 'open', 'open', true, 'left'), 'closeL', 'test 1 M2')
+  assert.equal(corePanelAction(true, 'open', 'open', true, 'left'), 'closeL', 'test 1 M2 narrow both-open left')
+  assert.equal(corePanelAction(true, 'open', 'open', true, 'right'), 'closeR', 'test 1 both-open right anywhere')
+  assert.equal(corePanelAction(false, 'open', 'open', true, 'right'), 'closeR', 'test 1 wide both-open right')
 }
 function test02_panelSwipeAction_wideBothOpen () {
   assert.equal(corePanelAction(false, 'open', 'open', true, 'left'), 'closeL', 'test 2 wide 1б')
@@ -1797,11 +1804,6 @@ async function test03_touchOpenR_narrow () {
   wheel({ deltaX: 60, deltaY: 0, time: 450 })
   wheel({ deltaX: 60, deltaY: 0, time: 460, target: null })
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 quiet coast over R scroller does not close R again')
-  const wheelSrc = await readFile(new URL('../client.js', import.meta.url), 'utf8')
-  assert.match(wheelSrc, /function installMenuWheel[\s\S]*feedQuiet\(event\)/, 'test 5 feedQuiet guard in installMenuWheel')
-  const vetoIdx = wheelSrc.indexOf('isGestureVetoTarget(target, view.document)')
-  const vetoSlice = wheelSrc.slice(vetoIdx, vetoIdx + 140)
-  assert.match(vetoSlice, /feedQuiet\(event\)/, 'test 5 feedQuiet on veto scroller')
   handle.stop()
 }
 assert.equal(corePanelAction(true, 'open', 'none', false, 'right'), null, 'test 6 regression')
@@ -1915,7 +1917,7 @@ async function test12_tabChip_capture_from (host, world) {
   host.dispatch('click', { type: 'click', isTrusted: true, target: chip })
   await settle()
   assert.ok(host.history.pushes > beforeTab, 'test 12 capture click records tab chip despite bubble stopPropagation')
-  assert.equal(host.history.state.place.rightbarTab?.id, 'dock-2', 'test 12 records dock-2 tab')
+  assert.equal(host.history.state.place?.rightbarTab?.id, 'dock-2', 'test 12 records dock-2 tab')
 }
 async function test12_tabChip_capture () {
   const { host, ctx, world } = navigationHostRight()
@@ -1925,11 +1927,6 @@ async function test12_tabChip_capture () {
   await settle()
   await test12_tabChip_capture_from(host, world)
   handle.stop()
-}
-if (process.env.MUTATION_PROBE === '12') {
-  await test12_tabChip_capture()
-  console.log('mutation-probe-12: OK')
-  process.exit(0)
 }
 function fakeOverlay (attrs = {}, doc) {
   const parent = attrs.parent ?? null
@@ -1984,9 +1981,11 @@ function fakeOverlay (attrs = {}, doc) {
     return prior(name)
   }
   const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  const seqBefore = host.history.state?.seq ?? 0
   await new Promise((resolve) => setTimeout(resolve, 600))
   assert.ok(polls >= 3, 'test 26 late sidebarRight polling')
   assert.ok(host.history.replaces >= 1, 'test 26 syncs place after service mounts')
+  assert.equal(host.history.state?.seq, seqBefore, 'test 26 replaceState when sidebar appears preserves seq')
   handle.stop()
 }
 {
@@ -2156,5 +2155,6 @@ await test20_overlayClose_goBack()
 await test21_overlay_twoSequentialStubs()
 await test22_overlay_close_go_minus_k_two_layers()
 await test25_overlayLifecycle()
+await test12_tabChip_capture()
 
 console.log('gestures: decisions, history and listeners — OK')

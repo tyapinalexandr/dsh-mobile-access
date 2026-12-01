@@ -2155,7 +2155,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (state.L === "shut" && touch.clientX > DRAWER_EDGE_PX) {
 					const nearRight = touch.clientX >= win.innerWidth - DRAWER_EDGE_PX;
 					const trackRight = state.session && state.R !== "none";
-					if (!(trackRight && nearRight)) return reset();
+					const closeROpen = state.R === "open";
+					if (!(trackRight && (nearRight || closeROpen))) return reset();
 				}
 				origin = event.target ?? touch.target ?? null;
 				if (isGestureVetoTarget(origin, view.document)) return reset();
@@ -2352,7 +2353,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (Date.now() - swallowStarted >= 5000) {
 						swallow = 0;
 						clearSwallowTimer();
-						flushAfterSwallow();
+						const seqNow = Number(history?.state?.seq ?? 0);
+						flushAfterSwallow({ skipOverlays: seqNow !== expectSeq });
 						return;
 					}
 					swallow -= 1;
@@ -2372,13 +2374,16 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				hooks.pushOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
 				overlayMarks += 1;
 			};
-			const flushAfterSwallow = () => {
+			const flushAfterSwallow = (opts) => {
 				swallowStarted = 0;
 				if (hooks.restoring?.() === true) return;
 				if (pendingNavPush != null) {
 					const next = pendingNavPush;
 					pendingNavPush = null;
 					hooks.pushNav?.(next);
+				}
+				if (opts?.skipOverlays === true) {
+					return;
 				}
 				const queue = pendingOverlays.slice();
 				pendingOverlays.length = 0;
@@ -2438,13 +2443,15 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					target = top;
 				}
 				const ViewEvent = doc.defaultView?.KeyboardEvent ?? globalThis.KeyboardEvent;
-				for (let i = 0; i < 3; i += 1) {
+				const before = domCount();
+				for (let i = 0; i < 3 && domCount() >= before && domCount() > 0; i += 1) {
 					const event = typeof ViewEvent === "function"
 						? new ViewEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
 						: { type: "keydown", key: "Escape", isTrusted: false, bubbles: true };
 					if (target != null && typeof target.dispatchEvent === "function") target.dispatchEvent(event);
 					else if (typeof doc.dispatchEvent === "function") doc.dispatchEvent(event);
 					escapePasses += 1;
+					if (domCount() < before) break;
 				}
 				if (typeof win.requestAnimationFrame === "function") {
 					win.requestAnimationFrame(() => {
@@ -2549,7 +2556,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					latePopTimer = setTimeout(() => {
 						if (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);
 						latePopTimer = null;
-					}, 0);
+					}, 1000);
 				}
 				return false;
 			};
@@ -2657,6 +2664,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const Rshut = R === "shut";
 			if (Lopen && Ropen) {
 				if (direction === "left") return "closeL";
+				if (direction === "right") return "closeR";
 				return null;
 			}
 			if (Ropen && Lshut) {
@@ -3096,7 +3104,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				else activateSettingsSection(ctx, view?.document, target.settings);
 			}
 			if (now.rightbar !== target.rightbar || !sameRightbarTab(now.rightbarTab, target.rightbarTab)) {
-				applyRightbarPlace(ctx, target);
+				const missingRight = sidebarRightOf(ctx) == null;
+				if (!(missingRight && target.rightbar === "none")) applyRightbarPlace(ctx, target);
 			}
 			const service = sidebarRightOf(ctx);
 			const mounted = service?.mounted;
@@ -3195,7 +3204,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (disposed || restoring) return;
 				if (sidebarRightOf(ctx) == null) return;
 				const next = readNavigationPlace(ctx, view);
-				remember(next, "replaceState");
+				remember(next, "replaceState", "nav", { preserveSeq: true });
 				const service = sidebarRightOf(ctx);
 				if (service != null) logSidebarProbe(service);
 			};
@@ -3225,7 +3234,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const remember = (next, method, ma = "nav", extra = {}) => {
 				const fn = history?.[method];
 				if (typeof fn !== "function") return;
-				histSeq += 1;
+				const preserveSeq = extra.preserveSeq === true;
+				if (!preserveSeq) histSeq += 1;
 				const payloadPlace = ma === "nav" ? next : placeRef.current;
 				const payload = { ma, place: payloadPlace, seq: histSeq };
 				if (ma === "overlay") payload.depth = extra.depth ?? 1;

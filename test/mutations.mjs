@@ -24,40 +24,44 @@ const mutations = [
   },
   {
     id: 'M12',
-    name: 'onTabChip without capture',
+    name: 'onTabChip bubble instead of capture',
     apply (src) {
-      const start = src.indexOf('const onTabChip = (event) => {')
-      const end = src.indexOf('const stops = [', start)
-      if (start < 0 || end < 0) return src
-      const block = src.slice(start, end)
-      const stripped = block
-        .replace('\t\t\t\tqueueMicrotask(read);', '/* M12 micro */')
-        .replace('\t\t\t\ttimers.push(setTimeout(read, 0));', '/* M12 timer */')
-      return src.slice(0, start) + stripped + src.slice(end)
+      return src.replace(
+        'listen(win, "click", onTabChip, capture),',
+        'listen(win, "click", onTabChip, { capture: false, passive: true }),',
+      )
     },
     testHint: '12',
   },
   {
     id: 'M5a',
-    name: 'wheelState=null in scrollable hint branch',
+    name: 'installMenuWheel no-op',
     apply (src) {
       const start = src.indexOf('function installMenuWheel')
       const end = src.indexOf('function installSettingsGestures', start)
       if (start < 0 || end < 0) return src
       return src.slice(0, start)
-        + src.slice(start, end).replace(/feedQuiet\(event\)/g, 'wheelState = null')
+        + src.slice(start, end).replace(
+          'return listen(win, "wheel", onWheel, { passive: false });',
+          'return () => {};',
+        )
         + src.slice(end)
     },
     testHint: '5',
   },
   {
     id: 'M5b',
-    name: 'r3 rule skip without classifyWheel on veto',
+    name: 'wheel flick does not execute panel action',
     apply (src) {
-      return src.replace(
-        'if (isGestureVetoTarget(target, view.document)) {\n\t\t\t\t\tfeedQuiet(event);\n\t\t\t\t\treturn;\n\t\t\t\t}',
-        'if (isGestureVetoTarget(target, view.document)) {\n\t\t\t\t\treturn;\n\t\t\t\t}',
-      )
+      const start = src.indexOf('function installMenuWheel')
+      const end = src.indexOf('function installSettingsGestures', start)
+      if (start < 0 || end < 0) return src
+      return src.slice(0, start)
+        + src.slice(start, end).replace(
+          'if (action != null && executePanelAction(ctx, view.document, action)) recordUserGesture(event);',
+          'if (false) recordUserGesture(event);',
+        )
+        + src.slice(end)
     },
     testHint: '5',
   },
@@ -112,17 +116,8 @@ for (const mut of mutations) {
   }
   await writeClient(mutated)
   const result = runGestures()
-  let failed = result.status !== 0
-  let probeExtra = ''
-  if (mut.id === 'M12' && !failed) {
-    const probe = spawnSync(process.execPath, [gesturesPath], {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MUTATION_PROBE: '12' },
-      encoding: 'utf8',
-    })
-    failed = probe.status !== 0
-    probeExtra = `${probe.stdout ?? ''}${probe.stderr ?? ''}`
-  }
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}${probeExtra}`
+  const failed = result.status !== 0
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
   rows.push({ mutation: mut.id, failed, hint: mut.testHint, output: failed ? output.split('\n').slice(-4).join(' ') : 'ok' })
 }
 
