@@ -185,8 +185,14 @@ const mutations = [
     name: 'late pop seq swallow disabled',
     apply (src) {
       return src.replace(
-        'if (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);',
-        'if (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(0); /* K10 */',
+        `if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
+\t\t\t\t\tif (latePopTimer != null) clearTimeout(latePopTimer);
+\t\t\t\t\tlatePopTimer = setTimeout(() => {
+\t\t\t\t\t\tif (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);
+\t\t\t\t\t\tlatePopTimer = null;
+\t\t\t\t\t}, 1000);
+\t\t\t\t}`,
+        '/* K10 late pop */',
       )
     },
     testHint: '25',
