@@ -13,6 +13,8 @@ const gate = fileURLToPath(new URL('./gate.mjs', import.meta.url))
 const bot = fileURLToPath(new URL('./bot.mjs', import.meta.url))
 const client = fileURLToPath(new URL('./client.mjs', import.meta.url))
 const gestures = fileURLToPath(new URL('./gestures.mjs', import.meta.url))
+const planCompare = fileURLToPath(new URL('./plan-compare.mjs', import.meta.url))
+const mutations = fileURLToPath(new URL('./mutations.mjs', import.meta.url))
 const push = fileURLToPath(new URL('./push.mjs', import.meta.url))
 
 /** One sign-in configuration per run; `null` leaves the variable unset, which is
@@ -49,6 +51,8 @@ for (const mode of modes) run(mode.label, gate, mode.env)
 run('bot runtime', bot, {})
 run('settings card', client, {})
 run('gestures', gestures, {})
+run('plan compare', planCompare, {})
+run('mutations', mutations, {})
 run('push', push, {})
 
 process.exit(failed === 0 ? 0 : 1)

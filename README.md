@@ -383,9 +383,17 @@ saving the bot token or the account list cannot change them.
   — the plugin never calls `layout.openRightbar` or `closeRightbar`. When both
   panels are open, a left swipe closes the left column first (phone and wide). On
   a narrow screen with the right panel open, a right swipe from the session
-  panel’s left 28px closes that panel (the guaranteed close strip). Pop-up layers (`role="dialog"`
+  panel’s left 28px closes that panel (the guaranteed close strip).   Pop-up layers (`role="dialog"`
   with `aria-modal`, menus and model pickers) block list gestures; Back closes
-  them first (Escape is tried three times) before the main place changes.
+  them first (Escape is tried up to three times on the focused node inside the
+  overlay) before the main place changes. Each overlay adds a same-URL
+  `ma: "overlay"` history stub with depth and `seq`; closing the layer removes
+  matching stubs with `history.go` while a short swallow window keeps stray
+  `popstate` events from applying navigation. On a wide window, when both panels
+  are open, a left swipe from the middle still closes the left column first
+  (plan M1 — intentional). The right session panel's left 28px is the
+  guaranteed close strip on narrow screens. If `sidebarRight` appears late
+  (~3s after load), gestures for R and history still catch up via polling.
 - **Trackpad swipe** is two fingers. Fingers moving right open the sidebar,
   fingers moving left close it. The listener calls `preventDefault` only once
   that horizontal gesture has been recognised, so an ordinary vertical scroll
