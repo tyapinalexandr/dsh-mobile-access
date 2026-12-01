@@ -2020,7 +2020,6 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let wheelState = null;
 			const sampleTime = (event) => (typeof event.timeStamp === "number" ? event.timeStamp : Date.now());
 			const feedQuiet = (event) => {
-				return;
 				if (wheelState?.quietUntil == null) return;
 				const time = sampleTime(event);
 				if (time >= wheelState.quietUntil) return;
@@ -2392,6 +2391,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						flushAfterSwallow();
 						return;
 					}
+					// Swallow cannot outlive real overlay dismissal: after 5s we drop the
+					// guard so a stuck history entry cannot block navigation forever.
 					if (Date.now() - swallowStarted >= 5000) {
 						swallow = 0;
 						clearSwallowTimer();
@@ -2575,6 +2576,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const swallowKeys = (event) => {
 				if (!isSwallowing()) return;
 				const key = event?.key;
+				// Browser shortcuts (Ctrl/Meta) must stay swallowed so Back does not
+				// reach the page while history and overlay state are inconsistent.
 				if (key != null && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) return;
 				if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
 				if (typeof event.preventDefault === "function") event.preventDefault();
@@ -2620,6 +2623,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						return true;
 					}
 					closeOverlayEscape();
+					// Orphan overlay (DOM gone, stub remains): need extra swallow step
+					// so forward() realigns the stack before the next nav push records.
 					bumpSwallow(2);
 					try {
 						history?.forward?.();

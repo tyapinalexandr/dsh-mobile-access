@@ -2041,6 +2041,7 @@ async function test05_trackpad_quiet_coast () {
     wheelL({ deltaX: -30, deltaY: 0, time: 500 })
     wheelL({ deltaX: -60, deltaY: 0, time: 520 })
     wheelL({ deltaX: -60, deltaY: 0, time: 600 })
+    wheelL({ deltaX: -80, deltaY: 0, time: 640, target: block })
     wheelL({ deltaX: -200, deltaY: 0, time: 2000, target: block })
     assert.deepEqual(logL, ['toggle'], 'test 5 K1 quiet feed on sideways scroller does not spuriously open the sidebar')
     handleL.stop()
@@ -3004,6 +3005,13 @@ async function test19_overlay_close_go_minus_one_swallow () {
     host.dispatch('popstate', { type: 'popstate', state: host.history.state })
     await settle()
     assert.ok(host.history.forwardCalls.length > fwdBefore, 'test 19 V1 overlay open without stub calls history.forward on Back pop')
+    const pushesOrphan = host.history.pushes
+    act(host, () => { world.session = 'B' })
+    await settle()
+    assert.equal(host.history.pushes, pushesOrphan, 'test 19 V1 bumpSwallow(2) defers session B while orphan overlay swallow active')
+    act(host, () => { world.session = 'C' })
+    await settle()
+    assert.equal(host.history.pushes, pushesOrphan, 'test 19 V1 bumpSwallow(2) still defers session C until swallow ends')
     handle.stop()
   }
   const { host, ctx, world } = navigationHost()
@@ -3107,7 +3115,8 @@ async function test20_menu_pushState_stack () {
   goBack(host)
   host.dispatch('popstate', { type: 'popstate', state: host.history.state })
   await settle()
-  assert.equal(host.history.goCalls.length, goCallsBeforeMenuBack, 'test 20 B1 menu Back does not extra history.go after overlay consume')
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(host.history.goCalls.length, goCallsBeforeMenuBack, 'test 20 B1 overlay pop popHandledOverlayClose suppresses duplicate history.go after DOM close')
   assert.equal(menu.isConnected, false, 'test 20 Back closes menu without leaving app')
   assert.equal(host.history.state.ma, 'nav', 'test 20 after menu Back top is nav on B')
   assert.equal(host.history.state.place.session, 'B', 'test 20 Back after menu stays on session B')
@@ -3264,7 +3273,7 @@ async function test26_sidebarRight_lifecycle () {
     const seqBefore = host.history.state?.seq ?? 0
     await new Promise((resolve) => setTimeout(resolve, 520))
     assert.ok(polls >= 3, 'test 26 late sidebarRight polling')
-    assert.ok(host.history.replaces >= 1, 'test 26 syncs place after service mounts')
+    assert.ok(host.history.replaces >= 1, 'test 26 V3 retry syncs place after sidebarRight mounts')
     assert.equal(host.history.state?.seq, seqBefore, 'test 26 replaceState when sidebar appears preserves seq')
     handle.stop()
   }
@@ -3581,6 +3590,16 @@ async function test25_overlayLifecycle () {
       stopImmediatePropagation () {},
     })
     assert.equal(backKeyBlocked, true, 'test 25 K8 swallow blocks navigation keys during active swallow')
+    let ctrlBlocked = false
+    host.dispatch('keydown', {
+      type: 'keydown',
+      key: 'ArrowLeft',
+      ctrlKey: true,
+      isTrusted: true,
+      preventDefault () { ctrlBlocked = true },
+      stopImmediatePropagation () {},
+    })
+    assert.equal(ctrlBlocked, true, 'test 25 V1 swallow blocks Ctrl+navigation keys during active swallow')
     let blockedPrintable = false
     host.dispatch('keydown', {
       type: 'keydown',
@@ -3614,7 +3633,7 @@ async function test25_overlayLifecycle () {
     const pushesAfter5s = host.history.pushes
     host.mutate(host.document.documentElement, [{ type: 'childList' }])
     await settle()
-    assert.equal(host.history.pushes, pushesAfter5s, 'test 25 V5 no stub after 5s without transition')
+    assert.equal(host.history.pushes, pushesAfter5s, 'test 25 V1 swallow 5s decay clears stuck swallow without overlay transition')
     handle.stop()
   } finally {
     clockSwallow.restore()

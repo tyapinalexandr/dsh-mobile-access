@@ -35,19 +35,37 @@ const original = await readFile(clientPath, 'utf8')
 const mutations = [
   {
     id: 'K1',
-    name: 'feedQuiet feeds nothing (r3)',
+    name: 'feedQuiet returns immediately',
     apply (src) {
-      const start = src.indexOf('function installMenuWheel')
-      const end = src.indexOf('function installSettingsGestures', start)
+      let out = src.replace(
+        `const feedQuiet = (event) => {
+\t\t\t\tif (wheelState?.quietUntil == null) return;
+\t\t\t\tconst time = sampleTime(event);
+\t\t\t\tif (time >= wheelState.quietUntil) return;
+\t\t\t\tconst deltaX = Number(event.deltaX) || 0;
+\t\t\t\twheelState = classifyWheel(wheelState, {
+\t\t\t\t\tdeltaX,
+\t\t\t\t\tdeltaY: Number(event.deltaY) || 0,
+\t\t\t\t\tdeltaMode: event.deltaMode,
+\t\t\t\t\tctrlKey: event.ctrlKey === true,
+\t\t\t\t\ttime,
+\t\t\t\t}).state;
+\t\t\t};`,
+        `const feedQuiet = (event) => {
+\t\t\t\treturn; /* K1 */
+\t\t\t};`,
+      )
+      const start = out.indexOf('function installMenuWheel')
+      const end = out.indexOf('function installSettingsGestures', start)
       if (start < 0 || end < 0) return src
-      let chunk = src.slice(start, end)
+      let chunk = out.slice(start, end)
       chunk = chunk.replace(
         `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
 \t\t\t\t\tfeedQuiet(event);
 \t\t\t\t\treturn;
 \t\t\t\t}`,
         `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
-\t\t\t\t\twheelState = null; /* K1 */
+\t\t\t\t\twheelState = null; /* K1 scroller */
 \t\t\t\t}`,
       )
       chunk = chunk.replace(
@@ -56,10 +74,10 @@ const mutations = [
 \t\t\t\t\treturn;
 \t\t\t\t}`,
         `if (scrollableAncestor(target, undefined) != null) {
-\t\t\t\t\twheelState = null; /* K1 */
+\t\t\t\t\twheelState = null; /* K1 scroller */
 \t\t\t\t}`,
       )
-      return src.slice(0, start) + chunk + src.slice(end)
+      return out.slice(0, start) + chunk + out.slice(end)
     },
     testHint: '5',
   },
@@ -142,8 +160,12 @@ const mutations = [
     name: 'swallowKeys blocks printable keys',
     apply (src) {
       return src.replace(
-        'const key = event?.key;\n\t\t\t\tif (key != null && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) return;',
-        'const key = event?.key;\n\t\t\t\t/* K8c printable guard */',
+        `const key = event?.key;
+\t\t\t\t// Browser shortcuts (Ctrl/Meta) must stay swallowed so Back does not
+\t\t\t\t// reach the page while history and overlay state are inconsistent.
+\t\t\t\tif (key != null && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) return;`,
+        `const key = event?.key;
+\t\t\t\t/* K8c printable guard */`,
       )
     },
     testHint: '25',
@@ -249,32 +271,73 @@ const mutations = [
   },
   {
     id: 'B1',
-    name: 'popHandledOverlayClose skipped',
+    name: 'popHandledOverlayClose skipped on overlay pop',
     apply (src) {
       return src.replace(
-        `if (overlayMarks > 0) {
-\t\t\t\t\t\toverlayMarks -= 1;
-\t\t\t\t\t\tpopHandledOverlayClose += 1;`,
-        `if (overlayMarks > 0) {
-\t\t\t\t\t\toverlayMarks -= 1;
-\t\t\t\t\t\t/* B1 */`,
+        `if (arrived?.ma === "overlay") {
+\t\t\t\t\tif (overlayMarks > 0) overlayMarks -= 1;
+\t\t\t\t\tpopHandledOverlayClose += 1;
+\t\t\t\t\tcloseOverlayEscape();`,
+        `if (arrived?.ma === "overlay") {
+\t\t\t\t\tif (overlayMarks > 0) overlayMarks -= 1;
+\t\t\t\t\t/* B1 */
+\t\t\t\t\tcloseOverlayEscape();`,
+      ).replace(
+        `popHandledOverlayClose += 1;
+\t\t\t\t\t\tcloseOverlayEscape();
+\t\t\t\t\t\tbumpSwallow(1);`,
+        `/* B1 */
+\t\t\t\t\t\tcloseOverlayEscape();
+\t\t\t\t\t\tbumpSwallow(1);`,
       )
     },
-    testHint: '20|14',
+    testHint: '20',
+    scenarioOnly: '20',
   },
   {
-    id: 'V3',
-    name: 'restore mount handshake dropped (onRestoreEnd + seen guard)',
+    id: 'V3restore',
+    name: 'onRestoreEnd cleared restoring handshake',
     apply (src) {
       return src.replace(
-        'onRestoreEnd: () => {\n\t\t\t\t\t\trestoring = false;\n\t\t\t\t\t},',
-        'onRestoreEnd: () => { /* V3 */ },',
-      ).replace(
-        'if (seen) unsubscribe();\n\t\t\t\t\telse if (onMountedWait != null) onMountedWait(unsubscribe);',
-        'if (onMountedWait != null) onMountedWait(unsubscribe); /* V3 */',
+        `\t\t\t\t\t\tonRestoreEnd: () => {\n\t\t\t\t\t\t\trestoring = false;\n\t\t\t\t\t\t},`,
+        '\t\t\t\t\t\tonRestoreEnd: () => { /* V3restore */ },',
       )
     },
     testHint: '14',
+  },
+  {
+    id: 'V3sync',
+    name: 'restore mount seen guard removed',
+    apply (src) {
+      return src.replace(
+        'if (seen) unsubscribe();\n\t\t\t\t\telse if (onMountedWait != null) onMountedWait(unsubscribe);',
+        'if (onMountedWait != null) onMountedWait(unsubscribe); /* V3sync */',
+      )
+    },
+    testHint: '14',
+  },
+  {
+    id: 'V1ctrl',
+    name: 'Ctrl/Meta not swallowed during overlay swallow',
+    apply (src) {
+      return src.replace(
+        'const swallowKeys = (event) => {\n\t\t\t\tif (!isSwallowing()) return;',
+        'const swallowKeys = (event) => {\n\t\t\t\tif (!isSwallowing()) return;\n\t\t\t\tif (event.ctrlKey === true || event.metaKey === true) return; /* V1ctrl */',
+      )
+    },
+    testHint: '25',
+  },
+  {
+    id: 'M23',
+    name: 'legacy trap history entry not relabeled to nav',
+    apply (src) {
+      return src.replace(
+        'if (!(stored?.ma === "nav" && sameNavigationPlace(stored.place, place))) remember(place, "replaceState");',
+        'if (stored?.ma === "nav" && !sameNavigationPlace(stored.place, place)) remember(place, "replaceState"); /* M23 */',
+      )
+    },
+    testHint: '23',
+    scenarioOnly: '23',
   },
   {
     id: 'V4',
