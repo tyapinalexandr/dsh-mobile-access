@@ -13,6 +13,7 @@ export const PLAN_3_4_EN = {
   settingsModelButton: '🧠 Model and thinking',
   settingsRefresh: '🔄 Refresh',
   settingsBusy: 'The previous tap is still being handled.',
+  settingsServicesLoading: 'Services are still loading. Try again in a few seconds.',
   statusReasoning: 'Thinking',
   statusFast: 'Fast mode',
   statusAccess: 'Access',
@@ -23,6 +24,7 @@ export const PLAN_3_4_EN = {
   contextTitle: 'Context window for {model}',
   contextScope: 'Changes this model in every chat, including the DSH window.',
   contextDefault: 'Default ({tier})',
+  contextDefaultPlain: 'Default',
   contextUsed: '~{used} used',
   contextPending: '{from} → {to} from the next request',
   contextSmallWarn:
@@ -71,6 +73,7 @@ export const PLAN_3_4_RU = {
   settingsModelButton: '🧠 Модель и размышление',
   settingsRefresh: '🔄 Обновить',
   settingsBusy: 'Предыдущее нажатие ещё выполняется.',
+  settingsServicesLoading: 'Сервисы ещё загружаются. Повторите через несколько секунд.',
   statusReasoning: 'Размышление',
   statusFast: 'Быстрый',
   statusAccess: 'Доступ',
@@ -81,6 +84,7 @@ export const PLAN_3_4_RU = {
   contextTitle: 'Контекстное окно для {model}',
   contextScope: 'Меняется для этой модели во всех чатах, включая окно DSH.',
   contextDefault: 'По умолчанию ({tier})',
+  contextDefaultPlain: 'По умолчанию',
   contextUsed: 'занято ~{used}',
   contextPending: '{from} → {to} со следующего запроса',
   contextSmallWarn:
