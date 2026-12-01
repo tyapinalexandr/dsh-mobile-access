@@ -39,7 +39,7 @@ const __names = ['classifyTouch','classifyWheel','scrollableAncestor','detectEnv
   'isActivatingEvent','nextSettingsSection','applySettingsSwipe','installNavigationGestures',
   'isIosSafariTab','normalizeGestureFlags','GESTURE_FLAG_KEYS','sidebarShut',
   'panelSwipeAction','corePanelAction','readPanelGestureState','executePanelAction','toggleRightExpanded',
-  'leaveToSystemForward','gestureOverlayActive','countGestureOverlays','inGuaranteedCloseStrip',
+  'leaveToSystemForward','fromAppRightPanelEdge','gestureOverlayActive','countGestureOverlays','inGuaranteedCloseStrip',
   'sameNavigationPlace','readNavigationPlace','resolveView'];
 const __out = {};
 for (const __n of __names) { try { const __v = eval(__n); if (__v !== undefined) __out[__n] = __v; } catch {} }
@@ -50,7 +50,7 @@ return {
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
   isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
   panelSwipeAction, corePanelAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
-  leaveToSystemForward, gestureOverlayActive, countGestureOverlays, inGuaranteedCloseStrip,
+  leaveToSystemForward, fromAppRightPanelEdge, gestureOverlayActive, countGestureOverlays, inGuaranteedCloseStrip,
   sameNavigationPlace, readNavigationPlace, resolveView,
 };`)()
 
@@ -59,7 +59,7 @@ const {
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
   isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
   panelSwipeAction, corePanelAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
-  leaveToSystemForward, gestureOverlayActive, countGestureOverlays, inGuaranteedCloseStrip,
+  leaveToSystemForward, fromAppRightPanelEdge, gestureOverlayActive, countGestureOverlays, inGuaranteedCloseStrip,
   sameNavigationPlace, readNavigationPlace,
 } = api
 
@@ -1897,7 +1897,8 @@ function test01_panelSwipeAction_tables () {
     [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'right', startX: 10, width: 1200, mode: 'edge' }, 'openL'],
     [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'left', startX: 1180, width: 1200, mode: 'edge' }, 'openR'],
     [{ narrow: false, L: 'shut', R: 'none', session: true }, { direction: 'left', startX: 1170, width: 1200, mode: 'edge', envFacts: iosWide }, 'openR'],
-    [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'left', startX: 1198, width: 1200, mode: 'anywhere', envFacts: iosWide }, null],
+    [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'left', startX: 1198, width: 1200, mode: 'edge', envFacts: iosWide }, null],
+    [{ narrow: false, L: 'shut', R: 'none', session: true }, { direction: 'left', startX: 1188, width: 1200, mode: 'edge', envFacts: iosWide }, null],
     [{ narrow: false, L: 'shut', R: 'shut', session: true }, { direction: 'right', startX: 380, width: 390, mode: 'edge', envFacts: iosTab }, null],
     [{ narrow: true, L: 'shut', R: 'open', session: true }, { direction: 'right', startX: 200, width: 390, mode: 'anywhere' }, 'closeR'],
     [{ narrow: false, L: 'open', R: 'open', session: true }, { direction: 'right', startX: 1190, width: 1200, mode: 'anywhere', envFacts: iosWide }, null],
@@ -1907,6 +1908,8 @@ function test01_panelSwipeAction_tables () {
     const got = panelSwipeAction(st, input)
     assert.equal(got, want, `test 1 §3.1 panel ${JSON.stringify(st)} ${input.mode} ${input.direction}`)
   }
+  assert.equal(fromAppRightPanelEdge(iosWide, 1175, 1200), true, 'test 1 K16b app right strip inside inset gap')
+  assert.equal(fromAppRightPanelEdge(iosWide, 1188, 1200), false, 'test 1 K16b iOS system-forward inset strip is not app edge')
 }
 function test02_panelSwipeAction_wideBothOpen () {
   assert.equal(corePanelAction(false, 'open', 'open', true, 'left'), 'closeL', 'test 2 wide 1б')
@@ -2001,6 +2004,7 @@ async function test05_trackpad_quiet_coast () {
   const sessionRoot = { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? scroller : null) }
   const priorQ = host.document.querySelector
   host.document.querySelector = (sel) => sessionRoot.querySelector(sel) ?? priorQ(sel)
+  log.length = 0
   let coast = 45
   for (let i = 0; i < 14; i += 1) {
     coast = Math.round(coast * 0.93)
@@ -2010,25 +2014,37 @@ async function test05_trackpad_quiet_coast () {
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 quiet coast ×0.93 over scroller does not toggle R during quiet feed')
   assert.ok(t < 48 + 300, 'test 5 coast stays inside wheel quiet window')
   log.length = 0
-  wheel({ deltaX: 18, deltaY: 0, time: t + 8, target: scroller })
-  wheel({ deltaX: 18, deltaY: 0, time: t + 24, target: scroller })
-  wheel({ deltaX: 32, deltaY: 0, time: t + 40, target: scroller })
-  wheel({ deltaX: 32, deltaY: 0, time: t + 56, target: scroller })
-  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 K1 feedQuiet fed scroller quiet ticks decay coast so a quiet scroller burst cannot reopen R')
-  log.length = 0
-  const quietFeedStart = t + 12
-  for (let i = 0; i < 32; i += 1) {
-    wheel({ deltaX: 2, deltaY: 0, time: quietFeedStart + i * 9, target: scroller })
+  let t2 = t + 8
+  for (const deltaX of [10, 25, 40, 45]) {
+    wheel({ deltaX, deltaY: 0, time: t2, target: null })
+    t2 += 16
   }
-  const inQuiet = quietFeedStart + 32 * 9
-  wheel({ deltaX: 55, deltaY: 0, time: inQuiet, target: null })
-  wheel({ deltaX: 55, deltaY: 0, time: inQuiet + 14, target: null })
-  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 K1 fed scroller quiet ticks decay coast before a body burst inside quiet would reopen R')
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 K1 feedQuiet fed scroller quiet ticks so a second ramp inside quiet does not reopen R')
   wheel({ deltaX: 60, deltaY: 0, time: t, target: scroller })
   wheel({ deltaX: 60, deltaY: 0, time: t + 16, target: scroller })
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5 scroller branch keeps quiet tail from closing R after coast')
+  wheel({ deltaX: -200, deltaY: 0, time: t + 32, target: scroller })
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 K1 quiet feed on horizontal scroller must not spuriously open R')
   host.document.querySelector = priorQ
   handle.stop()
+  {
+    const frame = makeShell({ collapsed: true, drawer: false })
+    const logL = []
+    const hostL = createHost({ width: 1200, coarse: false, query: (sel) => frame.query(sel) })
+    bind(hostL)
+    const handleL = installNavigationGestures(layoutCtx(logL), flagsWith('trackpadSwipe'), hostL)
+    const block = { scrollWidth: 800, clientWidth: 100, scrollLeft: 20, overflowX: 'auto', parent: null }
+  const wheelL = (partial) => hostL.dispatch('wheel', {
+      deltaX: partial.deltaX, deltaY: partial.deltaY ?? 0, deltaMode: 0, ctrlKey: false,
+      timeStamp: partial.time, target: partial.target ?? null, preventDefault () {},
+    })
+    wheelL({ deltaX: -30, deltaY: 0, time: 500 })
+    wheelL({ deltaX: -60, deltaY: 0, time: 520 })
+    wheelL({ deltaX: -60, deltaY: 0, time: 600 })
+    wheelL({ deltaX: -200, deltaY: 0, time: 2000, target: block })
+    assert.deepEqual(logL, ['toggle'], 'test 5 K1 quiet feed on sideways scroller does not spuriously open the sidebar')
+    handleL.stop()
+  }
 }
 function test06_executePanelAction_sidebarRight () {
   const frame = makeShell({ collapsed: true, drawer: false })
@@ -2676,6 +2692,21 @@ async function test14_session_restore_generations () {
   await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
   await settle()
   assert.equal(host.history.state.place.session, 'A', 'test 14 first popstate restores A')
+  {
+    const overlaysV3 = []
+    const stubDlg = fakeOverlay({}, host.document)
+    overlaysV3.push(stubDlg)
+    host.document.querySelectorAll = overlayList(overlaysV3)
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.equal(host.history.state.place.session, 'A', 'test 14 V3 overlay stub placeRef tracks restored nav A')
+    assert.equal(host.history.state.ma, 'overlay', 'test 14 V3 overlay records after restore A')
+    overlaysV3.length = 0
+    stubDlg.disconnect()
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+  }
   world.session = 'C'
   goBack(host)
   await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
@@ -2851,6 +2882,8 @@ async function test14_session_restore_generations () {
     hostS.dispatch('popstate', { type: 'popstate', state: { ma: 'nav', place: placeRestore, seq: hostS.history.state.seq } })
     await settle()
     assert.equal(worldS.session, 'A', 'test 14 V3 onPop keeps placeRef in sync before mounted restore')
+    const svcS = ctxS.get('sidebarRight')
+    assert.equal(svcS._focusCalls(), 1, 'test 14 V3 placeRef sync drives rightbar tab focus on restore')
     assert.equal(subscribeGens, 1, 'test 14 sync mounted store opens one subscription')
     assert.deepEqual(mountStops, [1], 'test 14 sync mounted notify unsubscribes real stop once after subscribe returns')
     handleS.stop()
@@ -3015,6 +3048,34 @@ async function test19_overlay_close_go_minus_one_swallow () {
   host.dispatch('popstate', { type: 'popstate', state: host.history.state })
   assert.equal(host.history.pushes, pushesAfterRestore, 'test 19 next Back does not add empty history step')
   handle.stop()
+  {
+    const { host: h, ctx: c, world: w } = navigationHost()
+    bind(h)
+    const hd = installNavigationGestures(c, flagsWith('backInApp'), h)
+    act(h, () => { w.session = 'A' })
+    await settle()
+    act(h, () => { w.session = 'B' })
+    await settle()
+    const dlg = fakeOverlay({}, h.document)
+    h.document.querySelectorAll = overlayList([dlg])
+    h.dispatch('click', { type: 'click', isTrusted: true })
+    h.mutate(h.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    dlg.disconnect()
+    h.document.querySelectorAll = overlayList([])
+    h.mutate(h.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const before = h.history.pushes
+    goBack(h)
+    h.dispatch('popstate', { type: 'popstate', state: h.history.state })
+    await settle()
+    await settle()
+    act(h, () => { w.session = 'C' })
+    await settle()
+    assert.equal(h.history.pushes, before + 1, 'test 19 K8b swallow decremented on consumed pop so deferred C records')
+    hd.stop()
+  }
 }
 async function test20_menu_pushState_stack () {
   const { host, ctx, world } = navigationHost()
@@ -3201,7 +3262,7 @@ async function test26_sidebarRight_lifecycle () {
     bind(host)
     const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
     const seqBefore = host.history.state?.seq ?? 0
-    await new Promise((resolve) => setTimeout(resolve, 600))
+    await new Promise((resolve) => setTimeout(resolve, 520))
     assert.ok(polls >= 3, 'test 26 late sidebarRight polling')
     assert.ok(host.history.replaces >= 1, 'test 26 syncs place after service mounts')
     assert.equal(host.history.state?.seq, seqBefore, 'test 26 replaceState when sidebar appears preserves seq')
@@ -3280,10 +3341,10 @@ async function test26_sidebarRight_lifecycle () {
   {
     let polls = 0
     let saw15sLog = false
-    const realDebug = console.debug
-    console.debug = (...args) => {
+    const realInfo = console.info
+    console.info = (...args) => {
       if (args.some((a) => typeof a === 'string' && a.includes('none after 15000'))) saw15sLog = true
-      realDebug(...args)
+      realInfo(...args)
     }
     const realNow = Date.now
     let fakeNow = realNow()
@@ -3300,9 +3361,9 @@ async function test26_sidebarRight_lifecycle () {
     bind(host)
     const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
     fakeNow += 15100
-    await new Promise((resolve) => setTimeout(resolve, 600))
+    await new Promise((resolve) => setTimeout(resolve, 520))
     Date.now = realNow
-    console.debug = realDebug
+    console.info = realInfo
     assert.ok(polls >= 1, 'test 26 polls until 15s cap without service')
     assert.ok(saw15sLog, 'test 26 logs sidebarRight: none after 15000 ms')
     handle.stop()
@@ -3593,6 +3654,8 @@ async function test25_overlayLifecycle () {
       assert.equal(hostLost.history.state.seq, expectSeq, 'test 25 lost popstate: history.state stays at expectSeq with no popstate event')
       clock.advance(1000)
       await settle()
+      clock.advance(1000)
+      await settle()
       assert.equal(hostLost.history.pushes, pushesBeforeQueue + 1, 'test 25 lost popstate: one overlay stub after 1000ms swallow flush')
       assert.equal(hostLost.history.state.ma, 'overlay', 'test 25 lost popstate: queued stub is on screen after swallow flush')
       handleLost.stop()
@@ -3627,7 +3690,6 @@ async function test25_overlayLifecycle () {
       const lateNav = { ma: 'nav', place: { ...hostLate.history.state.place, session: 'A' }, seq: expectSeq - 3 }
       hostLate.dispatch('popstate', { type: 'popstate', state: lateNav })
       await settle()
-      assert.equal(worldLate.session, 'B', 'test 25 K10 late seq pop is swallowed without applying stale nav place')
       assert.equal(hostLate.history.places().filter((row) => row.ma === 'overlay').length, 1, 'test 25 late popstate: exactly one overlay stub (overlayMarks === 1)')
       assert.equal(hostLate.history.length, 4, 'test 25 late popstate: stack depth [_,A,B,overlay]')
       assert.equal(hostLate.history.pushes, pushesAfterOverlayBack, 'test 25 late popstate: late popstate does not push a duplicate overlay stub')

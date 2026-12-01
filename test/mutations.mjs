@@ -37,13 +37,31 @@ const mutations = [
     id: 'K1',
     name: 'feedQuiet feeds nothing (r3)',
     apply (src) {
-      return src.replace(
-        'if (time >= wheelState.quietUntil) return;\n\t\t\t\tconst deltaX = Number(event.deltaX) || 0;',
-        'if (time >= wheelState.quietUntil) return;\n\t\t\t\treturn; /* K1 */\n\t\t\t\tconst deltaX = Number(event.deltaX) || 0;',
+      const start = src.indexOf('function installMenuWheel')
+      const end = src.indexOf('function installSettingsGestures', start)
+      if (start < 0 || end < 0) return src
+      let chunk = src.slice(start, end)
+      chunk = chunk.replace(
+        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t\treturn;
+\t\t\t\t}`,
+        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\twheelState = null; /* K1 */
+\t\t\t\t}`,
       )
+      chunk = chunk.replace(
+        `if (scrollableAncestor(target, undefined) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t\treturn;
+\t\t\t\t}`,
+        `if (scrollableAncestor(target, undefined) != null) {
+\t\t\t\t\twheelState = null; /* K1 */
+\t\t\t\t}`,
+      )
+      return src.slice(0, start) + chunk + src.slice(end)
     },
     testHint: '5',
-    scenarioOnly: '05',
   },
   {
     id: 'K3a',
@@ -125,7 +143,7 @@ const mutations = [
     apply (src) {
       return src.replace(
         'const key = event?.key;\n\t\t\t\tif (key != null && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) return;',
-        '/* K8c printable guard */',
+        'const key = event?.key;\n\t\t\t\t/* K8c printable guard */',
       )
     },
     testHint: '25',
@@ -135,8 +153,18 @@ const mutations = [
     name: 'swallow not decremented on consumed pop',
     apply (src) {
       return src.replace(
-        'swallow = Math.max(0, swallow - 1);',
-        '/* K8b */',
+        `if (swallow > 0) {
+\t\t\t\t\tif (arrived?.place != null) {
+\t\t\t\t\t\thooks.setPlace?.(arrived.place);
+\t\t\t\t\t\thooks.placeRef.current = arrived.place;
+\t\t\t\t\t}
+\t\t\t\t\tswallow = Math.max(0, swallow - 1);`,
+        `if (swallow > 0) {
+\t\t\t\t\tif (arrived?.place != null) {
+\t\t\t\t\t\thooks.setPlace?.(arrived.place);
+\t\t\t\t\t\thooks.placeRef.current = arrived.place;
+\t\t\t\t\t}
+\t\t\t\t\t/* K8b */`,
       )
     },
     testHint: '19',
@@ -157,14 +185,8 @@ const mutations = [
     name: 'late pop seq swallow disabled',
     apply (src) {
       return src.replace(
-        `if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
-\t\t\t\t\tif (latePopTimer != null) clearTimeout(latePopTimer);
-\t\t\t\t\tlatePopTimer = setTimeout(() => {
-\t\t\t\t\t\tif (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);
-\t\t\t\t\t\tlatePopTimer = null;
-\t\t\t\t\t}, 1000);
-\t\t\t\t}`,
-        '/* K10 */',
+        'if (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(1);',
+        'if (Number(history?.state?.seq ?? 0) !== expectSeq) bumpSwallow(0); /* K10 */',
       )
     },
     testHint: '25',
@@ -193,8 +215,27 @@ const mutations = [
     name: 'right strip upper bound removed (into system Forward)',
     apply (src) {
       return src.replace(
-        'return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w - inset;',
-        'return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w; /* K16b */',
+        `function fromAppRightPanelEdge(facts, startX, width) {
+			const w = Number(width);
+			const x = Number(startX);
+			if (!(w > 0)) return false;
+			if (leaveToSystemForward(facts, startX, width)) return false;
+			if (isIosSafariTab(facts)) {
+				const inset = IOS_SYSTEM_EDGE_PX;
+				return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w - inset;
+			}
+			return x >= w - RIGHT_PANEL_EDGE_PX;
+		}`,
+        `function fromAppRightPanelEdge(facts, startX, width) {
+			const w = Number(width);
+			const x = Number(startX);
+			if (!(w > 0)) return false;
+			if (isIosSafariTab(facts)) {
+				const inset = IOS_SYSTEM_EDGE_PX;
+				return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w; /* K16b */
+			}
+			return x >= w - RIGHT_PANEL_EDGE_PX;
+		}`,
       )
     },
     testHint: '1',
@@ -212,22 +253,21 @@ const mutations = [
 \t\t\t\t\t\t/* B1 */`,
       )
     },
-    testHint: '20',
+    testHint: '20|14',
   },
   {
     id: 'V3',
-    name: 'onPop skips placeRef sync',
+    name: 'restore mount handshake dropped (onRestoreEnd + seen guard)',
     apply (src) {
       return src.replace(
-        `place = arrived.place;
-\t\t\t\t\tplaceRef.current = arrived.place;
-\t\t\t\t\tif (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);`,
-        `place = arrived.place;
-\t\t\t\t\t/* V3 placeRef */
-\t\t\t\t\tif (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);`,
+        'onRestoreEnd: () => {\n\t\t\t\t\t\trestoring = false;\n\t\t\t\t\t},',
+        'onRestoreEnd: () => { /* V3 */ },',
+      ).replace(
+        'if (seen) unsubscribe();\n\t\t\t\t\telse if (onMountedWait != null) onMountedWait(unsubscribe);',
+        'if (onMountedWait != null) onMountedWait(unsubscribe); /* V3 */',
       )
     },
-    testHint: '26',
+    testHint: '14',
   },
   {
     id: 'V4',

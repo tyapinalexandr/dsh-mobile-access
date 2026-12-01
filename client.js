@@ -3175,6 +3175,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					};
 				}
 				after(merged);
+				if (typeof opts?.onRestoreEnd === "function") opts.onRestoreEnd();
 			};
 			const now = readNavigationPlace(ctx, view);
 			if (now.session !== target.session) showSession(ctx, target.session ?? null);
@@ -3203,6 +3204,21 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (now.rightbar !== target.rightbar || !sameRightbarTab(now.rightbarTab, target.rightbarTab)) {
 				const missingRight = sidebarRightSnap == null;
 				if (!(missingRight && target.rightbar === "none")) applyRightbarPlace(ctx, target);
+				let rightRetry = 0;
+				const retryRight = () => {
+					if (rightRetry >= 4) return;
+					rightRetry += 1;
+					if (sidebarRightOf(ctx) == null) {
+						setTimeout(retryRight, 250);
+						return;
+					}
+					const screenNow = readNavigationPlace(ctx, view);
+					if (screenNow.rightbar === target.rightbar && sameRightbarTab(screenNow.rightbarTab, target.rightbarTab)) return;
+					applyRightbarPlace(ctx, target);
+				};
+				if (missingRight && target.rightbar != null && target.rightbar !== "none") {
+					setTimeout(retryRight, 250);
+				}
 			}
 			const mounted = sidebarRightSnap?.mounted;
 			const onMountedWait = typeof opts?.onMountedWait === "function" ? opts.onMountedWait : null;
@@ -3304,7 +3320,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				} catch {
 					expanded = false;
 				}
-				console.debug("[mobile-access] sidebarRight", {
+				console.info("[mobile-access] sidebarRight", {
 					appearedAfterMs,
 					isExpanded: typeof service.isExpanded === "function",
 					toggleExpanded: typeof service.toggleExpanded === "function",
@@ -3343,7 +3359,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
 					if (!sidebarProbeLogged) {
 						sidebarProbeLogged = true;
-						console.debug("[mobile-access] sidebarRight: none after 15000 ms");
+						console.info("[mobile-access] sidebarRight: none after 15000 ms");
 					}
 				}
 			};
@@ -3496,6 +3512,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						onMountedWait: (stop) => {
 							pendingRestoreMountStop = stop;
 						},
+						onRestoreEnd: () => {
+							restoring = false;
+						},
 						after: (fresh) => {
 							if (gen !== restoreGen || disposed) return;
 							place = fresh;
@@ -3505,7 +3524,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					place = arrived.place;
 					placeRef.current = arrived.place;
 					if (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);
-				} finally {
+				} catch {
 					restoring = false;
 				}
 			};
