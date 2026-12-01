@@ -14,7 +14,8 @@ import { homedir } from 'node:os'
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
 import {
   MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
-  renderAccessMenu, renderFastMenu,
+  renderAccessMenu, renderFastMenu, renderStatus, renderWorkspaceList, workspaceButtonLabel, workspaceLabel,
+  workspaceStatus,
 } from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
 import { readUpdate } from '../webhook.js'
@@ -114,7 +115,10 @@ function makeWorld (options = {}) {
     promptError: undefined,
     selectError: undefined,
     async list () { return { items: controller.sessions } },
-    async create () {
+    createCalls: [],
+    async create (request = {}) {
+      controller.createCalls.push(request)
+      if (controller.createError !== undefined) throw controller.createError
       const sessionId = `new-${String(controller.sessions.length)}`
       // A created Session starts blank, and the Host reports it as such: it has
       // no history and no title until the first prompt.
@@ -224,8 +228,11 @@ function makeWorld (options = {}) {
   // registry cannot answer at all, and then no list may be drawn: an archived
   // chat would be indistinguishable from a live one.
   const archive = { ids: options.archived ?? [], restores: [] }
+  const workspaceEntries = options.workspaces ?? []
   const registry = {
     get archivedSessionIds () { return [...archive.ids] },
+    list () { return workspaceEntries },
+    get (id) { return workspaceEntries.find((entry) => entry.id === id) },
     async unarchiveSession (sessionId) {
       archive.restores.push(sessionId)
       if (options.unarchiveThrows === true) throw new Error('the archive refused')
@@ -409,7 +416,7 @@ scenario('the command menu carries descriptions, not separators', async () => {
   // The menu is ordered by use, and `/start` is left out on purpose: it only
   // prints the same help text `/help` does, so an entry for it is one tap of noise.
   const names = commandPayload(botMessages('en')).map((entry) => entry.command)
-  assert.deepEqual(names, ['new', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
+  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
   assert.deepEqual(commandPayload(botMessages('ru')).map((entry) => entry.command), names,
     'both languages publish the same order')
   assert.equal(names.includes('start'), false, '/start is not published')
@@ -453,6 +460,7 @@ scenario('/new binds the chat and a message becomes a prompt', async () => {
     version: 1,
     chats: { 42: 'new-2' },
     locales: { 42: 'en' },
+    workspaces: {},
   })
 
   await world.bot.handle(readUpdate(message('42', '42', 'write the report')))
@@ -1583,7 +1591,7 @@ scenario('a stale, foreign or disallowed fast menu does not call mutate', async 
 })
 
 scenario('/status reports the chat, and /stop cancels a running turn', async () => {
-  const world = makeWorld()
+  const world = makeWorld({ projectionValues: { workingDirectory: `${homedir()}/projects/demo` } })
   world.bot.start()
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/chats')))
@@ -1592,6 +1600,7 @@ scenario('/status reports the chat, and /stop cancels a running turn', async () 
   await world.bot.handle(readUpdate(message('42', '42', '/status')))
   const status = sentTexts(world.api).at(-1)
   assert.match(status, /Alpha chat/)
+  assert.match(status, /Workspace: ~\/projects\/demo/)
   assert.match(status, /deepseek-flash/)
   assert.match(status, /A turn is running/)
   assert.match(status, /Queued messages: 1/)
@@ -2481,7 +2490,7 @@ scenario('the command menu omits /restart until a restart can run, and an unchan
   const withRestart = present.api.filter((call) => call.method === 'setMyCommands')
   assert.equal(withRestart.length, 2)
   assert.deepEqual(withRestart[0].params.commands.map((entry) => entry.command),
-    ['new', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
+    ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
   assert.equal(withRestart[0].params.commands.find((entry) => entry.command === 'restart').description,
     'restart DSH; running turns will be interrupted')
   assert.equal(withRestart[1].params.language_code, 'ru')
@@ -2505,9 +2514,9 @@ scenario('the command menu omits /restart until a restart can run, and an unchan
 })
 
 scenario('commandPayload keeps the everyday menu unless a restart is offered', async () => {
-  assert.deepEqual(botCommands(), ['new', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
+  assert.deepEqual(botCommands(), ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
   assert.deepEqual(botCommands({ restart: true }),
-    ['new', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
+    ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
   for (const locale of ['en', 'ru']) {
     const commands = commandPayload(botMessages(locale, { restart: true }), { restart: true })
     const restart = commands.find((entry) => entry.command === 'restart')
@@ -2975,7 +2984,7 @@ scenario('the command menu lists /access only while permissionPresets is compose
   present.bot.start()
   await flush()
   const names = present.api.filter((call) => call.method === 'setMyCommands')[0].params.commands.map((e) => e.command)
-  assert.deepEqual(names, ['new', 'stop', 'model', 'status', 'chats', 'archive', 'access', 'help'])
+  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'access', 'help'])
   assert.match(botMessages('en', { access: true }).help, /\/access — permission mode/)
 })
 
@@ -3274,6 +3283,401 @@ scenario('without permissionPresets the model menu has no access shortcut', asyn
   const mark = sentTexts(world.api).length
   await world.bot.handle(readUpdate(message('42', '42', '/access')))
   assert.equal(sentTexts(world.api).length, mark, '/access is a no-op without the service')
+})
+
+const HOME = homedir()
+
+function workspaceRows (count, prefix = 'ws') {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `${prefix}-${String(index)}`,
+    path: `${HOME}/projects/${prefix}-${String(index)}`,
+    title: `Area ${String(index)}`,
+    sessionIds: [],
+  }))
+}
+
+function lastPickButton (api) {
+  const rows = lastKeyboard(api)
+  if (rows === undefined) return undefined
+  const row = rows.find((buttons) => buttons[0]?.callback_data?.startsWith('w:'))
+  return row?.[0]
+}
+
+scenario('/help always lists /workspace', async () => {
+  const en = botMessages('en')
+  const ru = botMessages('ru')
+  assert.match(en.help, /\/workspace — choose the working directory/)
+  assert.match(ru.help, /\/workspace — выбрать рабочую директорию/)
+})
+
+scenario('/workspace refuses when the registry is missing', async () => {
+  const world = makeWorld({ noArchive: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  assert.match(sentTexts(world.api).at(-1), /workspace list is unavailable/i)
+  assert.equal(lastKeyboard(world.api), undefined)
+})
+
+scenario('/workspace explains an empty registry', async () => {
+  const world = makeWorld({ workspaces: [] })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  assert.match(sentTexts(world.api).at(-1), /no registered workspaces yet/i)
+  assert.equal(lastKeyboard(world.api), undefined)
+})
+
+scenario('/workspace lists ten rows without navigation and eleven with pages', async () => {
+  const ten = makeWorld({ workspaces: workspaceRows(10) })
+  ten.bot.start()
+  await flush()
+  await ten.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const short = sentTexts(ten.api).at(-1)
+  assert.equal(/Page \d+ of \d+/.test(short), false)
+  const shortRows = lastKeyboard(ten.api)
+  assert.equal(shortRows.filter((row) => row[0]?.callback_data.startsWith('w:')).length, 10)
+  assert.equal(
+    shortRows.some((row) => row.some((key) => key.callback_data.startsWith('u:') || key.callback_data.startsWith('n:'))),
+    false,
+  )
+
+  const world = makeWorld({ workspaces: workspaceRows(11) })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  assert.match(sentTexts(world.api).at(-1), /Page 1 of 2 · 11 in all/)
+  const first = lastKeyboard(world.api)
+  assert.deepEqual(first.at(-1).map((key) => key.text), ['p. 1/2', '▶'])
+
+  const menuId = first[0][0].callback_data.split(':')[1]
+  await world.bot.handle(readUpdate(press('42', '42', `u:${menuId}:2`)))
+  assert.match(sentTexts(world.api).at(-1), /Page 2 of 2 · 11 in all/)
+  const second = lastKeyboard(world.api)
+  assert.equal(second[0][0].callback_data, `w:${menuId}:10`)
+  assertCallbacksFit(second)
+})
+
+scenario('/workspace 99 and non-numeric rest open sane pages', async () => {
+  const world = makeWorld({ workspaces: workspaceRows(23) })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace 99')))
+  assert.match(sentTexts(world.api).at(-1), /Page 3 of 3 · 23 in all/)
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace /tmp/anything')))
+  assert.match(sentTexts(world.api).at(-1), /Page 1 of 3 · 23 in all/)
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace nope')))
+  assert.match(sentTexts(world.api).at(-1), /Page 1 of 3 · 23 in all/)
+  assert.equal(world.controller.createCalls.length, 0)
+})
+
+scenario('/workspace title collisions add the shortened path on buttons', async () => {
+  const rows = workspaceRows(2, 'dup')
+  rows[0].title = 'Same'
+  rows[1].title = 'Same'
+  const home = HOME
+  assert.match(workspaceButtonLabel(rows[0], home, rows), /Same · ~/)
+
+  const world = makeWorld({ workspaces: rows })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const buttons = lastKeyboard(world.api).filter((row) => row[0]?.callback_data.startsWith('w:'))
+  assert.match(buttons[0][0].text, /Same · ~/)
+  assertCallbacksFit(buttons)
+})
+
+scenario('picking a workspace calls create with workspaceId only', async () => {
+  const workspaces = workspaceRows(11)
+  workspaces[10].sessionIds = ['other']
+  const world = makeWorld({ workspaces })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace 2')))
+  const pick = lastPickButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.equal(world.controller.createCalls.length, 1)
+  assert.deepEqual(world.controller.createCalls[0], { workspaceId: 'ws-10' })
+  assert.equal('sessionId' in world.controller.createCalls[0], false)
+  assert.equal(world.bot.bindings.get('42'), 'new-2')
+  assert.equal(world.records.get(CHAT_RECORD)?.payload?.workspaces?.['42'], 'ws-10')
+})
+
+scenario('choosing the current workspace again does not call create', async () => {
+  const workspaces = [{
+    id: 'here',
+    path: `${HOME}/projects/demo`,
+    title: 'Demo',
+    sessionIds: ['s1'],
+  }]
+  const world = makeWorld({ workspaces })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: {} },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastPickButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.equal(world.controller.createCalls.length, 0)
+  assert.match(lastEditedText(world.api), /Already in this workspace/)
+})
+
+scenario('/new falls back to remembered workspace when the bound session is not listed', async () => {
+  const workspaces = [
+    { id: 'mem', path: `${HOME}/mem`, title: 'Mem', sessionIds: [] },
+    { id: 'other', path: `${HOME}/other`, title: 'Other', sessionIds: ['s2'] },
+  ]
+  const world = makeWorld({ workspaces })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: {
+      version: 1,
+      chats: { 42: 's1' },
+      locales: {},
+      workspaces: { 42: 'mem' },
+    },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.deepEqual(world.controller.createCalls.at(-1), { workspaceId: 'mem' })
+})
+
+scenario('/new without a binding uses the remembered workspace id', async () => {
+  const workspaces = [{ id: 'mem', path: `${HOME}/mem`, title: 'Mem', sessionIds: [] }]
+  const world = makeWorld({ workspaces })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: {}, locales: {}, workspaces: { 42: 'mem' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.deepEqual(world.controller.createCalls[0], { workspaceId: 'mem' })
+})
+
+scenario('/new with a forgotten remembered id calls create without workspaceId', async () => {
+  const workspaces = [{ id: 'gone', path: `${HOME}/gone`, title: 'Gone', sessionIds: [] }]
+  const world = makeWorld({ workspaces: [] })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: {}, locales: {}, workspaces: { 42: 'gone' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.deepEqual(world.controller.createCalls[0], {})
+})
+
+scenario('/new follows the workspace of the bound session, not the remembered one', async () => {
+  const workspaces = [
+    { id: 'area-a', path: `${HOME}/a`, title: 'A', sessionIds: ['s1'] },
+    { id: 'area-b', path: `${HOME}/b`, title: 'B', sessionIds: ['s2'] },
+  ]
+  const world = makeWorld({ workspaces })
+  world.controller.sessions.push({ sessionId: 's2', origin: 'main', projections: { values: { title: 'B chat' } } })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: { 42: 'area-a' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.bind('42', 's2')
+  assert.equal(world.bot.bindings.get('42'), 's2')
+  world.controller.createCalls.length = 0
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.deepEqual(world.controller.createCalls[0], { workspaceId: 'area-b' })
+})
+
+scenario('remembered workspace id survives binding another session', async () => {
+  const workspaces = workspaceRows(2)
+  const world = makeWorld({ workspaces })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastPickButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.equal(world.records.get(CHAT_RECORD)?.payload?.workspaces?.['42'], 'ws-0')
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const chatPick = lastKeyboard(world.api).find((row) => row[0]?.callback_data.startsWith('c:'))
+  await world.bot.handle(readUpdate(press('42', '42', chatPick[0].callback_data)))
+  await flush()
+  assert.equal(world.records.get(CHAT_RECORD)?.payload?.workspaces?.['42'], 'ws-0')
+})
+
+scenario('/workspace missing-dir refuses without create', async () => {
+  const workspaces = [{
+    id: 'bad',
+    path: `${HOME}/missing`,
+    title: 'Missing',
+    sessionIds: [],
+    status: () => 'missing-dir',
+  }]
+  const world = makeWorld({ workspaces })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  assert.equal(lastPickButton(world.api), undefined, 'missing-dir has no button')
+  assert.match(sentTexts(world.api).at(-1), /Missing — ~\/missing/)
+})
+
+scenario('workspace attach-failed leaves the binding unchanged', async () => {
+  const workspaces = [{ id: 'w1', path: `${HOME}/w1`, title: 'One', sessionIds: [] }]
+  const world = makeWorld({ workspaces })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: {} },
+  })
+  const err = new Error('could not attach')
+  err.code = 'session/workspace-attach-failed'
+  err.data = { sessionId: 'orphan' }
+  world.controller.createError = err
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastPickButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.equal(world.bot.bindings.get('42'), 's1')
+  assert.match(lastEditedText(world.api), /still bound to the previous one/)
+  assert.equal(world.records.get(CHAT_RECORD)?.payload?.chats?.['42'], 's1')
+})
+
+scenario('picking a missing workspace answers with workspace not found', async () => {
+  const workspaces = [{ id: 'w1', path: `${HOME}/w1`, title: 'One', sessionIds: [] }]
+  const world = makeWorld({ workspaces })
+  const err = new Error('gone')
+  err.code = 'workspace/not-found'
+  world.controller.createError = err
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastPickButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.match(lastEditedText(world.api), /This workspace was not found/)
+  assert.equal(/unavailable/i.test(lastEditedText(world.api)), false)
+})
+
+scenario('/new with attach-failed on workspace create shows the attach message', async () => {
+  const workspaces = [{ id: 'mem', path: `${HOME}/mem`, title: 'Mem', sessionIds: [] }]
+  const world = makeWorld({ workspaces })
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: {
+      version: 1,
+      chats: { 42: 's1' },
+      locales: {},
+      workspaces: { 42: 'mem' },
+    },
+  })
+  const err = new Error('could not attach')
+  err.code = 'session/workspace-attach-failed'
+  world.controller.createError = err
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.match(sentTexts(world.api).at(-1), /still bound to the previous one/)
+  assert.equal(/Could not start a chat/.test(sentTexts(world.api).at(-1)), false)
+  assert.equal(world.bot.bindings.get('42'), 's1')
+})
+
+scenario('workspace create errors reach the chat text', async () => {
+  const workspaces = [{ id: 'w1', path: `${HOME}/w1`, title: 'One', sessionIds: [] }]
+  const world = makeWorld({ workspaces })
+  const err = new Error('the Host refused')
+  err.code = 'workspace/broken'
+  world.controller.createError = err
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastPickButton(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.match(lastEditedText(world.api), /Could not start a chat in this workspace: the Host refused/)
+})
+
+scenario('stale, foreign and denied workspace callbacks do not create', async () => {
+  const world = makeWorld({ workspaces: workspaceRows(1) })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const data = lastPickButton(world.api).callback_data
+  world.bot.menus.byId.clear()
+  await world.bot.handle(readUpdate(press('42', '42', data)))
+  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text, /out of date/i)
+  assert.equal(world.controller.createCalls.length, 0)
+
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const foreign = lastPickButton(world.api).callback_data
+  await world.bot.handle(readUpdate(press('99', '42', foreign)))
+  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text, /out of date/i)
+
+  const denied = makeWorld({ workspaces: workspaceRows(1), users: ['42'] })
+  denied.bot.start()
+  await flush()
+  await denied.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastPickButton(denied.api).callback_data
+  await denied.bot.handle(readUpdate(press('42', '999', pick)))
+  assert.match(denied.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text, /only answers its owner/i)
+})
+
+scenario('the workspace page chip only answers the callback', async () => {
+  const world = makeWorld({ workspaces: workspaceRows(11) })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const chip = lastKeyboard(world.api).at(-1)[0]
+  assert.equal(chip.callback_data.startsWith('n:'), true)
+  const mark = world.api.length
+  await world.bot.handle(readUpdate(press('42', '42', chip.callback_data)))
+  const added = world.api.slice(mark)
+  assert.deepEqual(added.map((call) => call.method), ['answerCallbackQuery'])
+  assert.equal(added[0].params.text, undefined)
+})
+
+scenario('/status shows the working directory in English and Russian', async () => {
+  const path = `${homedir()}/dsh-reboot`
+  const world = makeWorld({ projectionValues: { workingDirectory: path } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  assert.match(sentTexts(world.api).at(-1), /Workspace: ~\/dsh-reboot/)
+
+  const ru = message('42', '42', '/status')
+  ru.message.from.language_code = 'ru'
+  await world.bot.handle(readUpdate(ru))
+  assert.match(sentTexts(world.api).at(-1), /Рабочая область: ~\/dsh-reboot/)
+})
+
+scenario('renderStatus names an unknown workspace honestly', () => {
+  const messages = botMessages('en')
+  const text = renderStatus({
+    session: { sessionId: 's1', title: 'Demo' },
+    state: { running: false, queue: [] },
+    model: { model: 'm1' },
+    workspace: undefined,
+    messages,
+  })
+  assert.match(text, /Workspace: unknown/)
+})
+
+scenario('renderWorkspaceList uses shortPath when title is missing', () => {
+  const entry = { id: 'bare', path: `${HOME}/bare`, sessionIds: [] }
+  const messages = botMessages('en')
+  const view = renderWorkspaceList({
+    workspaces: [entry],
+    currentSessionId: undefined,
+    currentPath: undefined,
+    home: HOME,
+    menuId: 'm1',
+    messages,
+    total: 1,
+    page: 1,
+  })
+  assert.match(view.text, /1\. ~\/bare — ~\/bare/)
+  assert.equal(workspaceStatus(entry), 'ok')
+  assert.equal(workspaceLabel(entry, HOME), `~/bare`)
 })
 
 let failed = 0
