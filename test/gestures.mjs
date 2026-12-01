@@ -1773,6 +1773,8 @@ assert.equal(corePanelAction(false, 'open', 'open', true, 'left'), 'closeL', 'te
   const priorQ = host.document.querySelector
   host.document.querySelector = (sel) => sessionRoot.querySelector(sel) ?? priorQ(sel)
   for (let t = 6; t <= 25; t += 1) wheel({ deltaX: 2, deltaY: 0, time: 200 + t, target: scroller })
+  wheel({ deltaX: 60, deltaY: 0, time: 430 })
+  wheel({ deltaX: 60, deltaY: 0, time: 450 })
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 quiet coast over R scroller does not close R again')
   handle.stop()
 }
@@ -1859,6 +1861,12 @@ function navigationHostRight (options = {}) {
     false,
     'test 11 sameNavigationPlace distinguishes rightbar',
   )
+  const pushesMid = host.history.pushes
+  act(host, () => { world.setRight(false) })
+  assert.ok(host.history.pushes > pushesMid, 'test 11 closing R records a step')
+  const pushesAfterClose = host.history.pushes
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  assert.equal(host.history.pushes, pushesAfterClose, 'test 11 noop click does not push')
   assert.equal(typeof host.history.state.seq, 'number', 'test 23 seq on place')
   const chip = {
     getAttribute: (n) => (n === 'data-dockkit-tab' ? 'dock-2' : n === 'role' ? 'tab' : null),
