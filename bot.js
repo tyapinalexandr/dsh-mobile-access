@@ -67,7 +67,7 @@ const RESTART_REASONS_RU = new Map([
  * @returns a fresh list; callers may reorder it without touching the next call.
  */
 export function botCommands ({ restart = false, access = false } = {}) {
-  const commands = ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive']
+  const commands = ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive']
   if (access === true) commands.push('access')
   if (restart === true) commands.push('restart')
   commands.push('help')
@@ -130,6 +130,7 @@ const EN = {
     '/stop — stop the running turn',
     '/model — choose the model and the thinking level',
     '/status — what this chat is doing',
+    '/settings — chat settings',
     '/chats — pick the chat to work in',
     '/archive — open an archived chat',
     '/help — this text',
@@ -192,7 +193,7 @@ const EN = {
   fastRefused:
     'Could not change fast mode: provider settings changed or are busy. Nothing was changed, try again',
   fastFailed: 'Could not change fast mode',
-  statusIdle: 'Idle.',
+  statusIdle: 'Waiting for a message.',
   statusRunning: 'A turn is running.',
   statusQueued: 'Queued messages',
   statusChat: 'Chat',
@@ -263,6 +264,43 @@ const EN = {
     'A chat was created on the Host but could not be attached to this workspace. This Telegram chat is still bound to the previous one.',
   workspaceNotFound: 'This workspace was not found. Send /workspace again.',
   workspaceCreateFailed: 'Could not start a chat in this workspace',
+  settingsCommand: '/settings — chat settings',
+  settingsTitle: 'Chat settings',
+  settingsHint: 'Tap a row. Changes apply in DSH.',
+  settingsContextButton: 'Context window',
+  settingsModeButton: 'Agent mode',
+  settingsTeamButton: 'Teamwork',
+  settingsModelButton: 'Model',
+  settingsAccessButton: 'Permission mode',
+  settingsContextNote: 'The context window is global for this model, not per chat.',
+  settingsTeamHint: 'Tap On or Off. Teamwork applies to the bound chat.',
+  contextTiersTitle: 'Context window',
+  contextTiersHint: 'Tap a size. It applies to this model in every chat.',
+  contextTierSet: 'Context window set',
+  contextTierFailed: 'Could not change the context window',
+  contextTierRefused:
+    'Could not change the context window: provider settings changed or are busy. Nothing was changed, try again',
+  contextTierUnchanged: 'Context window did not change: currently',
+  agentPresetsTitle: 'Agent mode',
+  agentPresetsHint: 'Tap a mode. It applies to the bound chat.',
+  agentPresetSet: 'Agent mode set',
+  agentPresetFailed: 'Could not change agent mode',
+  teamOn: 'On',
+  teamOff: 'Off',
+  teamSetOn: 'Teamwork on',
+  teamSetOff: 'Teamwork off',
+  teamFailed: 'Could not change teamwork',
+  menuSettingsButton: 'Chat settings',
+  statusContext: 'Context window',
+  statusThinking: 'Thinking',
+  statusFast: 'Fast mode',
+  statusAccess: 'Permission mode',
+  statusAgentMode: 'Agent mode',
+  statusTeam: 'Teamwork',
+  presetStandard: 'Standard',
+  presetPtc: 'PTC',
+  presetMinimal: 'Minimal',
+  presetCordis: 'Cordis',
 }
 
 const RU = {
@@ -274,6 +312,7 @@ const RU = {
     '/stop — остановить текущий ход',
     '/model — модель и уровень размышления',
     '/status — что происходит в чате',
+    '/settings — настройки чата',
     '/chats — выбрать чат',
     '/archive — открыть архивный чат',
     '/help — эта справка',
@@ -336,7 +375,7 @@ const RU = {
   fastRefused:
     'Не удалось изменить Быстрый режим: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
   fastFailed: 'Не удалось изменить Быстрый режим',
-  statusIdle: 'Свободен.',
+  statusIdle: 'Ожидает сообщения.',
   statusRunning: 'Идёт ход.',
   statusQueued: 'Сообщений в очереди',
   statusChat: 'Чат',
@@ -407,6 +446,43 @@ const RU = {
     'Чат на Host создан, но к этой области не прикреплён. Этот Telegram-чат по-прежнему привязан к прежнему.',
   workspaceNotFound: 'Область не найдена, откройте /workspace заново.',
   workspaceCreateFailed: 'Не удалось начать чат в этой области',
+  settingsCommand: '/settings — настройки чата',
+  settingsTitle: 'Настройки чата',
+  settingsHint: 'Нажмите строку. Изменения применяются в DSH.',
+  settingsContextButton: 'Контекстное окно',
+  settingsModeButton: 'Режим агента',
+  settingsTeamButton: 'Командная работа',
+  settingsModelButton: 'Модель',
+  settingsAccessButton: 'Режим доступа',
+  settingsContextNote: 'Контекстное окно глобально для этой модели, не для одного чата.',
+  settingsTeamHint: 'Нажмите Вкл или Выкл. Командная работа действует на привязанный чат.',
+  contextTiersTitle: 'Контекстное окно',
+  contextTiersHint: 'Нажмите размер. Он действует на эту модель во всех чатах.',
+  contextTierSet: 'Контекстное окно выбрано',
+  contextTierFailed: 'Не удалось сменить контекстное окно',
+  contextTierRefused:
+    'Не удалось сменить контекстное окно: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
+  contextTierUnchanged: 'Контекстное окно не изменилось: сейчас',
+  agentPresetsTitle: 'Режим агента',
+  agentPresetsHint: 'Нажмите режим. Он применится к привязанному чату.',
+  agentPresetSet: 'Режим агента выбран',
+  agentPresetFailed: 'Не удалось сменить режим агента',
+  teamOn: 'Вкл',
+  teamOff: 'Выкл',
+  teamSetOn: 'Командная работа: вкл',
+  teamSetOff: 'Командная работа: выкл',
+  teamFailed: 'Не удалось изменить командную работу',
+  menuSettingsButton: 'Настройки чата',
+  statusContext: 'Контекстное окно',
+  statusThinking: 'Размышление',
+  statusFast: 'Быстрый режим',
+  statusAccess: 'Режим доступа',
+  statusAgentMode: 'Режим агента',
+  statusTeam: 'Командная работа',
+  presetStandard: 'Standard',
+  presetPtc: 'PTC',
+  presetMinimal: 'Minimal',
+  presetCordis: 'Cordis',
 }
 
 /**
@@ -982,6 +1058,29 @@ export function tokenText (value) {
   return `${String(Math.round((value / scale) * 10) / 10)}${unit}`
 }
 
+/** @see tokenText */
+export const formatTokenCount = tokenText
+
+const AGENT_PRESET_NAME_KEYS = new Map([
+  ['standard', 'presetStandard'],
+  ['ptc', 'presetPtc'],
+  ['minimal', 'presetMinimal'],
+  ['cordis', 'presetCordis'],
+])
+
+/**
+ * The display name of one agent preset id in the sender's language.
+ *
+ * @param id - preset id from `agentPresets`.
+ * @param messages - the sender's table.
+ * @returns a one-line label.
+ */
+export function agentPresetDisplayName (id, messages) {
+  const key = typeof id === 'string' ? AGENT_PRESET_NAME_KEYS.get(id) : undefined
+  if (key !== undefined && typeof messages[key] === 'string') return messages[key]
+  return typeof id === 'string' && id !== '' ? id : messages.headerUnknown
+}
+
 /**
  * A directory as a phone-sized chat shows it: the home directory becomes `~`.
  *
@@ -1140,8 +1239,9 @@ export function renderGreeting ({ hasChat, messages }) {
  * The confirmation a `/restart` shows before anything is restarted.
  *
  * One button, and its payload is `x:<menuId>:0`. The letter is unused by the
- * other menus (`a`, `c`, `m`, `r`, `y`, `q`); `d`, `p`, `f`, `g` and `n` are
- * reserved for other commands and must not be taken here. The runtime stores
+ * other menus (`a`, `c`, `m`, `r`, `y`, `q`); `d`, `p`, `f`, `g`, `n`, `s`, `k`,
+ * `e` and `t` are reserved for other commands and must not be taken here. The
+ * runtime stores
  * the menu as `kind: 'restart-confirm'`, and a press whose record is anything
  * else is stale rather than a restart.
  *
@@ -1157,34 +1257,177 @@ export function renderRestartConfirm ({ menuId, messages }) {
 }
 
 /**
+ * Extra fact lines for `/status` and `/settings`.
+ *
+ * @param options.facts - values from {@link collectFacts} on the runtime side.
+ * @param options.messages - the sender's table.
+ * @returns lines without the chat title and running state.
+ */
+export function renderStatusFacts ({ facts, messages }) {
+  const lines = []
+  const directory = typeof facts?.workspace === 'string' && facts.workspace !== ''
+    ? facts.workspace
+    : messages.headerUnknown
+  lines.push(`${messages.statusChat}: ${shortTitle(facts?.session?.title, messages)}`)
+  lines.push(`${messages.headerWorkspace}: ${directory}`)
+  const modelId = facts?.model?.model
+  lines.push(`${messages.statusModel}: ${typeof modelId === 'string' && modelId !== '' ? modelId : messages.statusDefaultModel}`)
+  const context = typeof facts?.contextTierLabel === 'string' && facts.contextTierLabel !== ''
+    ? facts.contextTierLabel
+    : messages.headerUnknown
+  lines.push(`${messages.statusContext}: ${context}`)
+  lines.push(`${messages.statusThinking}: ${reasoningText(facts?.reasoning, messages)}`)
+  lines.push(`${messages.statusFast}: ${fastText(facts?.fast, messages)}`)
+  if (facts?.access !== undefined) {
+    lines.push(`${messages.statusAccess}: ${facts.access}`)
+  }
+  if (facts?.agentPreset !== undefined) {
+    lines.push(`${messages.statusAgentMode}: ${facts.agentPreset}`)
+  }
+  if (facts?.agentTeam !== undefined) {
+    lines.push(`${messages.statusTeam}: ${facts.agentTeam === true ? messages.headerOn : messages.headerOff}`)
+  }
+  return lines
+}
+
+/**
+ * Inline keyboard for `/status` and related menus.
+ *
+ * @param options.menuId - id when the settings row opens a submenu store.
+ * @param options.messages - the sender's table.
+ * @param options.offered - which optional rows exist in the settings store.
+ * @returns Bot API markup, or undefined when empty.
+ */
+export function renderSettingsKeyboard ({ menuId, messages, offered = {} }) {
+  const rows = []
+  rows.push(button(messages.menuSettingsButton, 'a:settings'))
+  return keyboard(rows)
+}
+
+/**
+ * The settings overview and the buttons into its submenus.
+ *
+ * @param options.facts - collected values for the bound chat.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @param options.offered - which optional buttons to draw.
+ * @returns `{ text, markup }`.
+ */
+export function renderSettings ({ facts, menuId, messages, offered = {} }) {
+  const lines = [messages.settingsTitle, '', ...renderStatusFacts({ facts: { ...facts, session: facts?.session }, messages })]
+  lines.push('', messages.settingsHint)
+  if (typeof messages.settingsContextNote === 'string' && offered.context === true) {
+    lines.push('', messages.settingsContextNote)
+  }
+  const rows = []
+  if (offered.context === true) {
+    rows.push(button(messages.settingsContextButton, `s:${menuId}:c`))
+  }
+  if (offered.agentPreset === true) {
+    rows.push(button(messages.settingsModeButton, `s:${menuId}:r`))
+  }
+  if (offered.team === true) {
+    const on = facts?.teamEnabled === true
+    rows.push([
+      button(`${messages.teamOff}${on ? '' : ' ✓'}`, `t:${menuId}:0`),
+      button(`${messages.teamOn}${on ? ' ✓' : ''}`, `t:${menuId}:1`),
+    ])
+  }
+  rows.push(button(messages.settingsModelButton, `a:model`))
+  if (offered.access === true) {
+    rows.push(button(messages.settingsAccessButton, `s:${menuId}:a`))
+  }
+  return { text: lines.join('\n'), markup: rows.length === 0 ? undefined : keyboard(rows) }
+}
+
+/**
+ * Context window sizes offered for the current model.
+ *
+ * @param options.tiers - catalog tiers in display order.
+ * @param options.selected - selected tier id, when known.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup, tiers }`.
+ */
+export function renderContextTiersMenu ({ tiers, selected, menuId, messages }) {
+  const list = Array.isArray(tiers) ? tiers : []
+  const lines = [messages.contextTiersTitle, '', messages.settingsContextNote, '']
+  const rows = []
+  list.forEach((tier, index) => {
+    if (tier === null || typeof tier !== 'object') return
+    const id = typeof tier.id === 'string' ? tier.id : ''
+    if (id === '') return
+    const label = typeof tier.label === 'string' && tier.label !== ''
+      ? tier.label
+      : (typeof tier.name === 'string' && tier.name !== '' ? tier.name : id)
+    const isCurrent = selected === id
+    lines.push(`${String(index + 1)}. ${label}${isCurrent ? ` · ${messages.current}` : ''}`)
+    rows.push(button(`${label}${isCurrent ? ' ✓' : ''}`, `k:${menuId}:${String(index)}`))
+  })
+  lines.push('', messages.contextTiersHint)
+  return { text: lines.join('\n'), markup: keyboard(rows), tiers: list }
+}
+
+/**
+ * Agent mode presets offered for the bound chat.
+ *
+ * @param options.presets - catalog entries in catalog order.
+ * @param options.current - current preset id, when known.
+ * @param options.menuId - id of the menu being rendered.
+ * @param options.messages - the sender's table.
+ * @returns `{ text, markup, presets }`.
+ */
+export function renderAgentPresetsMenu ({ presets, current, menuId, messages }) {
+  const list = Array.isArray(presets) ? presets : []
+  const lines = [messages.agentPresetsTitle, '']
+  const rows = []
+  list.forEach((preset, index) => {
+    if (preset === null || typeof preset !== 'object') return
+    const id = typeof preset.id === 'string' ? preset.id : ''
+    if (id === '') return
+    const label = typeof preset.name === 'string' && preset.name !== ''
+      ? preset.name
+      : agentPresetDisplayName(id, messages)
+    const isCurrent = current === id
+    lines.push(`${String(index + 1)}. ${label}${isCurrent ? ` · ${messages.current}` : ''}`)
+    rows.push(button(`${label}${isCurrent ? ' ✓' : ''}`, `e:${menuId}:${String(index)}`))
+  })
+  lines.push('', messages.agentPresetsHint)
+  return { text: lines.join('\n'), markup: keyboard(rows), presets: list }
+}
+
+/**
  * What `/status` prints.
  *
  * @param options.session - the bound Session summary, when there is one.
  * @param options.state - `SessionState` from the controller, when it answered.
  * @param options.model - the selection in effect, when known.
  * @param options.workspace - the Session directory, already shortened for display.
+ * @param options.facts - optional extra facts for the extended block.
  * @param options.messages - the sender's table.
- * @returns one message text.
+ * @returns one message text, or `{ text, markup }` when a keyboard is requested.
  */
-export function renderStatus ({ session, state, model, workspace, messages }) {
+export function renderStatus ({ session, state, model, workspace, facts, messages, keyboard: withKeyboard = false, menuId, offered }) {
   if (session === undefined) return messages.startNoChats
-  const directory = typeof workspace === 'string' && workspace !== '' ? workspace : messages.headerUnknown
-  const lines = [
-    `${messages.statusChat}: ${shortTitle(session.title, messages)}`,
-    `${messages.headerWorkspace}: ${directory}`,
-    `${messages.statusModel}: ${model === undefined ? messages.statusDefaultModel : model.model}`,
-  ]
+  const mergedFacts = facts ?? {
+    session,
+    workspace,
+    model,
+  }
+  const lines = renderStatusFacts({ facts: mergedFacts, messages })
   if (state === undefined) {
     lines.push(messages.statusIdle)
   } else {
     lines.push(state.running === true ? messages.statusRunning : messages.statusIdle)
-    // `queue` is the messages waiting for the turn to end; `pendingInput` counts
-    // the forwarded requests (approvals, questions) and would name a different
-    // number here.
     const queued = Array.isArray(state.queue) ? state.queue.length : 0
     if (queued > 0) lines.push(`${messages.statusQueued}: ${String(queued)}`)
   }
-  return lines.join('\n')
+  const text = lines.join('\n')
+  if (withKeyboard !== true) return text
+  return {
+    text,
+    markup: renderSettingsKeyboard({ menuId, messages, offered }),
+  }
 }
 
 /**

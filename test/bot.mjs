@@ -14,7 +14,9 @@ import { homedir } from 'node:os'
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
 import {
   MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
-  renderAccessMenu, renderFastMenu, renderStatus, renderWorkspaceList, workspaceButtonLabel, workspaceLabel,
+  renderAccessMenu, renderFastMenu, renderStatus, renderSettings, renderContextTiersMenu,
+  renderAgentPresetsMenu, agentPresetDisplayName, formatTokenCount,
+  renderWorkspaceList, workspaceButtonLabel, workspaceLabel,
   workspaceStatus,
 } from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
@@ -119,10 +121,29 @@ function makeWorld (options = {}) {
     async create (request = {}) {
       controller.createCalls.push(request)
       if (controller.createError !== undefined) throw controller.createError
+      if (options.agentPresetReturn !== undefined) {
+        return await Promise.resolve(options.agentPresetReturn(request))
+      }
+      if (typeof request.sessionId === 'string' && request.sessionId !== '') {
+        const kept = controller.sessions.find((entry) => entry.sessionId === request.sessionId)
+        if (kept !== undefined) {
+          if (typeof request.agentPreset === 'string') kept.agentPreset = request.agentPreset
+          if (typeof request.workspaceId === 'string') kept.workspaceId = request.workspaceId
+          return { sessionId: request.sessionId }
+        }
+      }
       const sessionId = `new-${String(controller.sessions.length)}`
       // A created Session starts blank, and the Host reports it as such: it has
       // no history and no title until the first prompt.
-      controller.sessions.push({ sessionId, origin: 'main', blank: true, projections: { values: { title: '' } } })
+      const session = {
+        sessionId,
+        origin: 'main',
+        blank: true,
+        projections: { values: { title: '' } },
+        ...request.workspaceId !== undefined ? { workspaceId: request.workspaceId } : {},
+        ...request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {},
+      }
+      controller.sessions.push(session)
       return { sessionId }
     },
     // The public SessionController method opens with `signal.throwIfAborted()`,
@@ -152,7 +173,10 @@ function makeWorld (options = {}) {
         }],
       }
     },
-    async state () { return controller.runState },
+    async state () {
+      if (controller.stateError !== undefined) throw controller.stateError
+      return controller.runState
+    },
     // A scenario supplies the projection values its header reads — the workspace,
     // the context window — and the rest stay as a live Host would report them.
     async projections () {
@@ -416,7 +440,7 @@ scenario('the command menu carries descriptions, not separators', async () => {
   // The menu is ordered by use, and `/start` is left out on purpose: it only
   // prints the same help text `/help` does, so an entry for it is one tap of noise.
   const names = commandPayload(botMessages('en')).map((entry) => entry.command)
-  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
+  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'help'])
   assert.deepEqual(commandPayload(botMessages('ru')).map((entry) => entry.command), names,
     'both languages publish the same order')
   assert.equal(names.includes('start'), false, '/start is not published')
@@ -1229,9 +1253,17 @@ function fastProviderWorld (options = {}) {
       revision,
       value: {
         liveCatalog: [
-          { id: 'deepseek-flash', hasFast: true },
+          {
+            id: 'deepseek-flash',
+            hasFast: true,
+            contextTiers: [
+              { id: '200k', tokens: 200000, label: '200k' },
+              { id: '1m', tokens: 1000000, label: '1M' },
+            ],
+          },
           { id: 'deepseek-pro', hasFast: false },
         ],
+        context: '200k',
         modelOptions: valueModelOptions(),
         apiKey: 'must-not-appear-in-replies',
       },
@@ -2490,7 +2522,7 @@ scenario('the command menu omits /restart until a restart can run, and an unchan
   const withRestart = present.api.filter((call) => call.method === 'setMyCommands')
   assert.equal(withRestart.length, 2)
   assert.deepEqual(withRestart[0].params.commands.map((entry) => entry.command),
-    ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
+    ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'restart', 'help'])
   assert.equal(withRestart[0].params.commands.find((entry) => entry.command === 'restart').description,
     'restart DSH; running turns will be interrupted')
   assert.equal(withRestart[1].params.language_code, 'ru')
@@ -2514,9 +2546,9 @@ scenario('the command menu omits /restart until a restart can run, and an unchan
 })
 
 scenario('commandPayload keeps the everyday menu unless a restart is offered', async () => {
-  assert.deepEqual(botCommands(), ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'help'])
+  assert.deepEqual(botCommands(), ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'help'])
   assert.deepEqual(botCommands({ restart: true }),
-    ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'restart', 'help'])
+    ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'restart', 'help'])
   for (const locale of ['en', 'ru']) {
     const commands = commandPayload(botMessages(locale, { restart: true }), { restart: true })
     const restart = commands.find((entry) => entry.command === 'restart')
@@ -2984,7 +3016,7 @@ scenario('the command menu lists /access only while permissionPresets is compose
   present.bot.start()
   await flush()
   const names = present.api.filter((call) => call.method === 'setMyCommands')[0].params.commands.map((e) => e.command)
-  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'chats', 'archive', 'access', 'help'])
+  assert.deepEqual(names, ['new', 'workspace', 'stop', 'model', 'status', 'settings', 'chats', 'archive', 'access', 'help'])
   assert.match(botMessages('en', { access: true }).help, /\/access — permission mode/)
 })
 
@@ -3648,6 +3680,153 @@ scenario('/status shows the working directory in English and Russian', async () 
   ru.message.from.language_code = 'ru'
   await world.bot.handle(readUpdate(ru))
   assert.match(sentTexts(world.api).at(-1), /Рабочая область: ~\/dsh-reboot/)
+})
+
+function settingsContextWorld (options = {}) {
+  agentTeams.calls = []
+  return fastProviderWorld({
+    ...options,
+    projectionValues: {
+      agentPreset: { currentValue: 'standard' },
+      agentTeam: { enabled: false },
+      ...(options.projectionValues ?? {}),
+    },
+    services: {
+      agentPresets: {
+        catalog: () => ({
+          presets: [
+            { id: 'standard', name: 'Standard' },
+            { id: 'cordis', name: 'Cordis' },
+          ],
+        }),
+      },
+      agentTeams: {
+        setEnabled: (request) => {
+          agentTeams.calls.push(request)
+        },
+      },
+      resolveAgent: {
+        resolveAgent: ({ sessionId }) => `agent:${sessionId}`,
+      },
+      ...(options.services ?? {}),
+    },
+  })
+}
+
+const agentTeams = { calls: [] }
+
+scenario('status idle wording is explicit in English and Russian', () => {
+  assert.equal(botMessages('en').statusIdle, 'Waiting for a message.')
+  assert.equal(botMessages('ru').statusIdle, 'Ожидает сообщения.')
+})
+
+scenario('formatTokenCount shortens large windows', () => {
+  assert.equal(formatTokenCount(200_000), '200k')
+  assert.equal(formatTokenCount(1_000_000), '1M')
+})
+
+scenario('agentPresetDisplayName maps known presets', () => {
+  const en = botMessages('en')
+  assert.equal(agentPresetDisplayName('standard', en), 'Standard')
+  assert.equal(agentPresetDisplayName('cordis', en), 'Cordis')
+  assert.equal(agentPresetDisplayName('custom-id', en), 'custom-id')
+})
+
+scenario('extended /status names only the model id and offers chat settings', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/status')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Model: deepseek-flash/)
+  assert.doesNotMatch(text, /DeepSeek/)
+  assert.match(text, /Waiting for a message\./)
+  assert.match(text, /Context window: 256k/)
+  const keys = lastKeyboard(world.api)?.flat().map((row) => row.callback_data) ?? []
+  assert.ok(keys.includes('a:settings'))
+})
+
+scenario('/settings mirrors facts and opens context tiers', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const text = sentTexts(world.api).at(-1)
+  assert.match(text, /Chat settings/)
+  assert.match(text, /global for this model/)
+  const contextButton = lastKeyboard(world.api).flat().find((row) => String(row.text).includes('Context'))
+  assert.match(contextButton.callback_data, /^s:/)
+  await world.bot.handle(readUpdate(press('42', '42', contextButton.callback_data)))
+  assert.match(sentTexts(world.api).at(-1), /Context window/)
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('k:'))
+  assert.ok(tier !== undefined)
+})
+
+scenario('a context tier write updates modelOptions and clears the cached window', async () => {
+  const { world, mutateCalls } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const contextButton = lastKeyboard(world.api).flat().find((row) => String(row.text).includes('Context'))
+  await world.bot.handle(readUpdate(press('42', '42', contextButton.callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  assert.equal(mutateCalls.length, 1)
+  assert.deepEqual(mutateCalls[0].ops[0].value['deepseek-flash']?.context, '1m')
+  assert.match(sentTexts(world.api).at(-1), /Context window set/)
+})
+
+scenario('agent preset apply reuses a blank session and keeps workspace', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => {
+      assert.equal(request.agentPreset, 'cordis')
+      assert.equal(request.sessionId, 'new-1')
+      return { sessionId: request.sessionId ?? 'new-1' }
+    },
+  })
+  world.controller.sessions = [{
+    sessionId: 'new-1',
+    origin: 'main',
+    blank: true,
+    workspaceId: 'ws-demo',
+    projections: { values: { title: '' } },
+  }]
+  world.records.set(CHAT_RECORD, {
+    kind: 'grant',
+    payload: { version: 1, chats: { 42: 'new-1' }, locales: {}, workspaces: {} },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const settingsKeys = lastKeyboard(world.api)?.flat() ?? []
+  assert.ok(settingsKeys.length > 0, 'settings menu has buttons')
+  const modeButton = settingsKeys.find((row) => String(row.callback_data).match(/^s:[^:]+:r$/))
+  assert.ok(modeButton !== undefined, 'agent mode shortcut is offered')
+  await world.bot.handle(readUpdate(press('42', '42', modeButton.callback_data)))
+  const preset = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('e:'))
+  await world.bot.handle(readUpdate(press('42', '42', preset.callback_data)))
+  assert.equal(world.controller.createCalls.length, 1)
+  assert.equal(world.controller.createCalls[0].workspaceId, 'ws-demo')
+})
+
+scenario('teamwork toggles through resolveAgent without a confirmation step', async () => {
+  agentTeams.calls = []
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const on = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^t:.*:1$/))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.equal(agentTeams.calls.length, 1)
+  const sessionId = world.controller.createCalls.at(-1)?.sessionId
+    ?? world.controller.sessions.at(-1)?.sessionId
+  assert.deepEqual(agentTeams.calls[0], { agentId: `agent:${sessionId}`, enabled: true })
+  assert.match(sentTexts(world.api).at(-1), /Teamwork on/)
 })
 
 scenario('renderStatus names an unknown workspace honestly', () => {

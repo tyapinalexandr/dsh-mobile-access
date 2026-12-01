@@ -51,6 +51,13 @@ import {
   renderQuestion,
   renderRestartConfirm,
   renderStatus,
+  renderStatusFacts,
+  renderSettings,
+  renderContextTiersMenu,
+  renderAgentPresetsMenu,
+  renderSettingsKeyboard,
+  agentPresetDisplayName,
+  formatTokenCount,
   shortPath,
   shortTitle,
   turnEndNote,
@@ -223,6 +230,8 @@ export class TelegramBot {
     // window of a model does not change while the Host runs, and the request is
     // the expensive part of the fallback that reads it.
     this.headerWindows = new Map()
+    /** Chats with an in-flight settings write, keyed by `${chatId}:${kind}`. */
+    this.settingsBusy = new Set()
   }
 
   /**
@@ -512,6 +521,7 @@ export class TelegramBot {
       case 'model': return this.showModels(chatId, messages)
       case 'access': return this.showAccess(chatId, messages)
       case 'status': return this.showStatus(chatId, messages)
+      case 'settings': return this.showSettings(chatId, messages)
       case 'stop': return this.stopTurn(chatId, messages)
       case 'restart': return this.askRestart(chatId, messages)
       default: return this.greeting(chatId, messages)
@@ -1120,16 +1130,35 @@ export class TelegramBot {
     } catch {
       state = undefined
     }
-    const model = await this.currentModel(chatId)
-    const values = await this.projectionValues(sessionId)
-    const workspace = shortPath(workspaceOf(values) ?? this.defaultWorkspace(), homedir())
-    await this.say(chatId, renderStatus({
+    const facts = await this.collectFacts(chatId, messages)
+    const offered = this.settingsOffered()
+    const menuId = this.menus.put(chatId, { kind: 'settings', offered })
+    const view = renderStatus({
       session,
       state,
-      model,
-      workspace: workspace === '' ? undefined : workspace,
+      model: facts?.model,
+      workspace: facts?.workspace,
+      facts,
       messages,
-    }))
+      keyboard: true,
+      menuId,
+      offered,
+    })
+    await this.say(chatId, view.text, view.markup)
+  }
+
+  /** Show the chat settings overview and shortcuts into its submenus. */
+  async showSettings (chatId, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) {
+      await this.say(chatId, messages.startNoChats)
+      return
+    }
+    const facts = await this.collectFacts(chatId, messages)
+    const offered = this.settingsOffered()
+    const menuId = this.menus.put(chatId, { kind: 'settings', offered })
+    const view = renderSettings({ facts, menuId, messages, offered })
+    await this.say(chatId, view.text, view.markup)
   }
 
   /** Cancel the running turn of the bound Session. */
@@ -1399,6 +1428,22 @@ export class TelegramBot {
       await this.pickFast(update.callbackId, update, id, rest[0], messages)
       return
     }
+    if (kind === 's') {
+      await this.pickSettingsAction(update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'k') {
+      await this.pickContextTier(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    if (kind === 'e') {
+      await this.pickAgentPreset(update.callbackId, update, id, rest[0], messages)
+      return
+    }
+    if (kind === 't') {
+      await this.pickTeamToggle(update.callbackId, update, id, rest[0], messages)
+      return
+    }
     if (kind === 'x') {
       await this.onRestartChoice(update, id, rest[0], messages)
       return
@@ -1501,6 +1546,164 @@ export class TelegramBot {
     if (currentValue === undefined) return messages.headerUnknown
     if (currentValue === 'custom') return messages.accessCustom
     return presetLabel(currentValue, undefined, messages)
+  }
+
+  /**
+   * Which optional settings rows exist on this Host.
+   *
+   * @returns flags for context tiers, agent presets, teamwork and access.
+   */
+  settingsOffered () {
+    return {
+      context: this.contextTiersOffered(),
+      agentPreset: this.agentPresetsOffered(),
+      team: this.agentTeamsOffered(),
+      access: this.accessOffered(),
+    }
+  }
+
+  /**
+   * Whether the provider live catalog exposes context tiers for at least one model.
+   *
+   * @returns true when settings and the LLM directory are readable.
+   */
+  contextTiersOffered () {
+    const pack = this.readProviderConfig()
+    if (pack === undefined) return false
+    const catalog = Array.isArray(pack.config?.liveCatalog) ? pack.config.liveCatalog : []
+    return catalog.some((row) => Array.isArray(row?.contextTiers) && row.contextTiers.length > 0)
+  }
+
+  /**
+   * Whether `agentPresets` exposes a catalog the bot can list.
+   *
+   * @returns true when `catalog` exists.
+   */
+  agentPresetsOffered () {
+    const service = this.lookup('agentPresets')
+    return service !== undefined && typeof service.catalog === 'function'
+  }
+
+  /**
+   * Whether teamwork can be toggled for the bound agent.
+   *
+   * @returns true when `setEnabled` exists.
+   */
+  agentTeamsOffered () {
+    const service = this.lookup('agentTeams')
+    return service !== undefined && typeof service.setEnabled === 'function'
+  }
+
+  /**
+   * Facts for `/status` and `/settings`, read from projections and services.
+   *
+   * @param chatId - Telegram chat.
+   * @param messages - the sender's table.
+   * @returns a facts object for {@link renderStatusFacts}.
+   */
+  async collectFacts (chatId, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return undefined
+    let session
+    try {
+      const answer = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
+      const item = (answer.items ?? []).find((candidate) => candidate.sessionId === sessionId)
+      session = item === undefined ? { sessionId, title: '' } : { sessionId, title: titleOf(item) }
+    } catch {
+      session = { sessionId, title: '' }
+    }
+    const values = await this.projectionValues(sessionId)
+    const model = await this.currentModel(chatId)
+    const workspace = shortPath(workspaceOf(values) ?? this.defaultWorkspace(), homedir())
+    const known = await this.describeModel(model)
+    const contextTier = this.contextTierOf(model)
+    let contextTierLabel = messages.headerUnknown
+    if (contextTier?.selected !== undefined) {
+      contextTierLabel = tierTokens(contextTier.tiers, contextTier.selected)
+        ?? contextTier.selected
+    }
+    const contextWindow = await this.contextWindowOf(model, values)
+    if (contextTierLabel === messages.headerUnknown && isTokenCount(contextWindow)) {
+      contextTierLabel = formatTokenCount(contextWindow)
+    }
+    const facts = {
+      session,
+      workspace: workspace === '' ? undefined : workspace,
+      model,
+      contextTierLabel,
+      reasoning: reasoningOf(known?.reasoning, model),
+      fast: this.fastOf(model),
+    }
+    if (this.accessOffered()) {
+      facts.access = await this.accessModeLine(sessionId, messages)
+    }
+    const preset = values?.agentPreset?.currentValue
+    if (typeof preset === 'string' && preset !== '') {
+      facts.agentPreset = agentPresetDisplayName(preset, messages)
+    }
+    const team = values?.agentTeam?.enabled
+    if (typeof team === 'boolean') {
+      facts.agentTeam = team
+      facts.teamEnabled = team
+    }
+    return facts
+  }
+
+  /**
+   * The context tier in effect for one selection.
+   *
+   * @param selection - `{ provider, model }`.
+   * @returns `{ offered, selected?, tiers? }`, or undefined when unreadable.
+   */
+  contextTierOf (selection) {
+    if (selection === undefined) return undefined
+    try {
+      const pack = this.readProviderConfig(selection.provider)
+      if (pack === undefined) return undefined
+      const catalog = Array.isArray(pack.config?.liveCatalog) ? pack.config.liveCatalog : undefined
+      if (catalog === undefined) return undefined
+      const row = catalog.find((candidate) => candidate?.id === selection.model)
+      const tiers = Array.isArray(row?.contextTiers) ? row.contextTiers : []
+      if (tiers.length === 0) return { offered: false }
+      const baseRoot = pack.baseRoot
+      const userRoot = pack.userRoot
+      const userOptions = userRoot !== null && typeof userRoot === 'object' ? userRoot.modelOptions : undefined
+      const baseOptions = baseRoot !== null && typeof baseRoot === 'object' ? baseRoot.modelOptions : undefined
+      const merged = mergedModelLayer(userOptions, baseOptions, selection.model)
+      const saved = typeof merged?.context === 'string' && merged.context !== '' ? merged.context : undefined
+      const fallback = readContextFallback(pack.config)
+      const selected = saved ?? fallback
+      return { offered: true, selected, tiers }
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Read one provider's settings layer for menus and writes.
+   *
+   * @param provider - provider id; defaults to the first configurable row.
+   * @returns config roots and the directory entry, or undefined.
+   */
+  readProviderConfig (provider) {
+    const llm = this.lookup('llm')
+    const settings = this.lookup('settings')
+    if (llm === undefined || settings === undefined
+      || typeof llm.listConfigurableProviders !== 'function'
+      || typeof settings.describe !== 'function') return undefined
+    const directory = llm.listConfigurableProviders()
+    if (!Array.isArray(directory)) return undefined
+    const entry = provider === undefined
+      ? directory[0]
+      : directory.find((candidate) => candidate?.provider === provider)
+    if (entry === undefined) return undefined
+    const rows = settings.describe({ redactSecrets: true })
+    const row = (Array.isArray(rows) ? rows : []).find((candidate) => candidate?.ns === entry.settingsNs)
+    const config = pathOf(row?.value, entry.settingsPath)
+    if (config === null || typeof config !== 'object') return undefined
+    const userRoot = pathOf(row?.user, entry.settingsPath)
+    const baseRoot = pathOf(row?.base, entry.settingsPath)
+    return { entry, row, config, userRoot, baseRoot }
   }
 
   /**
@@ -1863,6 +2066,7 @@ export class TelegramBot {
     if (action === 'status') return this.showStatus(chatId, messages)
     if (action === 'stop') return this.stopTurn(chatId, messages)
     if (action === 'access') return this.showAccess(chatId, messages)
+    if (action === 'settings') return this.showSettings(chatId, messages)
     await this.say(chatId, messages.menuStale)
   }
 
@@ -2001,6 +2205,336 @@ export class TelegramBot {
     })
   }
 
+  /**
+   * One settings-menu shortcut: context tiers, model, access or agent presets.
+   *
+   * @param update - callback update.
+   * @param menuId - menu id from the payload.
+   * @param action - `c`, `m`, `a` or `r`.
+   * @param messages - the sender's table.
+   */
+  async pickSettingsAction (update, menuId, action, messages) {
+    const menu = this.menus.get(menuId, update.chatId)
+    if (menu?.kind !== 'settings') {
+      await this.answerCall(update.callbackId, messages.menuStale)
+      return
+    }
+    await this.answerCall(update.callbackId, undefined)
+    if (action === 'a') {
+      await this.showAccess(update.chatId, messages)
+      return
+    }
+    if (action === 'm') {
+      await this.showModels(update.chatId, messages)
+      return
+    }
+    if (action === 'r') {
+      await this.sendAgentPresets(update.chatId, messages)
+      return
+    }
+    if (action === 'c') {
+      await this.sendContextTiers(update.chatId, messages)
+      return
+    }
+    await this.say(update.chatId, messages.menuStale)
+  }
+
+  /** Open the context tier list for the bound Session's model. */
+  async sendContextTiers (chatId, messages, options = {}) {
+    const model = await this.currentModel(chatId)
+    const tier = this.contextTierOf(model)
+    if (tier?.offered !== true) {
+      await this.say(chatId, messages.contextTierFailed)
+      return
+    }
+    const menuId = this.menus.put(chatId, {
+      kind: 'context-tiers',
+      selection: model,
+      tiers: tier.tiers,
+    })
+    const view = renderContextTiersMenu({
+      tiers: tier.tiers,
+      selected: tier.selected,
+      menuId,
+      messages,
+    })
+    await this.deliver(chatId, view.text, view.markup, options.edit)
+  }
+
+  /** Open the agent preset list for the bound Session. */
+  async sendAgentPresets (chatId, messages, options = {}) {
+    const service = this.lookup('agentPresets')
+    if (service === undefined || typeof service.catalog !== 'function') return
+    let catalog
+    try {
+      catalog = service.catalog()
+    } catch (cause) {
+      await this.say(chatId, `${messages.agentPresetFailed}: ${firstLine(cause)}`)
+      return
+    }
+    const presets = Array.isArray(catalog?.presets) ? catalog.presets : catalog?.options
+    if (!Array.isArray(presets) || presets.length === 0) {
+      await this.say(chatId, messages.agentPresetFailed)
+      return
+    }
+    const sessionId = this.bindings.get(chatId)
+    const values = sessionId === undefined ? undefined : await this.projectionValues(sessionId)
+    const current = typeof values?.agentPreset?.currentValue === 'string' ? values.agentPreset.currentValue : undefined
+    const menuId = this.menus.put(chatId, { kind: 'agent-presets', presets })
+    const view = renderAgentPresetsMenu({ presets, current, menuId, messages })
+    await this.deliver(chatId, view.text, view.markup, options.edit)
+  }
+
+  /** Write one context tier for the model in the context-tier menu. */
+  async pickContextTier (callbackId, update, menuId, index, messages) {
+    const busyKey = `${update.chatId}:k`
+    if (this.settingsBusy.has(busyKey)) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const menu = this.menus.get(menuId, update.chatId)
+    const tier = menu?.kind === 'context-tiers' ? menu.tiers[Number(index)] : undefined
+    const selection = menu?.kind === 'context-tiers' ? menu.selection : undefined
+    if (tier === undefined || selection === undefined || typeof tier.id !== 'string') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    this.settingsBusy.add(busyKey)
+    try {
+      const outcome = await this.setContextTier(selection, tier.id, messages)
+      await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
+      if (!outcome.ok) return
+      await this.replace(update, `${messages.contextTierSet}: ${tierTokens(menu.tiers, tier.id) ?? tier.id}`)
+    } finally {
+      this.settingsBusy.delete(busyKey)
+    }
+  }
+
+  /** Apply one agent preset to the bound chat. */
+  async pickAgentPreset (callbackId, update, menuId, index, messages) {
+    const busyKey = `${update.chatId}:e`
+    if (this.settingsBusy.has(busyKey)) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const menu = this.menus.get(menuId, update.chatId)
+    const preset = menu?.kind === 'agent-presets' ? menu.presets[Number(index)] : undefined
+    if (preset === undefined || typeof preset.id !== 'string') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    if (this.agentPresetsOffered() !== true) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    this.settingsBusy.add(busyKey)
+    try {
+      const outcome = await this.applyAgentPreset(update.chatId, preset.id, messages)
+      await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
+      if (!outcome.ok) return
+      const label = typeof preset.name === 'string' && preset.name !== ''
+        ? preset.name
+        : agentPresetDisplayName(preset.id, messages)
+      await this.replace(update, `${messages.agentPresetSet}: ${label}`)
+    } finally {
+      this.settingsBusy.delete(busyKey)
+    }
+  }
+
+  /** Toggle teamwork for the agent behind the bound Session. */
+  async pickTeamToggle (callbackId, update, menuId, index, messages) {
+    if (index !== '0' && index !== '1') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const busyKey = `${update.chatId}:t`
+    if (this.settingsBusy.has(busyKey)) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const menu = this.menus.get(menuId, update.chatId)
+    if (menu?.kind !== 'settings') {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
+    const wanted = index === '1'
+    this.settingsBusy.add(busyKey)
+    try {
+      const outcome = await this.setTeamEnabled(update.chatId, wanted, messages)
+      await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
+      if (!outcome.ok) return
+      const label = wanted === true ? messages.teamSetOn : messages.teamSetOff
+      await this.replace(update, label)
+    } finally {
+      this.settingsBusy.delete(busyKey)
+    }
+  }
+
+  /**
+   * Write a context tier through provider `modelOptions.context`.
+   *
+   * @param selection - `{ provider, model }`.
+   * @param tier - tier id to select.
+   * @param messages - the sender's table.
+   * @returns `{ ok, text? }`.
+   */
+  async setContextTier (selection, tier, messages) {
+    const settings = this.lookup('settings')
+    const llm = this.lookup('llm')
+    if (settings === undefined || llm === undefined
+      || typeof settings.describe !== 'function' || typeof settings.mutate !== 'function'
+      || typeof llm.listConfigurableProviders !== 'function') {
+      return { ok: false, text: messages.contextTierFailed }
+    }
+    const entry = llm.listConfigurableProviders().find((candidate) => candidate?.provider === selection.provider)
+    if (entry === undefined) return { ok: false, text: messages.contextTierFailed }
+    const wanted = typeof tier === 'string' && tier !== '' ? tier : null
+    const writeOnce = async () => {
+      const rows = settings.describe({ redactSecrets: true })
+      const row = (Array.isArray(rows) ? rows : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      if (row === undefined) throw new Error('provider settings are unreadable')
+      const userRoot = pathOf(row?.user, entry.settingsPath)
+      const baseRoot = pathOf(row?.base, entry.settingsPath)
+      const userOptions = userRoot !== null && typeof userRoot === 'object' ? userRoot.modelOptions : undefined
+      const baseOptions = baseRoot !== null && typeof baseRoot === 'object' ? baseRoot.modelOptions : undefined
+      const sparse = sparseModelOptionField(
+        userOptions !== null && typeof userOptions === 'object' ? userOptions : {},
+        baseOptions !== null && typeof baseOptions === 'object' ? baseOptions : {},
+        selection.model,
+        'context',
+        wanted,
+      )
+      const modelOptionsPath = [...entry.settingsPath, 'modelOptions']
+      const op = Object.keys(sparse).length === 0
+        ? { op: 'unset', path: modelOptionsPath }
+        : { op: 'set', path: modelOptionsPath, value: sparse }
+      await settings.mutate(entry.settingsNs, [op], row.revision)
+      const after = settings.describe({ redactSecrets: true })
+      const afterRow = (Array.isArray(after) ? after : []).find((candidate) => candidate?.ns === entry.settingsNs)
+      const merged = pathOf(afterRow?.value, entry.settingsPath)
+      const mergedOptions = merged !== null && typeof merged === 'object' ? merged.modelOptions : undefined
+      const entryOpts = mergedOptions !== null && typeof mergedOptions === 'object'
+        ? mergedOptions[selection.model]
+        : undefined
+      const actual = entryOpts !== null && typeof entryOpts === 'object' && typeof entryOpts.context === 'string'
+        ? entryOpts.context
+        : readContextFallback(merged)
+      if (wanted !== null && actual !== wanted) {
+        const label = tierTokens(this.contextTierOf(selection)?.tiers, actual) ?? actual
+        return { ok: false, text: `${messages.contextTierUnchanged}: ${label}` }
+      }
+      const key = `${selection.provider}\u0000${selection.model}`
+      this.headerWindows.delete(key)
+      return { ok: true }
+    }
+    try {
+      return await writeOnce()
+    } catch (cause) {
+      if (!settingsConflict(cause)) {
+        return { ok: false, text: `${messages.contextTierFailed}: ${firstLine(cause)}` }
+      }
+      try {
+        return await writeOnce()
+      } catch (again) {
+        return { ok: false, text: `${messages.contextTierRefused}: ${firstLine(again)}` }
+      }
+    }
+  }
+
+  /**
+   * Start or reuse a Session with one agent preset and bind the chat to it.
+   *
+   * @param chatId - Telegram chat.
+   * @param presetId - catalog preset id.
+   * @param messages - the sender's table.
+   * @returns `{ ok, text? }`.
+   */
+  async applyAgentPreset (chatId, presetId, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return { ok: false, text: messages.startNoChats }
+    const service = this.lookup('agentPresets')
+    if (service === undefined || typeof service.catalog !== 'function') {
+      return { ok: false, text: messages.agentPresetFailed }
+    }
+    let catalog
+    try {
+      catalog = service.catalog()
+    } catch (cause) {
+      return { ok: false, text: `${messages.agentPresetFailed}: ${firstLine(cause)}` }
+    }
+    const presets = Array.isArray(catalog?.presets) ? catalog.presets : catalog?.options
+    if (!Array.isArray(presets) || !presets.some((row) => row?.id === presetId)) {
+      return { ok: false, text: messages.menuStale }
+    }
+    let workspaceId
+    try {
+      const listed = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
+      const item = (listed.items ?? []).find((candidate) => candidate.sessionId === sessionId)
+      if (item?.workspaceId !== undefined && typeof item.workspaceId === 'string') {
+        workspaceId = item.workspaceId
+      }
+    } catch {
+      workspaceId = undefined
+    }
+    let targetSessionId = sessionId
+    let blank = false
+    try {
+      const listed = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
+      const item = (listed.items ?? []).find((candidate) => candidate.sessionId === sessionId)
+      blank = item?.blank === true
+    } catch {
+      blank = false
+    }
+    const createRequest = { agentPreset: presetId }
+    if (workspaceId !== undefined) createRequest.workspaceId = workspaceId
+    if (blank === true) createRequest.sessionId = sessionId
+    try {
+      const created = await this.ctx.sessionController.create(createRequest)
+      targetSessionId = created.sessionId
+      await this.bind(chatId, targetSessionId)
+      return { ok: true }
+    } catch (cause) {
+      return { ok: false, text: `${messages.agentPresetFailed}: ${firstLine(cause)}` }
+    }
+  }
+
+  /**
+   * Turn teamwork on or off for the agent behind one chat.
+   *
+   * @param chatId - Telegram chat.
+   * @param on - desired state.
+   * @param messages - the sender's table.
+   * @returns `{ ok, text? }`.
+   */
+  async setTeamEnabled (chatId, on, messages) {
+    const sessionId = this.bindings.get(chatId)
+    if (sessionId === undefined) return { ok: false, text: messages.startNoChats }
+    const teams = this.lookup('agentTeams')
+    const resolver = this.lookup('resolveAgent')
+    if (teams === undefined || typeof teams.setEnabled !== 'function') {
+      return { ok: false, text: messages.teamFailed }
+    }
+    let agentId
+    try {
+      if (typeof resolver?.resolveAgent === 'function') {
+        agentId = await Promise.resolve(resolver.resolveAgent({ sessionId }))
+      } else if (typeof resolver === 'function') {
+        agentId = await Promise.resolve(resolver({ sessionId }))
+      }
+    } catch (cause) {
+      return { ok: false, text: `${messages.teamFailed}: ${firstLine(cause)}` }
+    }
+    if (typeof agentId !== 'string' || agentId === '') {
+      return { ok: false, text: messages.teamFailed }
+    }
+    try {
+      await Promise.resolve(teams.setEnabled({ agentId, enabled: on === true }))
+      return { ok: true }
+    } catch (cause) {
+      return { ok: false, text: `${messages.teamFailed}: ${firstLine(cause)}` }
+    }
+  }
+
   /** Toggle fast mode for the model chosen in the fast menu. */
   async pickFast (callbackId, update, menuId, index, messages) {
     if (index !== '0' && index !== '1') {
@@ -2090,10 +2624,11 @@ export class TelegramBot {
       const baseRoot = pathOf(row?.base, entry.settingsPath)
       const userOptions = userRoot !== null && typeof userRoot === 'object' ? userRoot.modelOptions : undefined
       const baseOptions = baseRoot !== null && typeof baseRoot === 'object' ? baseRoot.modelOptions : undefined
-      const sparse = sparseModelOptions(
+      const sparse = sparseModelOptionField(
         userOptions !== null && typeof userOptions === 'object' ? userOptions : {},
         baseOptions !== null && typeof baseOptions === 'object' ? baseOptions : {},
         selection.model,
+        'fast',
         wantedOn,
       )
       const modelOptionsPath = [...entry.settingsPath, 'modelOptions']
@@ -3248,23 +3783,94 @@ function modelFastOn (modelOptions, modelId) {
  * @param wantedOn - merged fast state the user chose.
  * @returns the next user-layer sparse map (empty means unset `modelOptions`).
  */
-function sparseModelOptions (userOptions, baseOptions, modelId, wantedOn) {
+/** Merge user over base for one model's sparse options layer. */
+function mergedModelLayer (userOptions, baseOptions, modelId) {
+  const base = baseOptions !== null && typeof baseOptions === 'object' ? baseOptions : {}
+  const user = userOptions !== null && typeof userOptions === 'object' ? userOptions : {}
+  const entry = user[modelId] ?? base[modelId]
+  if (entry === null || typeof entry !== 'object') return undefined
+  return { ...base[modelId], ...user[modelId] }
+}
+
+/**
+ * Build the user-layer `modelOptions` patch for one field on one model.
+ *
+ * @param userOptions - user-layer `modelOptions`.
+ * @param baseOptions - base-layer `modelOptions`.
+ * @param modelId - model being edited.
+ * @param field - `fast` or `context`.
+ * @param wanted - value the merged layer should carry; `null` drops the field.
+ * @returns the next user-layer sparse map (empty means unset `modelOptions`).
+ */
+function sparseModelOptionField (userOptions, baseOptions, modelId, field, wanted) {
   const next = {}
   for (const [id, options] of Object.entries(userOptions)) {
     if (options !== null && typeof options === 'object') next[id] = { ...options }
   }
-  const baseFast = modelFastOn(baseOptions, modelId)
-  if (baseFast === wantedOn) {
+  const mergedBase = mergedModelLayer(undefined, baseOptions, modelId)
+  const baseValue = field === 'fast'
+    ? modelFastOn(baseOptions, modelId)
+    : (typeof mergedBase?.context === 'string' && mergedBase.context !== ''
+      ? mergedBase.context
+      : readContextFallback(null))
+  const equals = field === 'fast'
+    ? baseValue === wanted
+    : (wanted === null
+      ? (mergedModelLayer(userOptions, baseOptions, modelId)?.context === undefined
+        || mergedModelLayer(userOptions, baseOptions, modelId)?.context === baseValue)
+      : baseValue === wanted)
+  if (equals) {
     const prior = next[modelId]
     if (prior === undefined) return next
-    const { fast, ...rest } = prior
-    void fast
+    const { [field]: dropped, ...rest } = prior
+    void dropped
     if (Object.keys(rest).length === 0) delete next[modelId]
     else next[modelId] = rest
     return next
   }
-  next[modelId] = { ...(next[modelId] ?? {}), fast: wantedOn }
+  if (wanted === null) {
+    const prior = next[modelId]
+    if (prior === undefined) return next
+    const { [field]: dropped, ...rest } = prior
+    void dropped
+    if (Object.keys(rest).length === 0) delete next[modelId]
+    else next[modelId] = rest
+    return next
+  }
+  next[modelId] = { ...(next[modelId] ?? {}), [field]: wanted }
   return next
+}
+
+/** Backward-compatible fast toggle helper. */
+function sparseModelOptions (userOptions, baseOptions, modelId, wantedOn) {
+  return sparseModelOptionField(userOptions, baseOptions, modelId, 'fast', wantedOn)
+}
+
+/** Default context tier from config and environment. */
+function readContextFallback (config) {
+  const raw = typeof process.env.DSH_CURSOR_CONTEXT === 'string' && process.env.DSH_CURSOR_CONTEXT !== ''
+    ? process.env.DSH_CURSOR_CONTEXT
+    : (config !== null && typeof config === 'object' && typeof config.context === 'string' ? config.context : 'max')
+  return raw
+}
+
+/**
+ * A human label for one context tier id.
+ *
+ * @param tiers - catalog tiers.
+ * @param id - selected tier id.
+ * @returns a short label such as `200k`, or undefined.
+ */
+function tierTokens (tiers, id) {
+  const list = Array.isArray(tiers) ? tiers : []
+  const row = list.find((candidate) => candidate?.id === id)
+  if (row === undefined) return undefined
+  if (typeof row.label === 'string' && row.label !== '') return row.label
+  if (typeof row.name === 'string' && row.name !== '') return row.name
+  const tokens = row.tokens ?? row.contextWindow
+  if (isTokenCount(tokens)) return formatTokenCount(tokens)
+  if (typeof id === 'string' && id !== '') return id
+  return undefined
 }
 
 /**
