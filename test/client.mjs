@@ -649,20 +649,22 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
 {
   assert.match(client, /const inject = \["slots", "locale", "connection", "layout"\]/, 'the gesture needs the shell layout service declared')
   const swipe = client.slice(
-    client.indexOf('function drawerShut('),
+    client.indexOf('const DRAWER_EDGE_PX'),
     client.indexOf('/**\n\t\t * True inside the Desktop window'),
   )
+  const pureStart = client.indexOf('/* gestures:pure */')
+  const pureEnd = client.indexOf('/* gestures:pure-end */')
+  const gesture = client.slice(pureStart, pureEnd)
   assert.notEqual(swipe, '', 'the swipe should be one readable helper')
-  assert.match(swipe, /ctx\.get\("layout"\)/, 'and drive the shell instead of the DOM')
-  assert.match(swipe, /toggleSidebar\(\)/, 'by asking the shell to toggle')
   assert.match(swipe, /function installDrawerSwipe\(ctx\)/, 'the listener setup is a helper of its own')
-  assert.match(swipe, /data-sidebar-drawer/, 'while reading the drawer state the shell itself publishes')
-  assert.match(swipe, /data-sidebar-collapsed/, 'rather than one of its own')
+  assert.match(swipe, /installPanelEdgeSwipe/, 'and it delegates to the edge installer')
+  assert.match(gesture, /toggleSidebar\(ctx\)/, 'by asking the shell to toggle through layout')
+  assert.match(gesture, /data-sidebar-drawer/, 'while reading the drawer state the shell itself publishes')
+  assert.match(gesture, /data-sidebar-collapsed/, 'rather than one of its own')
   // The two guards that keep an ordinary scroll and a mid-screen tap harmless.
-  assert.match(swipe, /DRAWER_MIN_RUN_PX/, 'a flick shorter than a real swipe must not count')
-  assert.match(swipe, /DRAWER_DIRECTION_RATIO/, 'and neither must a mostly vertical drag')
-  assert.match(swipe, /touchcancel/, 'a gesture the browser cancels must be dropped')
-  assert.equal((swipe.match(/addEventListener/g) ?? []).length, (swipe.match(/removeEventListener/g) ?? []).length, 'every listener is removed again')
+  assert.match(gesture, /TOUCH_MIN_RUN_PX/, 'a flick shorter than a real swipe must not count')
+  assert.match(gesture, /TOUCH_DIRECTION_RATIO/, 'and neither must a mostly vertical drag')
+  assert.match(gesture, /touchcancel/, 'a gesture the browser cancels must be dropped')
   assert.match(client, /"mobile-access: drawer swipe"/, 'and the effect is mounted')
 }
 

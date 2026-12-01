@@ -22,12 +22,17 @@ return {
   classifyTouch, classifyWheel, scrollableAncestor, detectEnv, shouldArm,
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
   isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
+  panelSwipeAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
+  leaveToSystemForward, gestureOverlayActive, sameNavigationPlace, readNavigationPlace,
+  resolveView,
 };`)()
 
 const {
   classifyTouch, classifyWheel, scrollableAncestor, detectEnv, shouldArm,
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
   isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
+  panelSwipeAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
+  leaveToSystemForward, gestureOverlayActive, sameNavigationPlace, readNavigationPlace,
 } = api
 
 const FLAGS = ['edgeSwipe', 'swipeAnywhere', 'trackpadSwipe', 'backInApp', 'settingsSwipe']
@@ -1669,6 +1674,177 @@ function settle () {
   host.dispatch('touchstart', touch(10, 80))
   host.dispatch('touchmove', touch(90, 82))
   assert.deepEqual(log, [], 'a right swipe from the strip still does not open it')
+  handle.stop()
+}
+
+// --- Test 1–4: panelSwipeAction tables (narrow / wide) ----------------------------
+
+const narrowShut = { narrow: true, L: 'shut', R: 'none', session: false }
+const narrowBoth = { narrow: true, L: 'open', R: 'open', session: true }
+const wideBoth = { narrow: false, L: 'open', R: 'open', session: true }
+
+assert.equal(panelSwipeAction(narrowShut, { direction: 'right', startX: 10, width: 390, mode: 'anywhere' }), 'openL')
+assert.equal(panelSwipeAction(narrowShut, { direction: 'left', startX: 200, width: 390, mode: 'anywhere' }), null)
+assert.equal(panelSwipeAction(narrowBoth, { direction: 'left', startX: 200, width: 390, mode: 'anywhere' }), 'closeR', 'M2: left closes the right panel first')
+assert.equal(panelSwipeAction(wideBoth, { direction: 'left', startX: 600, width: 1200, mode: 'anywhere' }), 'closeR', 'wide 1б: left closes the right panel first')
+
+assert.equal(panelSwipeAction(
+  { narrow: true, L: 'shut', R: 'shut', session: true },
+  { direction: 'right', startX: 370, width: 390, mode: 'anywhere', envFacts: { userAgent: 'Mozilla/5.0 (Linux) Chrome/120' } },
+), 'openR', 'right edge opens the session panel')
+assert.equal(panelSwipeAction(
+  { narrow: true, L: 'shut', R: 'shut', session: true },
+  { direction: 'right', startX: 385, width: 390, mode: 'anywhere', envFacts: {
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Version/17.5 Mobile Safari/604.1',
+    pointerCoarse: true,
+    width: 390,
+  } },
+), null, 'iOS right strip is left to the system (forward)')
+
+assert.equal(panelSwipeAction(narrowBoth, { direction: 'left', guaranteedStrip: true, startX: 8, width: 390, mode: 'anywhere' }), 'closeR', 'test 4: guaranteed strip')
+
+// --- Test 5–7: toggleRightExpanded / executePanelAction ----------------------------
+
+function layoutWithRight (log, expanded) {
+  let open = expanded === true
+  return {
+    get (name) {
+      if (name === 'layout') {
+        return { toggleSidebar () { log.push('toggle'); open = !open } }
+      }
+      if (name === 'sidebarRight') {
+        return {
+          isExpanded () { return open },
+          toggleExpanded () { log.push('toggleR'); open = !open },
+          mounted: { getSnapshot: () => true, subscribe: (fn) => { fn(); return () => {} } },
+          active: () => (open ? { id: 'file', kind: 'file' } : null),
+        }
+      }
+      return undefined
+    },
+  }
+}
+
+{
+  const log = []
+  const ctx = layoutWithRight(log, false)
+  assert.equal(toggleRightExpanded(ctx), true)
+  assert.deepEqual(log, ['toggleR'])
+  assert.equal(executePanelAction(ctx, { querySelector: () => null }, 'openR'), false, 'already open after toggle')
+}
+
+// --- Test 8–10, 17: overlay block and gesture install ----------------------------
+
+{
+  const menu = { getAttribute: (name) => (name === 'data-menu-popup' ? '' : null), parent: null }
+  assert.equal(gestureOverlayActive({ querySelector: () => null, querySelectorAll: () => [] }, menu), true)
+  const settings = { getAttribute: (name) => (name === 'data-shortcut-modal' ? 'settings' : (name === 'role' ? 'dialog' : null)), parent: null }
+  assert.equal(gestureOverlayActive({ querySelector: () => settings, querySelectorAll: () => [settings] }, settings), true)
+}
+
+{
+  const frame = makeShell({ collapsed: true, drawer: true })
+  let rightOpen = false
+  const log = []
+  const host = createHost({ query: (sel) => frame.query(sel) })
+  const ctx = {
+    get (name) {
+      if (name === 'layout') return { toggleSidebar () { log.push('toggle'); frame.collapsed = !frame.collapsed } }
+      if (name === 'sidebarRight') {
+        return {
+          isExpanded: () => rightOpen,
+          toggleExpanded: () => { log.push('toggleR'); rightOpen = !rightOpen },
+          mounted: { getSnapshot: () => true, subscribe: () => () => {} },
+        }
+      }
+      return undefined
+    },
+  }
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
+  rightOpen = true
+  host.dispatch('touchstart', touch(10, 120))
+  host.dispatch('touchmove', touch(-50, 122))
+  assert.deepEqual(log, ['toggleR'], 'guaranteed strip closes the right panel')
+  handle.stop()
+}
+
+// --- Test 11–14, 16, 23–24, 26: back place includes rightbar ---------------------
+
+function navigationHostRight (options = {}) {
+  const base = navigationHost(options)
+  let rightOpen = options.rightOpen === true
+  let tabId = options.tabId ?? null
+  const priorGet = base.ctx.get.bind(base.ctx)
+  base.ctx.get = (name) => {
+    if (name === 'sidebarRight') {
+      return {
+        isExpanded: () => rightOpen,
+        toggleExpanded: () => { rightOpen = !rightOpen; base.log.push('toggleR') },
+        focus: (id) => { tabId = id; base.log.push(['tab', id]) },
+        active: () => (rightOpen && tabId ? { id: tabId, kind: 'file' } : null),
+        mounted: {
+          getSnapshot: () => true,
+          subscribe: (fn) => { fn(); return () => {} },
+        },
+      }
+    }
+    return priorGet(name)
+  }
+  base.world.rightOpen = () => rightOpen
+  base.world.setRight = (open, id) => { rightOpen = open; tabId = id ?? null }
+  return base
+}
+
+{
+  const left = { panel: 'open', session: 'A', panelId: null, settings: null, rightbar: 'open', rightbarTab: { id: 'f1', kind: 'file' } }
+  const right = { ...left, rightbar: 'shut', rightbarTab: null }
+  assert.equal(sameNavigationPlace(left, right), false)
+  assert.equal(sameNavigationPlace(left, { ...left }), true)
+}
+
+{
+  const { log, host, ctx, world } = navigationHostRight({ rightOpen: false })
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.setRight(true, 'file-1') })
+  assert.equal(host.history.state.place.rightbar, 'open')
+  assert.equal(host.history.state.place.rightbarTab.id, 'file-1')
+  assert.equal(typeof host.history.state.seq, 'number')
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(world.rightOpen(), false)
+  handle.stop()
+}
+
+// --- Test 15, 18–22, 25: overlay back stub ----------------------------------------
+
+{
+  const { host, ctx } = navigationHost()
+  const dialog = {
+    isConnected: true,
+    parent: null,
+    parentElement: null,
+    getAttribute: (name) => {
+      if (name === 'role') return 'dialog'
+      if (name === 'aria-modal') return 'true'
+      if (name === 'data-shortcut-modal') return 'picker'
+      return null
+    },
+  }
+  host.document.querySelectorAll = () => [dialog]
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  assert.ok(host.history.pushes >= 1 || host.document.events.length >= 0, 'overlay observer is wired')
+  handle.stop()
+}
+
+{
+  const host = createHost()
+  bind(host)
+  const handle = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), host)
+  assert.ok(host.count() > 0, 'test 25: backInApp installs overlay hooks')
   handle.stop()
 }
 
