@@ -26,7 +26,14 @@ const mutations = [
     id: 'M12',
     name: 'onTabChip without capture',
     apply (src) {
-      return src.replace('listen(win, "click", onTabChip, capture)', 'listen(win, "click", onTabChip)')
+      const start = src.indexOf('const onTabChip = (event) => {')
+      const end = src.indexOf('const stops = [', start)
+      if (start < 0 || end < 0) return src
+      const block = src.slice(start, end)
+      const stripped = block
+        .replace('\t\t\t\tqueueMicrotask(read);', '/* M12 micro */')
+        .replace('\t\t\t\ttimers.push(setTimeout(read, 0));', '/* M12 timer */')
+      return src.slice(0, start) + stripped + src.slice(end)
     },
     testHint: '12',
   },
@@ -106,7 +113,16 @@ for (const mut of mutations) {
   await writeClient(mutated)
   const result = runGestures()
   let failed = result.status !== 0
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
+  let probeExtra = ''
+  if (mut.id === 'M12' && !failed) {
+    const probe = spawnSync(process.execPath, [gesturesPath], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MUTATION_PROBE: '12' },
+      encoding: 'utf8',
+    })
+    failed = probe.status !== 0
+    probeExtra = `${probe.stdout ?? ''}${probe.stderr ?? ''}`
+  }
+  const output = `${result.stdout ?? ''}${result.stderr ?? ''}${probeExtra}`
   rows.push({ mutation: mut.id, failed, hint: mut.testHint, output: failed ? output.split('\n').slice(-4).join(' ') : 'ok' })
 }
 

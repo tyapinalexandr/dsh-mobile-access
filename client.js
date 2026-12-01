@@ -1938,6 +1938,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			};
 			const onMove = (event) => {
 				if (!tracking || decided) return;
+				if (panelSwipeConsumed) return reset();
 				const touch = event.touches?.[0];
 				if (touch == null) return reset();
 				const verdict = classifyTouch({ dx: touch.clientX - startX, dy: touch.clientY - startY });
@@ -2151,7 +2152,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (leaveToSystemBack(envFacts(), touch.clientX)) return reset();
 				if (leaveToSystemForward(envFacts(), touch.clientX, win.innerWidth)) return reset();
 				const state = readPanelGestureState(ctx, view.document);
-				if (state.L === "shut" && touch.clientX > DRAWER_EDGE_PX) return reset();
+				if (state.L === "shut" && touch.clientX > DRAWER_EDGE_PX) {
+					const nearRight = touch.clientX >= win.innerWidth - DRAWER_EDGE_PX;
+					const trackRight = state.session && state.R !== "none";
+					if (!(trackRight && nearRight)) return reset();
+				}
 				origin = event.target ?? touch.target ?? null;
 				if (isGestureVetoTarget(origin, view.document)) return reset();
 				tracking = true;
@@ -2240,7 +2245,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					width: win.innerWidth,
 					mode: "anywhere",
 				});
-				if (action != null && executePanelAction(ctx, view.document, action)) recordUserGesture(event);
+				if (action != null && executePanelAction(ctx, view.document, action)) {
+					panelSwipeConsumed = true;
+					recordUserGesture(event);
+				}
 				reset();
 			};
 			const passive = { passive: true };
@@ -2254,15 +2262,20 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		}
 
 		let gestureOverlayLatch = false;
+		let panelSwipeConsumed = false;
 
 		/** @param {object} view */
 		function installGestureOverlayBlock(view) {
 			const win = view.window;
 			const capture = { capture: true, passive: true };
 			const onDown = (event) => {
+				panelSwipeConsumed = false;
 				gestureOverlayLatch = gestureOverlayActive(view.document, event.target);
 			};
-			const clear = () => { gestureOverlayLatch = false; };
+			const clear = () => {
+				gestureOverlayLatch = false;
+				panelSwipeConsumed = false;
+			};
 			const stops = [
 				listen(win, "pointerdown", onDown, capture),
 				listen(win, "touchstart", onDown, capture),
@@ -3250,13 +3263,26 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const stored = history?.state;
 			if (!(stored?.ma === "nav" && sameNavigationPlace(stored.place, place))) remember(place, "replaceState");
 			let restoreGen = 0;
+			let disposed = false;
+			const timers = [];
 			const commit = (event) => {
 				if (restoring) return;
 				if (!shouldArm({ env, flagOn: true, event, activationActive: activationOf(view) })) return;
 				activatedAt = Date.now();
-				const next = readNavigationPlace(ctx, view);
-				if (sameNavigationPlace(next, place)) return;
-				pushNavIfAllowed(next);
+				const read = () => {
+					if (disposed || restoring) return;
+					if (!(Date.now() - activatedAt <= 1500)) return;
+					const next = readNavigationPlace(ctx, view);
+					if (sameNavigationPlace(next, place)) return;
+					pushNavIfAllowed(next);
+				};
+				if (event?.type === "click") {
+					read();
+					queueMicrotask(read);
+					timers.push(setTimeout(read, 0));
+					return;
+				}
+				read();
 			};
 			const note = (event) => {
 				if (event?.isTrusted !== true) return;
@@ -3272,8 +3298,6 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (sameNavigationPlace(next, place)) return;
 				pushNavIfAllowed(next);
 			};
-			let disposed = false;
-			const timers = [];
 			const onGesture = (event) => {
 				if (disposed || restoring) return;
 				// Trust the wheel or touch that fired the gesture. userActivation
@@ -3351,7 +3375,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				listen(win, "keydown", note, capture),
 				listen(win, "keydown", commit),
 				listen(win, "keyup", commit),
-				listen(win, "click", commit, capture),
+				listen(win, "click", commit),
 				listen(win, "click", onTabChip, capture),
 				listen(win, "pointerup", commit),
 				listen(win, "touchend", commit),

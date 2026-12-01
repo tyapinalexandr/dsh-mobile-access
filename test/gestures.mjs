@@ -474,9 +474,14 @@ function createHost (options = {}) {
       for (const entry of capture) entry.fn(event)
       const root = window.__reactRoot
       if (root != null && typeof root.onEvent === 'function') {
-        const phased = { ...event, propagationStopped: false, stopPropagation () { this.propagationStopped = true } }
-        root.onEvent(type, phased)
-        if (phased.propagationStopped === true && dispatchOpts.honorReactRoot !== false) return
+      const phased = {
+        ...event,
+        propagationStopped: false,
+        stopPropagation () { this.propagationStopped = true },
+        stopImmediatePropagation () { this.propagationStopped = true },
+      }
+      root.onEvent(type, phased)
+      if (phased.propagationStopped === true && dispatchOpts.honorReactRoot !== false) return
       }
       if (dispatchOpts.skipBubble === true) return
       for (const entry of bubble) entry.fn(event)
@@ -1889,6 +1894,10 @@ function navigationHostRight (options = {}) {
   host.dispatch('click', { type: 'click', isTrusted: true })
   assert.equal(host.history.pushes, pushesAfterClose, 'test 11 noop click does not push')
   assert.equal(typeof host.history.state.seq, 'number', 'test 23 seq on place')
+  await test12_tabChip_capture_from(host, world)
+  handle.stop()
+}
+async function test12_tabChip_capture_from (host, world) {
   const chip = {
     getAttribute: (n) => (n === 'data-dockkit-tab' ? 'dock-2' : n === 'role' ? 'tab' : null),
     closest: (sel) => (String(sel).includes('data-dockkit-tab') ? chip : null),
@@ -1897,8 +1906,8 @@ function navigationHostRight (options = {}) {
   host.window.__reactRoot = {
     onEvent (type, event) {
       if (type === 'click' && event.target === chip) {
-        event.stopPropagation()
-        world.setRight(true, 'dock-2')
+        event.stopImmediatePropagation()
+        queueMicrotask(() => world.setRight(true, 'dock-2'))
       }
     },
   }
@@ -1907,7 +1916,20 @@ function navigationHostRight (options = {}) {
   await settle()
   assert.ok(host.history.pushes > beforeTab, 'test 12 capture click records tab chip despite bubble stopPropagation')
   assert.equal(host.history.state.place.rightbarTab?.id, 'dock-2', 'test 12 records dock-2 tab')
+}
+async function test12_tabChip_capture () {
+  const { host, ctx, world } = navigationHostRight()
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { world.setRight(true, 'dock-1') })
+  await settle()
+  await test12_tabChip_capture_from(host, world)
   handle.stop()
+}
+if (process.env.MUTATION_PROBE === '12') {
+  await test12_tabChip_capture()
+  console.log('mutation-probe-12: OK')
+  process.exit(0)
 }
 function fakeOverlay (attrs = {}, doc) {
   const parent = attrs.parent ?? null
@@ -2043,6 +2065,54 @@ async function test20_overlayClose_goBack () {
   assert.ok(host.history.goCalls.length > beforeGo, 'test 20 overlay close issues history.go')
   handle.stop()
 }
+async function test21_overlay_twoSequentialStubs () {
+  const { host, ctx } = navigationHost()
+  const overlays = []
+  bind(host)
+  host.document.querySelectorAll = () => overlays
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  const dialogA = fakeOverlay({}, host.document)
+  overlays.push(dialogA)
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  const afterA = host.history.pushes
+  const dialogB = fakeOverlay({}, host.document)
+  overlays.push(dialogB)
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  assert.ok(host.history.pushes > afterA, 'test 21 second overlay adds another stub')
+  assert.equal(host.history.state.ma, 'overlay', 'test 21 overlay entry')
+  handle.stop()
+}
+async function test22_overlay_close_go_minus_k_two_layers () {
+  const { host, ctx } = navigationHost()
+  const overlays = []
+  bind(host)
+  host.document.querySelectorAll = () => overlays
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  host.dispatch('click', { type: 'click', isTrusted: true })
+  const dialogA = fakeOverlay({}, host.document)
+  overlays.push(dialogA)
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  const dialogB = fakeOverlay({}, host.document)
+  overlays.push(dialogB)
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  const beforeGo = host.history.goCalls.length
+  dialogB.isConnected = false
+  overlays.pop()
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  dialogA.isConnected = false
+  overlays.length = 0
+  host.mutate(host.document.documentElement, [{ type: 'childList' }])
+  await settle()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.ok(host.history.goCalls.length >= beforeGo + 2, 'test 22 manual close uses go(-k) per overlay layer')
+  handle.stop()
+}
 async function test25_overlayLifecycle () {
   const host = createHost()
   bind(host)
@@ -2083,6 +2153,8 @@ test15_sameNavigationPlace_rightbarTabKind()
 await test18_m4_userActivation_false()
 test19_nestedOverlay_countsTopLevel()
 await test20_overlayClose_goBack()
+await test21_overlay_twoSequentialStubs()
+await test22_overlay_close_go_minus_k_two_layers()
 await test25_overlayLifecycle()
 
 console.log('gestures: decisions, history and listeners — OK')

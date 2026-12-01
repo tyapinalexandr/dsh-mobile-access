@@ -32,13 +32,22 @@ export async function loadBranchApi () {
   return loadClientApi(client)
 }
 
+const MAIN_REF = 'f90aaa7440865c415faee7ad02b4520b2cc620c0'
+
 export async function loadMainApi () {
   const { execFileSync } = await import('node:child_process')
+  const { readFile } = await import('node:fs/promises')
   const { fileURLToPath } = await import('node:url')
   const root = fileURLToPath(new URL('..', import.meta.url))
-  const main = execFileSync('git', ['show', 'f90aaa7440865c415faee7ad02b4520b2cc620c0:client.js'], {
-    cwd: root,
-    encoding: 'utf8',
-  })
-  return loadClientApi(main)
+  try {
+    const main = execFileSync('git', ['show', `${MAIN_REF}:client.js`], {
+      cwd: root,
+      encoding: 'utf8',
+    })
+    return loadClientApi(main)
+  } catch {
+    const fixture = fileURLToPath(new URL('./fixtures/client-main-f90aaa74.js', import.meta.url))
+    const main = await readFile(fixture, 'utf8')
+    return loadClientApi(main)
+  }
 }
