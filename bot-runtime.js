@@ -1637,14 +1637,20 @@ export class TelegramBot {
       contextTierLabel = formatTokenCount(contextWindow)
     }
     const pressure = values?.contextPressure
-  const messageCount = typeof pressure?.messages === 'number'
-    ? pressure.messages
-    : (typeof values?.messageCount === 'number' ? values.messageCount : undefined)
+    const messageCount = typeof pressure?.messages === 'number'
+      ? pressure.messages
+      : (typeof values?.messageCount === 'number' ? values.messageCount : undefined)
+    let selectedTokens
+    if (contextTier?.selected !== undefined && Array.isArray(contextTier.tiers)) {
+      const row = contextTier.tiers.find((candidate) => candidate?.id === contextTier.selected)
+      const tok = row?.tokens ?? row?.contextWindow
+      if (isTokenCount(tok)) selectedTokens = tok
+    }
     const contextStatusLine = formatContextStatusLine({
       selected: contextTierLabel === messages.headerUnknown ? undefined : contextTierLabel,
+      selectedTokens,
       measured: isTokenCount(pressure?.contextWindow) ? pressure.contextWindow : contextWindow,
       used: pressure,
-      pending: pressure?.pendingTokens ?? pressure?.pending,
       messages: messageCount,
     }, messages)
     const facts = {
@@ -2354,6 +2360,7 @@ export class TelegramBot {
       menuId,
       messages,
       usedTokens: used,
+      modelId: model?.model,
     })
     await this.deliver(chatId, view.text, view.markup, options.edit)
   }
@@ -2441,9 +2448,14 @@ export class TelegramBot {
       const used = values?.contextPressure?.usedTokens ?? values?.contextPressure?.used
       const tierTokensCount = tier.tokens ?? tier.contextWindow
       const small = isTokenCount(used) && isTokenCount(tierTokensCount) && tierTokensCount < used
+      const modelName = typeof selection?.model === 'string' ? selection.model : messages.headerUnknown
+      const fill = { model: modelName, tier: label }
       const line = small
-        ? `${messages.contextSetSmall}: ${label}`
-        : `${messages.contextSet}: ${label}`
+        ? messages.contextSetSmall
+          .replace('{model}', fill.model)
+          .replace('{tier}', fill.tier)
+          .replace('{used}', isTokenCount(used) ? formatTokenCount(used) : String(used))
+        : messages.contextSet.replace('{model}', fill.model).replace('{tier}', fill.tier)
       await this.replace(update, line)
       await this.refreshSettings(update.chatId, messages, update.messageId)
     } finally {
@@ -2618,49 +2630,69 @@ export class TelegramBot {
       summary = undefined
     }
     const blankAtPress = summary?.blank === true
+    const mode = agentPresetDisplayName(presetId, messages)
     let workspaceId = typeof summary?.workspaceId === 'string' && summary.workspaceId !== ''
       ? summary.workspaceId
       : this.workspaceForBoundSession(sessionId)
-    if (workspaceId === undefined && blankAtPress !== true) {
+    const cwd = typeof summary?.cwd === 'string' && summary.cwd !== '' ? summary.cwd : undefined
+    if (workspaceId === undefined && cwd === undefined && blankAtPress !== true) {
       return { ok: false, text: messages.presetNoPlace }
     }
     try {
       const state = await this.ctx.sessionController.state({ sessionId }, AbortSignal.timeout(READ_TIMEOUT_MS))
       if (state?.running === true) {
-        return { ok: false, text: messages.presetNotAppliedRunning }
+        return {
+          ok: false,
+          text: messages.presetNotApplied
+            .replace('{mode}', mode)
+            .replace('{actual}', messages.statusRunning.replace(/\.$/, '')),
+        }
       }
     } catch { /* cold or unreadable */ }
     const createRequest = { agentPreset: presetId }
     if (workspaceId !== undefined) createRequest.workspaceId = workspaceId
-    if (typeof summary?.cwd === 'string' && summary.cwd !== '') createRequest.cwd = summary.cwd
+    if (cwd !== undefined) createRequest.cwd = cwd
     if (blankAtPress === true) createRequest.sessionId = sessionId
     let created
     try {
       created = await this.ctx.sessionController.create(createRequest)
     } catch (cause) {
-      if (settingsConflict(cause)) return { ok: false, text: messages.presetNotAppliedConflict }
       const code = cause !== null && typeof cause === 'object' && typeof cause.code === 'string' ? cause.code : ''
-      if (code.includes('CONFLICT') || code.includes('conflict')) {
-        return { ok: false, text: messages.presetNotAppliedConflict }
+      if (settingsConflict(cause) || code.includes('CONFLICT') || code.includes('conflict')) {
+        return {
+          ok: false,
+          text: messages.presetNotApplied
+            .replace('{mode}', mode)
+            .replace('{actual}', firstLine(cause)),
+        }
       }
       return { ok: false, text: `${messages.presetFailed}: ${firstLine(cause)}` }
     }
-    if (typeof created?.agentPreset === 'string' && created.agentPreset !== presetId) {
-      const label = agentPresetDisplayName(created.agentPreset, messages)
-      return { ok: false, text: messages.presetNotAppliedMismatch.replace('{mode}', label) }
-    }
-    const mode = agentPresetDisplayName(presetId, messages)
+    const actualPreset = typeof created?.agentPreset === 'string' ? created.agentPreset : undefined
+    const actualLabel = actualPreset === undefined
+      ? messages.headerUnknown
+      : agentPresetDisplayName(actualPreset, messages)
     const targetSessionId = typeof created?.sessionId === 'string' ? created.sessionId : sessionId
-    if (targetSessionId !== sessionId && blankAtPress !== true && options.started === true) {
-      return { ok: false, text: messages.presetNotAppliedMismatch.replace('{mode}', mode) }
+  const mismatch = actualPreset !== presetId
+    if (targetSessionId === sessionId) {
+      if (mismatch) {
+        return {
+          ok: false,
+          text: messages.presetNotApplied.replace('{mode}', mode).replace('{actual}', actualLabel),
+        }
+      }
+      return { ok: true, text: messages.presetSetHere.replace('{mode}', mode) }
     }
     try {
       await this.bind(chatId, targetSessionId)
     } catch (cause) {
       return { ok: false, text: `${messages.presetFailed}: ${firstLine(cause)}` }
     }
-    if (targetSessionId === sessionId && blankAtPress !== true) {
-      return { ok: true, text: messages.presetSetHere.replace('{mode}', mode) }
+    if (mismatch) {
+      return {
+        ok: true,
+        text: messages.presetNotAppliedNew.replace('{mode}', mode).replace('{actual}', actualLabel),
+      }
     }
     return { ok: true, text: messages.presetNewChat.replace('{mode}', mode) }
   }

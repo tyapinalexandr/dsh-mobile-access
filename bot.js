@@ -268,52 +268,53 @@ const EN = {
   settingsCommand: '/settings — chat settings',
   settingsTitle: '⚙️ Chat settings',
   settingsScopeNote:
-    'The context window and Fast mode apply to this model in every chat. Agent mode and teamwork apply to this chat. Fast mode is changed in /model.',
+    'The context window and Fast mode apply to this model in every chat. Fast mode is changed in /model.',
   settingsRefresh: '🔄 Refresh',
   settingsBusy: 'The previous tap is still being handled.',
-  settingsModelButton: '🧠 Model',
-  contextButton: '🪟 Context window',
-  contextButtonFill: '🪟 {tier}',
-  presetButton: '🤖 Agent mode',
-  teamButtonOn: '👥 Teamwork: On',
-  teamButtonOff: '👥 Teamwork: Off',
-  settingsAccessButton: '🔐 Permission mode',
-  contextTitle: '🪟 Context window',
-  contextScope: 'Applies to this model in every chat.',
+  settingsModelButton: '🧠 Model and thinking',
+  contextButton: '🪟 Window: {tier} ⌄ (all chats)',
+  presetButton: '🤖 Mode: {mode} ⌄',
+  teamButtonOn: '👥 Agent teamwork: off → on',
+  teamButtonOff: '👥 Agent teamwork: on → off',
+  settingsAccessButton: '🔐 Access: {mode}',
+  contextTitle: 'Context window for {model}',
+  contextScope: 'Changes this model in every chat, including the DSH window.',
+  contextDefault: 'Default ({tier})',
   contextHint: 'Tap a size.',
-  contextSmallWarn: 'A smaller size may fit better while a turn is running.',
-  contextSet: 'Context window set',
-  contextSetSmall: 'Context window set to a smaller size',
-  contextPending: '{n} pending',
-  contextUsed: '{pct}% used',
+  contextSmallWarn:
+    '⚠️ smaller than the current fill (~{used}): DSH may compact history on the next step',
+  contextSet: 'Window for {model}: {tier} — in every chat on this model.',
+  contextSetSmall:
+    'Window for {model}: {tier} — in every chat. ⚠️ Smaller than this chat\'s fill (~{used}); chats with long histories may be compacted.',
+  contextPending: '{from} → {to} from the next request',
+  contextUsed: '~{used} used',
   contextMessages: '{n} messages',
   contextFailed: 'Could not change the context window',
   contextRefused:
-    'Could not change the context window: provider settings changed or are busy. Nothing was changed, try again',
+    'Could not change the window: provider settings changed or are busy. Nothing was changed, try again',
   contextUnchanged: 'Context window did not change: currently',
-  presetTitle: '🤖 Agent mode',
+  presetTitle: 'Agent mode',
   presetHint: 'Tap a mode.',
-  presetStartedHint: 'This chat already has messages; the mode applies on the next chat.',
-  presetNewChat: 'New chat ready with {mode}.',
-  presetSetHere: 'Agent mode set to {mode}.',
-  presetNotAppliedRunning: 'Agent mode was not changed: a turn is running.',
-  presetNotAppliedMismatch: 'Agent mode was not changed: DSH kept {mode}.',
-  presetNotAppliedConflict: 'Agent mode was not changed: settings changed or are busy.',
-  presetBroken: 'This agent mode is not available.',
-  presetFailed: 'Could not change agent mode',
-  presetNoPlace: 'Could not change agent mode: no workspace for this chat.',
-  teamSetOn: 'Teamwork on.',
-  teamSetOff: 'Teamwork off.',
-  teamSet: 'Teamwork {state}.',
-  teamNextStep: 'Send a message to apply teamwork on the running turn.',
-  teamCostNote: 'Teamwork may use more tokens.',
-  teamLabel: 'Teamwork',
-  teamFailed: 'Could not change teamwork',
-  menuSettingsButton: '⚙️ Chat settings',
+  presetStartedHint:
+    'The mode is fixed by the first message. Pick a mode and I will start a new chat in the same workspace; its model and access will be the defaults.',
+  presetNewChat: 'New chat in «{mode}». The previous chat is unchanged.',
+  presetSetHere: 'Agent mode: {mode}',
+  presetNotAppliedNew:
+    'A new chat was created, but «{mode}» was not applied (DSH: {actual}). The previous chat is unchanged.',
+  presetNotApplied: '«{mode}» was not applied (DSH: {actual}).',
+  presetBroken: 'unavailable',
+  presetFailed: 'Could not change the agent mode',
+  presetNoPlace: 'Could not tell this chat\'s workspace; the mode was not changed.',
+  teamSet: 'Agent teamwork: {state}',
+  teamNextStep: 'Takes effect from the agent\'s next step.',
+  teamCostNote: 'More agents means more tokens.',
+  teamLabel: 'Agent teamwork',
+  teamFailed: 'Could not change agent teamwork',
+  menuSettingsButton: 'Chat settings',
   statusContext: 'Context window',
-  statusReasoning: 'Reasoning',
+  statusReasoning: 'Thinking',
   statusFast: 'Fast mode',
-  statusAccess: 'Permission mode',
+  statusAccess: 'Access',
   statusAgentMode: 'Agent mode',
   presetStandard: 'Standard mode',
   presetPtc: 'PTC mode',
@@ -470,52 +471,53 @@ const RU = {
   settingsCommand: '/settings — настройки чата',
   settingsTitle: '⚙️ Настройки чата',
   settingsScopeNote:
-    'Контекстное окно и быстрый режим действуют на эту модель во всех чатах. Режим агента и командная работа — на этот чат. Быстрый режим меняется в /model.',
+    'Окно и Быстрый — общие для этой модели во всех чатах. Быстрый меняется в /model.',
   settingsRefresh: '🔄 Обновить',
   settingsBusy: 'Предыдущее нажатие ещё выполняется.',
-  settingsModelButton: '🧠 Модель',
-  contextButton: '🪟 Контекстное окно',
-  contextButtonFill: '🪟 {tier}',
-  presetButton: '🤖 Режим агента',
-  teamButtonOn: '👥 Командная работа: вкл',
-  teamButtonOff: '👥 Командная работа: выкл',
-  settingsAccessButton: '🔐 Режим доступа',
-  contextTitle: '🪟 Контекстное окно',
-  contextScope: 'Действует на эту модель во всех чатах.',
+  settingsModelButton: '🧠 Модель и размышление',
+  contextButton: '🪟 Окно: {tier} ⌄ (все чаты)',
+  presetButton: '🤖 Режим: {mode} ⌄',
+  teamButtonOn: '👥 Совместная работа: выкл → вкл',
+  teamButtonOff: '👥 Совместная работа: вкл → выкл',
+  settingsAccessButton: '🔐 Доступ: {mode}',
+  contextTitle: 'Контекстное окно для {model}',
+  contextScope: 'Меняется для этой модели во всех чатах, включая окно DSH.',
+  contextDefault: 'По умолчанию ({tier})',
   contextHint: 'Нажмите размер.',
-  contextSmallWarn: 'Меньший размер может подойти лучше, пока идёт ход.',
-  contextSet: 'Контекстное окно выбрано',
-  contextSetSmall: 'Контекстное окно уменьшено',
-  contextPending: '{n} в очереди',
-  contextUsed: '{pct}% занято',
+  contextSmallWarn:
+    '⚠️ меньше текущей заполненности (~{used}): DSH может сжать историю на следующем шаге',
+  contextSet: 'Окно для {model}: {tier} — во всех чатах этой модели.',
+  contextSetSmall:
+    'Окно для {model}: {tier} — во всех чатах. ⚠️ Это меньше, чем занято в этом чате (~{used}); в чатах с большой историей DSH может её сжать.',
+  contextPending: '{from} → {to} со следующего запроса',
+  contextUsed: 'занято ~{used}',
   contextMessages: '{n} сообщений',
-  contextFailed: 'Не удалось сменить контекстное окно',
+  contextFailed: 'Не удалось изменить контекстное окно',
   contextRefused:
-    'Не удалось сменить контекстное окно: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
+    'Не удалось изменить окно: настройки провайдера изменились или заняты. Ничего не изменено, попробуйте ещё раз',
   contextUnchanged: 'Контекстное окно не изменилось: сейчас',
-  presetTitle: '🤖 Режим агента',
+  presetTitle: 'Режим агента',
   presetHint: 'Нажмите режим.',
-  presetStartedHint: 'В чате уже есть сообщения; режим применится в следующем чате.',
-  presetNewChat: 'Новый чат готов с режимом {mode}.',
-  presetSetHere: 'Режим агента: {mode}.',
-  presetNotAppliedRunning: 'Режим агента не изменён: идёт ход.',
-  presetNotAppliedMismatch: 'Режим агента не изменён: DSH оставил {mode}.',
-  presetNotAppliedConflict: 'Режим агента не изменён: настройки изменились или заняты.',
-  presetBroken: 'Этот режим агента недоступен.',
+  presetStartedHint:
+    'Режим фиксируется первым сообщением. Выберите режим — начну новый чат в той же рабочей области; модель и доступ в нём будут по умолчанию.',
+  presetNewChat: 'Новый чат в режиме «{mode}». Прежний чат не изменился.',
+  presetSetHere: 'Режим агента: {mode}',
+  presetNotAppliedNew:
+    'Создан новый чат, но режим «{mode}» в нём не применён (DSH: {actual}). Прежний чат не изменился.',
+  presetNotApplied: 'Режим «{mode}» не применён (DSH: {actual}).',
+  presetBroken: 'недоступен',
   presetFailed: 'Не удалось сменить режим агента',
-  presetNoPlace: 'Не удалось сменить режим агента: нет рабочей области для этого чата.',
-  teamSetOn: 'Командная работа: вкл.',
-  teamSetOff: 'Командная работа: выкл.',
-  teamSet: 'Командная работа: {state}.',
-  teamNextStep: 'Отправьте сообщение, чтобы применить командную работу к идущему ходу.',
-  teamCostNote: 'Командная работа может расходовать больше токенов.',
-  teamLabel: 'Командная работа',
-  teamFailed: 'Не удалось изменить командную работу',
-  menuSettingsButton: '⚙️ Настройки чата',
+  presetNoPlace: 'Не удалось определить рабочую область этого чата, режим не изменён.',
+  teamSet: 'Совместная работа агентов: {state}',
+  teamNextStep: 'Действует со следующего шага агента.',
+  teamCostNote: 'Больше агентов — выше расход токенов.',
+  teamLabel: 'Совместная работа агентов',
+  teamFailed: 'Не удалось изменить совместную работу агентов',
+  menuSettingsButton: 'Настройки чата',
   statusContext: 'Контекстное окно',
   statusReasoning: 'Размышление',
-  statusFast: 'Быстрый режим',
-  statusAccess: 'Режим доступа',
+  statusFast: 'Быстрый',
+  statusAccess: 'Доступ',
   statusAgentMode: 'Режим агента',
   presetStandard: 'Стандартный режим',
   presetPtc: 'Режим PTC',
@@ -1174,29 +1176,40 @@ export function tierLabelFromTokens (tier) {
  * @param messages - the sender's table.
  * @returns one line fragment without the field name.
  */
-export function formatContextStatusLine ({ selected, measured, used, pending, messages: messageCount }, messages) {
+export function formatContextStatusLine (
+  { selected, selectedTokens, measured, used, messages: messageCount },
+  messages,
+) {
   const parts = []
   const sel = typeof selected === 'string' && selected !== '' ? selected : undefined
-  const meas = finiteTokens(measured) ? formatTokenCount(measured) : undefined
-  if (sel !== undefined) parts.push(sel)
-  if (meas !== undefined && meas !== sel) parts.push(`${meas} measured`)
-  else if (meas !== undefined && sel === undefined) parts.push(meas)
-  if (used !== null && typeof used === 'object') {
-    let pct = used.percent ?? used.pct ?? used.usedPercent ?? used.used?.percent
-    if (typeof pct !== 'number' || !Number.isFinite(pct)) {
-      const usedTok = used.usedTokens ?? used.used
-      const cap = finiteTokens(measured) ? measured : (finiteTokens(used.contextWindow) ? used.contextWindow : undefined)
-      if (finiteTokens(usedTok) && finiteTokens(cap)) pct = (usedTok / cap) * 100
-    }
-    if (typeof pct === 'number' && Number.isFinite(pct)) {
-      parts.push(messages.contextUsed.replace('{pct}', String(Math.round(pct))))
-    }
+  const measTok = finiteTokens(measured) ? measured : undefined
+  const measLabel = measTok !== undefined ? formatTokenCount(measTok) : undefined
+  const selTok = finiteTokens(selectedTokens) ? selectedTokens : undefined
+  const pending = measTok !== undefined && selTok !== undefined && measTok !== selTok
+  if (pending && sel !== undefined && measLabel !== undefined) {
+    parts.push(messages.contextPending.replace('{from}', measLabel).replace('{to}', sel))
+  } else if (sel !== undefined) {
+    parts.push(sel)
+  } else if (measLabel !== undefined) {
+    parts.push(measLabel)
   }
-  const pendingTokens = finiteTokens(pending)
-    ? pending
-  : (used !== null && typeof used === 'object' && finiteTokens(used.pendingTokens) ? used.pendingTokens : undefined)
-  if (finiteTokens(pendingTokens)) {
-    parts.push(messages.contextPending.replace('{n}', formatTokenCount(pendingTokens)))
+  let usedTok
+  if (used !== null && typeof used === 'object') {
+    usedTok = used.usedTokens ?? used.used
+    if (!finiteTokens(usedTok)) usedTok = undefined
+  }
+  if (finiteTokens(usedTok)) {
+  const usedLabel = formatTokenCount(usedTok)
+  const usedPart = messages.contextUsed.replace('{used}', usedLabel)
+  parts.push(usedPart)
+    let cap = selTok ?? measTok
+    if (!finiteTokens(cap) && used !== null && typeof used === 'object') {
+      cap = used.contextWindow
+    }
+    if (finiteTokens(cap)) {
+      const pct = (usedTok / cap) * 100
+      if (Number.isFinite(pct)) parts.push(`(${Math.round(pct)}%)`)
+    }
   }
   if (typeof messageCount === 'number' && messageCount > 0) {
     parts.push(messages.contextMessages.replace('{n}', String(messageCount)))
@@ -1445,15 +1458,21 @@ export function renderSettings ({ facts, menuId, messages, offered = {}, context
     const tier = typeof facts?.contextTierLabel === 'string' && facts.contextTierLabel !== ''
       ? facts.contextTierLabel
       : messages.headerUnknown
-    const label = messages.contextButtonFill.replace('{tier}', tier)
+    const label = messages.contextButton.replace('{tier}', tier)
     const target = typeof contextMenuId === 'string' && contextMenuId !== '' ? contextMenuId : menuId
     rows.push(button(label, `k:${target}:nav`))
   }
   if (offered.agentPreset === true) {
-    rows.push(button(messages.presetButton, `s:${menuId}:e`))
+    const mode = typeof facts?.agentPreset === 'string' && facts.agentPreset !== ''
+      ? facts.agentPreset
+      : messages.headerUnknown
+    rows.push(button(messages.presetButton.replace('{mode}', mode), `s:${menuId}:e`))
   }
   if (offered.access === true) {
-    rows.push(button(messages.settingsAccessButton, `s:${menuId}:a`))
+    const access = typeof facts?.access === 'string' && facts.access !== ''
+      ? facts.access
+      : messages.headerUnknown
+    rows.push(button(messages.settingsAccessButton.replace('{mode}', access), `s:${menuId}:a`))
   }
   if (offered.team === true) {
     const on = facts?.teamEnabled === true
@@ -1472,11 +1491,12 @@ export function renderSettings ({ facts, menuId, messages, offered = {}, context
  * @param options.messages - the sender's table.
  * @returns `{ text, markup, tiers }`.
  */
-export function renderContextTiersMenu ({ tiers, selected, menuId, messages, usedTokens }) {
+export function renderContextTiersMenu ({ tiers, selected, menuId, messages, usedTokens, modelId }) {
   const list = normalizeContextTiers(tiers)
-  const lines = [messages.contextTitle, '', messages.contextScope, '']
+  const model = typeof modelId === 'string' && modelId !== '' ? modelId : messages.headerUnknown
+  const lines = [messages.contextTitle.replace('{model}', model), '', messages.contextScope, '']
   if (finiteTokens(usedTokens)) {
-    lines.push(messages.contextSmallWarn, '')
+    lines.push(messages.contextSmallWarn.replace('{used}', formatTokenCount(usedTokens)), '')
   }
   const rows = []
   list.forEach((tier, index) => {

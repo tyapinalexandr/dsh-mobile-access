@@ -20,6 +20,7 @@ import {
   workspaceStatus,
 } from '../bot.js'
 import { MAX_CALLBACK_BYTES, MAX_MESSAGE_LENGTH } from '../telegram.js'
+import { PLAN_3_4_EN, PLAN_3_4_RU } from './plan-3-4-strings.mjs'
 import { readUpdate } from '../webhook.js'
 
 // Deliberately synthetic: every Bot API call in this file goes to a stub, and a
@@ -1297,7 +1298,20 @@ function fastProviderWorld (options = {}) {
       settingsPath: [],
     }],
   }
-  const world = makeWorld({ services: { settings, llm, ...options.services } })
+  const {
+    services: extraServices = {},
+    onMutate: _onMutate,
+    pinMergedAfterMutate: _pin,
+    revision: _revision,
+    baseModelOptions: _base,
+    userModelOptions: _user,
+    modelOptions: _modelOptions,
+    ...makeOptions
+  } = options
+  const world = makeWorld({
+    ...makeOptions,
+    services: { settings, llm, ...extraServices },
+  })
   return { world, mutateCalls, readUserModelOptions: () => userModelOptions }
 }
 
@@ -3789,7 +3803,7 @@ scenario('a context tier write updates modelOptions and clears the cached window
   await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
   assert.equal(mutateCalls.length, 1)
   assert.deepEqual(mutateCalls[0].ops[0].value['deepseek-flash']?.context, '1m')
-  const edits = sentTexts(world.api).filter((line) => /Context window set/.test(line))
+  const edits = sentTexts(world.api).filter((line) => /Window for deepseek-flash/.test(line))
   assert.ok(edits.length > 0)
 })
 
@@ -3854,7 +3868,7 @@ scenario('teamwork toggles through resolveAgent without a confirmation step', as
   assert.equal(agentTeams.calls[0].length ?? 2, 2)
   assert.equal(agentTeams.calls[0][0], `agent:${sessionId}`)
   assert.equal(agentTeams.calls[0][1], true)
-  const teamLine = sentTexts(world.api).find((line) => /Teamwork/.test(line) && /on/.test(line))
+  const teamLine = sentTexts(world.api).find((line) => /Agent teamwork/.test(line) && /on/.test(line))
   assert.ok(teamLine !== undefined, 'team acknowledgement was edited into the message')
 })
 
@@ -3874,12 +3888,13 @@ scenario('status-fields', () => {
   const messages = botMessages('en')
   const contextStatusLine = formatContextStatusLine({
     selected: '256k',
+    selectedTokens: 256000,
     measured: 256000,
-    used: { contextWindow: 256000, usedTokens: 30720, pendingTokens: 3000, messages: 4 },
-    pending: 3000,
+    used: { contextWindow: 256000, usedTokens: 30720, messages: 4 },
     messages: 4,
   }, messages)
-  assert.match(contextStatusLine, /12% used/)
+  assert.match(contextStatusLine, /~30\.?\d*k used/)
+  assert.match(contextStatusLine, /\(12%\)/)
   const lines = renderStatusFacts({
     facts: {
       session: { title: 'Demo' },
@@ -3895,9 +3910,9 @@ scenario('status-fields', () => {
     messages,
   })
   const text = lines.join('\n')
-  assert.match(text, /Reasoning:/)
+  assert.match(text, /Thinking:/)
   assert.match(text, /Agent mode: Creator mode/)
-  assert.match(text, /Teamwork: on/)
+  assert.match(text, /Agent teamwork: on/)
 })
 
 scenario('status-running', async () => {
@@ -3944,10 +3959,16 @@ scenario('commands', async () => {
 
 scenario('strings-en', () => {
   const en = botMessages('en')
-  assert.match(en.settingsTitle, /Chat settings/)
-  assert.match(en.settingsScopeNote, /Fast mode is changed/)
-  assert.match(en.contextButtonFill, /{tier}/)
-  assert.equal(en.statusReasoning, 'Reasoning')
+  for (const [key, expected] of Object.entries(PLAN_3_4_EN)) {
+    assert.equal(en[key], expected, `EN ${key}`)
+  }
+})
+
+scenario('strings-ru', () => {
+  const ru = botMessages('ru')
+  for (const [key, expected] of Object.entries(PLAN_3_4_RU)) {
+    assert.equal(ru[key], expected, `RU ${key}`)
+  }
 })
 
 scenario('context-redraw', async () => {
@@ -3982,7 +4003,7 @@ scenario('context-warn', () => {
     messages,
     usedTokens: 250000,
   })
-  assert.match(view.text, /smaller size may fit better/)
+  assert.match(view.text, /smaller than the current fill/)
   const warned = view.markup.inline_keyboard.flat().find((row) => String(row.text).includes('⚠️'))
   assert.ok(warned !== undefined)
 })
@@ -4098,7 +4119,7 @@ scenario('preset-started', async () => {
   world.controller.sessions.at(-1).blank = false
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
-  assert.match(sentTexts(world.api).at(-1), /already has messages/)
+  assert.match(sentTexts(world.api).at(-1), /fixed by the first message/)
 })
 
 scenario('preset-explicit', async () => {
@@ -4132,7 +4153,7 @@ scenario('preset-errors', async () => {
   await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
   await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
   const stale = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.match(String(stale?.params?.text ?? ''), /Could not change agent mode/)
+  assert.match(String(stale?.params?.text ?? ''), /Could not change the agent mode/)
 })
 
 scenario('preset-raced', async () => {
@@ -4163,11 +4184,14 @@ scenario('preset-not-applied', async () => {
   world.bot.start()
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const bound = world.bot.bindings.get('42')
+  const session = world.controller.sessions.find((entry) => entry.sessionId === bound)
+  if (session !== undefined) session.blank = true
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
   await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.match(String(answer?.params?.text ?? ''), /not changed.*running/i)
+  assert.match(String(answer?.params?.text ?? ''), /was not applied.*running/i)
 })
 
 scenario('preset-same-chat-defensive', async () => {
@@ -4190,8 +4214,10 @@ scenario('preset-same-chat-defensive', async () => {
   const row = lastKeyboard(world.api).flat().find((btn) => /cordis|Creator/i.test(String(btn.text)))
   assert.ok(row !== undefined)
   await world.bot.handle(readUpdate(press('42', '42', row.callback_data)))
-  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.match(String(answer?.params?.text ?? ''), /not changed.*kept|не изменён.*оставил/i)
+  await flush()
+  const popup = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)?.params?.text
+  const body = sentTexts(world.api).at(-1)
+  assert.match(`${String(popup ?? '')} ${String(body ?? '')}`, /was not applied|не применён/i)
 })
 
 scenario('preset-hidden', async () => {
@@ -4218,7 +4244,7 @@ scenario('preset-conflict', async () => {
   await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
   await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.match(String(answer?.params?.text ?? ''), /not changed.*busy|изменились/i)
+  assert.match(String(answer?.params?.text ?? ''), /was not applied|не применён/i)
 })
 
 scenario('preset-no-place', async () => {
@@ -4233,7 +4259,7 @@ scenario('preset-no-place', async () => {
   await world.bot.handle(readUpdate(press('42', '42', settingsPresetShortcut(world.api).callback_data)))
   await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api).flat()[1].callback_data)))
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.match(String(answer?.params?.text ?? ''), /no workspace|рабочей области/i)
+  assert.match(String(answer?.params?.text ?? ''), /Could not tell this chat's workspace|определить рабочую область/i)
 })
 
 scenario('team-toggle', async () => {

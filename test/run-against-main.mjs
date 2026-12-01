@@ -18,7 +18,7 @@ const MAIN = 'f90aaa7440865c415faee7ad02b4520b2cc620c0'
 const BOT = join(ROOT, 'test/bot.mjs')
 
 const PLAN = [
-  'status-fields', 'status-running', 'status-unknown', 'preset-null', 'commands', 'strings-en',
+  'status-fields', 'status-running', 'status-unknown', 'preset-null', 'commands', 'strings-en', 'strings-ru',
   'context-redraw', 'context-write', 'context-warn', 'context-default-label', 'context-model-changed',
   'context-hidden', 'context-cache-reset', 'fast-line', 'preset-blank-registry', 'preset-blank-cwd',
   'preset-started', 'preset-explicit', 'preset-errors', 'preset-raced', 'preset-not-applied',
