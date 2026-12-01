@@ -2650,6 +2650,51 @@ async function pickerScenarios () {
     )
     assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
 
+    // Lifecycle probes for log lines the webhook receiver does not hit on its own:
+    // settleMenu runs from the Settings save handler even while the web port is
+    // parked for this block.
+    process.env.MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE = 'https://hook.example'
+    const TELEGRAM_BOT_ME = { id: 424242, is_bot: true, first_name: 'Mobile', username: 'mobile_access_bot' }
+    const botApiOk = (result) => ({ ok: true, result })
+    const botApiFail = (description) => ({ ok: false, description })
+    const botApiReplies = []
+    const fetchWithBotApi = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      const target = String(url)
+      if (target.includes('api.telegram.org')) {
+        const reply = botApiReplies.shift()
+        if (reply === undefined) throw new Error(`unexpected Bot API call: ${target}`)
+        return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return fetchWithBotApi(url, init)
+    }
+    try {
+      botApiReplies.push(botApiOk(TELEGRAM_BOT_ME), botApiOk(true), botApiFail('gate-menu-button-refused'))
+      const menuArrangement = await (await telegramRoute.fetch(telegramRequest({ action: 'save', token: TOKEN }))).json()
+      assert.equal(menuArrangement.ok, true, 'telegram-log-hygiene: menu-button probe save succeeds')
+      const menuRefusedLine = allLoggerLines.find((line) => (
+        /refused the command menu button:/.test(line) && !/in one chat/.test(line)
+      ))
+      assert.ok(menuRefusedLine, 'telegram-log-hygiene: command menu button refused logged (index.js:2666)')
+      assert.match(menuRefusedLine, /^mobile access: telegram bot:/, 'telegram-log-hygiene: inherited menu button refused uses new prefix (index.js:2666)')
+
+      const readRecordSettle = ctx.credentials.readRecord
+      ctx.credentials.readRecord = async (key) => {
+        if (key === 'mobile-access/telegram-users') throw new Error('settle-allowlist-probe')
+        return readRecordSettle(key)
+      }
+      botApiReplies.push(botApiOk(TELEGRAM_BOT_ME))
+      const allowlistArrangement = await (await telegramRoute.fetch(telegramRequest({ action: 'save', token: TOKEN }))).json()
+      assert.equal(allowlistArrangement.ok, true, 'telegram-log-hygiene: settleMenu allowlist probe save succeeds')
+      ctx.credentials.readRecord = readRecordSettle
+      const allowlistLine = allLoggerLines.find((line) => /could not read the allowed Telegram accounts/i.test(line))
+      assert.ok(allowlistLine, 'telegram-log-hygiene: settleMenu allowlist read failed logged (index.js:2654)')
+      assert.match(allowlistLine, /^mobile access: telegram bot:/, 'telegram-log-hygiene: settleMenu allowlist line uses new prefix (index.js:2654)')
+    } finally {
+      globalThis.fetch = fetchWithBotApi
+      delete process.env.MOBILE_ACCESS_TELEGRAM_WEBHOOK_BASE
+    }
+
     outbound.length = 0
     await deliver(message(LOG_HYGIENE_CMD))
     await settle()
@@ -2682,9 +2727,7 @@ async function pickerScenarios () {
     ctx.credentials.readRecord = readRecordMenu
 
     const isTelegramBotPluginLog = (line) => (
-      /brief webhook reply|Mini App|bot runtime mounted|handle failed path=handle|command menu button|allowed Telegram accounts/i.test(line)
-      || /^mobile access: telegram bot:/.test(line)
-      || /^mobile access: Telegram /.test(line)
+      !/^mobile access: serving /i.test(line) && /telegram/i.test(line)
     )
     const telegramBotLogLines = allLoggerLines.filter(isTelegramBotPluginLog)
     const blob = allLoggerLines.join('\n')
@@ -2705,18 +2748,20 @@ async function pickerScenarios () {
     assert.doesNotMatch(blob, /\/status\b/, 'telegram-log-hygiene-C6: no /status echoed in logs')
     assert.doesNotMatch(blob, /\b42\b/, 'telegram-log-hygiene: no numeric chat id in logs')
     assert.ok(
-      telegramBotLogLines.some((line) => /reason=no-token|token state failed/i.test(line)),
-      'telegram-log-hygiene: no-token / token-state paths logged (index.js:2807-2810)',
+      allLoggerLines.some((line) => /brief webhook reply skipped path=premount reason=no-token/.test(line)),
+      'telegram-log-hygiene: no-token premount path logged (index.js:2810)',
     )
     assert.ok(
-      telegramBotLogLines.some((line) => /Mini App/i.test(line)),
-      'telegram-log-hygiene: Mini App paths logged (index.js:3948/3960)',
+      allLoggerLines.some((line) => /Mini App launch refused reason=/.test(line)),
+      'telegram-log-hygiene: Mini App launch refused logged (index.js:3948)',
     )
-    for (const line of allLoggerLines) {
-      if (/allowed Telegram accounts/i.test(line)) {
-        assert.match(line, /^mobile access: telegram bot:/, 'telegram-log-hygiene: settleMenu allowlist line uses new prefix (index.js:2654)')
-      }
-    }
+    const miniAllowlistLine = allLoggerLines.find((line) => /Mini App allowlist unreadable:/.test(line))
+    assert.ok(miniAllowlistLine, 'telegram-log-hygiene: Mini App allowlist unreadable logged (index.js:3960)')
+    assert.match(
+      miniAllowlistLine,
+      /^mobile access: telegram bot: Mini App allowlist unreadable:/,
+      'telegram-log-hygiene: Mini App allowlist unreadable exact line (index.js:3960)',
+    )
   } finally {
     globalThis.fetch = realFetch
     ctx.logger.warn = realWarn
