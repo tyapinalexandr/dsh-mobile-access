@@ -1891,6 +1891,17 @@ function firstLine (cause) {
   return text.split('\n').find((line) => line.trim() !== '') ?? 'unknown error'
 }
 
+/** Error class or name only — never log {@link firstLine} from webhook handling. */
+function errorKind (cause) {
+  if (cause instanceof Error) {
+    const name = typeof cause.name === 'string' && cause.name !== '' ? cause.name : undefined
+    const ctor = typeof cause.constructor?.name === 'string' ? cause.constructor.name : undefined
+    return name ?? ctor ?? 'Error'
+  }
+  if (cause === null) return 'null'
+  return typeof cause
+}
+
 /**
  * Install the tailnet and public publications, the sign-in, the entry document
  * and the Settings route.
@@ -2791,6 +2802,12 @@ export async function apply (ctx) {
       ctx: botCtx,
       readToken: async () => (await telegramState()).token,
       readUsers: () => readTelegramUsers(ctx.credentials),
+      beforeHandle: () => {
+        const hook = botCtx.testBeforeHandle
+        if (typeof hook !== 'function') return
+        botCtx.testBeforeHandle = undefined
+        hook()
+      },
       // Read on every prompt and every finished turn, so a switch flipped in
       // Settings takes effect without a restart. Never rejects: an unreadable
       // setting leaves the bot quiet rather than costing an answer.
@@ -2875,7 +2892,7 @@ export async function apply (ctx) {
       await runtime.handle(update_)
     } catch (cause) {
       try {
-        ctx.logger.warn(`mobile access: Telegram update handle failed chat=${update_.chatId} user=${update_.userId}: ${firstLine(cause)}`)
+        ctx.logger.warn(`mobile access: Telegram update handle failed path=handle chat=${update_.chatId} user=${update_.userId} error=${errorKind(cause)}`)
       } catch {
         // Logging is best effort.
       }

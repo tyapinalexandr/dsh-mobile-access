@@ -2179,6 +2179,7 @@ async function pickerScenarios () {
   }
 
   const controller = { created: 0, prompts: [], cancelled: [] }
+  const HANDLE_PROBE_MESSAGE = 'GATE_PROBE_HANDLE_FAIL_DO_NOT_LOG_THIS_CONTENT'
   // The archive is an optional service: the plugin reads it through `ctx.get`
   // from the outer context, so the fake has to answer it there. Without this
   // entry the block would only ever exercise the no-archive path.
@@ -2421,13 +2422,17 @@ async function pickerScenarios () {
     })
 
     // A thrown handler still answers the sender briefly, without leaking details.
-    globalThis.__mobileAccessThrowOnHandle = true
+    botCtx.testBeforeHandle = () => {
+      throw new Error(HANDLE_PROBE_MESSAGE)
+    }
     outbound.length = 0
     warnings.length = 0
     const failed = await deliver(message('/status'))
     assert.equal(failed.status, 200)
     await settle()
     assert.match(warnings.join('\n'), /handle failed/)
+    assert.doesNotMatch(warnings.join('\n'), new RegExp(HANDLE_PROBE_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    assert.match(warnings.join('\n'), /error=Error/)
     assert.match(sentTexts().join('\n'), /Could not handle that|Не удалось обработать/)
 
     // Unmounting clears the seam before it stops the bot: a delivery that arrives
