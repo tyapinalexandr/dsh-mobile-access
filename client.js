@@ -2350,6 +2350,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let expectSeq = Number(history?.state?.seq ?? 0);
 			let rafPending = 0;
 			let escapePasses = 0;
+			let stubUsedReplace = false;
 			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-shortcut-modal"];
 			const domNodes = () => topLevelGestureOverlays(doc);
 			const domCount = () => domNodes().length;
@@ -2396,8 +2397,19 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				scheduleSwallowDecay();
 			};
 			const isSwallowing = () => swallow > 0;
-			const pushStub = (seenAt, depth) => {
-				hooks.pushOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
+			const isMenuOverlay = (node) => {
+				if (node == null) return false;
+				if (typeof node.getAttribute === "function" && node.getAttribute("data-menu-popup") != null) return true;
+				return typeof node.getAttribute === "function" && node.getAttribute("data-model-menu") != null;
+			};
+			const pushStub = (seenAt, depth, node) => {
+				if (node != null && isMenuOverlay(node)) {
+					stubUsedReplace = true;
+					hooks.replaceOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
+				} else {
+					stubUsedReplace = false;
+					hooks.pushOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
+				}
 				overlayMarks += 1;
 			};
 			const flushAfterSwallow = (opts) => {
@@ -2416,7 +2428,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				for (const item of queue) {
 					if (!item.node?.isConnected) continue;
 					if (!tracked.has(item.node)) tracked.add(item.node);
-					pushStub(item.seenAt, overlayMarks + 1);
+					pushStub(item.seenAt, overlayMarks + 1, item.node);
 				}
 			};
 			const queueOverlayOpen = (node, seenAt) => {
@@ -2427,7 +2439,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					pendingOverlays.push({ seenAt, node });
 					return;
 				}
-				pushStub(seenAt, overlayMarks + 1);
+				pushStub(seenAt, overlayMarks + 1, node);
 			};
 			const onOverlayClosed = (closed) => {
 				const k = Math.max(1, Number(closed) || 1);
@@ -2435,6 +2447,12 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (hooks.restoring?.() === true) return;
 					const nowPlace = hooks.readPlace?.();
 					const stubPlace = hooks.placeRef?.current;
+					if (stubUsedReplace) {
+						stubUsedReplace = false;
+						if (nowPlace != null) hooks.replaceTopNav?.(nowPlace);
+						overlayMarks = Math.max(0, overlayMarks - k);
+						return;
+					}
 					if (nowPlace != null && stubPlace != null && typeof hooks.samePlace === "function"
 						&& !hooks.samePlace(stubPlace, nowPlace)) {
 						hooks.replaceTopNav?.(nowPlace);
@@ -2716,6 +2734,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				return null;
 			}
 			if (session && Lshut && (Rshut || R === "none")) {
+				if (direction === "left" && Rshut) return "openR";
 				if (direction === "right") return "openL";
 				return null;
 			}
@@ -3029,10 +3048,13 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				}
 			}
 			const tab = target.rightbarTab;
-			if (wantOpen && tab?.id != null && tab.id !== "guide-id") {
+			if (wantOpen && tab?.id != null) {
 				try {
-					if (tab.kind === "guide" && typeof service.openTab === "function") service.openTab(tab.id);
-					else if (tab.kind !== "guide" && typeof service.focus === "function") service.focus(tab.id);
+					if (typeof service.focus === "function") service.focus(tab.id);
+					if (typeof service.openTab === "function") {
+						if (tab.kind === "guide") service.openTab(tab.id === "guide-id" ? "guide" : tab.id);
+						else if (tab.id === "guide-id") service.openTab("guide");
+					}
 				} catch {
 					// Unknown tab id.
 				}
@@ -3319,6 +3341,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				setPlace: (next) => { place = next; placeRef.current = next; },
 				pushNav: (next) => remember(next, "pushState"),
 				pushOverlayStub: (depth) => remember(placeRef.current, "pushState", "overlay", { depth }),
+				replaceOverlayStub: (depth) => remember(placeRef.current, "replaceState", "overlay", { depth }),
 				replaceTopNav: (next) => remember(next, "replaceState"),
 			});
 			const stored = history?.state;
