@@ -1179,15 +1179,16 @@ export class TelegramBot {
     }
     const facts = await this.collectFacts(chatId, messages)
     let offered = await this.settingsOffered(chatId)
-    if (options.frozenOffered !== undefined) {
-      offered = options.frozenOffered
-    } else if (options.edit !== undefined) {
-      const frozen = this.menus.latestSettingsOffered(chatId)
+    if (options.edit !== undefined) {
+      const frozen = options.frozenOffered ?? this.menus.latestSettingsOffered(chatId)
       if (frozen !== undefined) offered = frozen
     }
     const model = facts?.model
     const tier = this.contextTierOf(model)
     let contextMenuId
+    if (offered.context === true && (!Array.isArray(tier?.tiers) || tier.tiers.length < 2)) {
+      offered = { ...offered, context: false }
+    }
     if (offered.context === true && tier?.tiers !== undefined) {
       contextMenuId = this.menus.put(chatId, {
         kind: 'context-tiers',

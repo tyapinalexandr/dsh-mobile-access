@@ -13,7 +13,7 @@ import { homedir } from 'node:os'
 
 import { CHAT_RECORD, RESTART_NOTICE_RECORD, RESTART_NOTICE_TTL_MS, createTelegramBot } from '../bot-runtime.js'
 import {
-  MENU_CAP, MENU_TTL_MS, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
+  MENU_CAP, MENU_TTL_MS, MenuStore, botCommands, botMessages, commandPayload, accessNeedsConfirm, presetLabel,
   renderAccessMenu, renderFastMenu, renderStatus, renderStatusFacts, renderSettings, renderContextTiersMenu,
   renderAgentPresetsMenu, agentPresetDisplayName, formatTokenCount, formatContextStatusLine, resolvePreferredContextTier,
   readContextPreference, formatContextDefaultLabel,
@@ -4929,6 +4929,34 @@ scenario('settings-ack-after-preset', async () => {
   const text = String(edited?.params?.text ?? '')
   assert.ok(text.startsWith(presetAck), `banner must start with preset ack, got: ${text.slice(0, 120)}`)
   assert.match(text, /\n\n⚙️ Chat settings/)
+})
+
+scenario('settings-frozen-context-hides-without-tiers', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const contextBtn = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:nav$/))
+  assert.ok(contextBtn, 'context button is offered on first draw')
+  const origTier = world.bot.contextTierOf.bind(world.bot)
+  world.bot.contextTierOf = () => ({ offered: false, tiers: [] })
+  const refresh = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':r'))
+  await world.bot.handle(readUpdate(press('42', '42', refresh.callback_data)))
+  const staleContext = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:nav$/))
+  assert.equal(staleContext, undefined, 'settings-frozen-context-hides-without-tiers: no dead context row after refresh')
+  world.bot.contextTierOf = origTier
+})
+
+scenario('menu-store-latest-offered', () => {
+  const store = new MenuStore({ ttlMs: 1000, now: () => 0 })
+  store.put('99', { kind: 'settings', offered: { context: false } })
+  store.now = () => 1
+  store.put('99', { kind: 'settings', offered: { context: true } })
+  const latest = store.latestSettingsOffered('99')
+  assert.equal(latest?.context, true, 'latestSettingsOffered picks the newest menu')
+  store.now = () => 2001
+  assert.equal(store.latestSettingsOffered('99'), undefined, 'latestSettingsOffered drops expired menus')
 })
 
 scenario('settings-refresh-frozen-layout', async () => {

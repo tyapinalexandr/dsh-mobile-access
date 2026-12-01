@@ -1568,13 +1568,12 @@ export function renderSettings ({ facts, menuId, messages, offered = {}, context
   lines.push('', messages.settingsScopeNote)
   const rows = []
   rows.push(button(messages.settingsModelButton, `s:${menuId}:m`))
-  if (offered.context === true) {
+  if (offered.context === true && typeof contextMenuId === 'string' && contextMenuId !== '') {
     const tier = typeof facts?.contextTierLabel === 'string' && facts.contextTierLabel !== ''
       ? facts.contextTierLabel
       : messages.headerUnknown
     const label = messages.contextButton.replace('{tier}', tier)
-    const target = typeof contextMenuId === 'string' && contextMenuId !== '' ? contextMenuId : menuId
-    rows.push(button(label, `k:${target}:nav`))
+    rows.push(button(label, `k:${contextMenuId}:nav`))
   }
   if (offered.agentPreset === true) {
     const mode = typeof facts?.agentPreset === 'string' && facts.agentPreset !== ''

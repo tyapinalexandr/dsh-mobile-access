@@ -2262,8 +2262,13 @@ async function pickerScenarios () {
   }
 
   const warnings = []
+  const telegramWarnings = []
   const realWarn = ctx.logger.warn
-  ctx.logger.warn = (line) => warnings.push(String(line))
+  ctx.logger.warn = (line) => {
+    const text = String(line)
+    warnings.push(text)
+    if (text.startsWith('mobile access: telegram bot:')) telegramWarnings.push(text)
+  }
 
   // One delivery, shaped as Telegram sends it: a live body stream and the secret
   // header the route admits.
@@ -2544,6 +2549,11 @@ async function pickerScenarios () {
     )
     assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
 
+    const briefLoadingText = (call) => {
+      const text = String(call.body?.text ?? '')
+      return /still loading|ещё загружается|Could not handle|Не удалось обработать/i.test(text)
+    }
+
     const realReadRecord = ctx.credentials.readRecord
     outbound.length = 0
     warnings.length = 0
@@ -2555,17 +2565,37 @@ async function pickerScenarios () {
       await deliver(message('/status'))
       await settle()
       assert.equal(
-        outbound.some((call) => (
-          call.method === 'sendMessage'
-          && /still loading|ещё загружается/i.test(String(call.body?.text ?? ''))
-        )),
-        true,
-        'grant-store-cold: premount brief reply still answers when the allowlist cannot be read yet',
+        outbound.some((call) => call.method === 'sendMessage' && briefLoadingText(call)),
+        false,
+        'grant-store-cold: allowlisted owner gets no reply when the allowlist is unreadable',
+      )
+      assert.match(warnings.join('\n'), /allowlist unreadable/)
+      outbound.length = 0
+      warnings.length = 0
+      await deliver(message('/status', { userId: 43 }))
+      await settle()
+      assert.equal(
+        outbound.some((call) => call.method === 'sendMessage' && briefLoadingText(call)),
+        false,
+        'grant-store-cold-stranger: stranger gets no reply when the allowlist is unreadable',
       )
       assert.match(warnings.join('\n'), /allowlist unreadable/)
     } finally {
       ctx.credentials.readRecord = realReadRecord
     }
+
+    outbound.length = 0
+    warnings.length = 0
+    savedRefs.delete(REF)
+    await deliver(message('/status'))
+    await settle()
+    assert.equal(
+      outbound.some((call) => call.method === 'sendMessage' && briefLoadingText(call)),
+      false,
+      'premount-no-token: no reply when the bot token is not configured',
+    )
+    assert.match(warnings.join('\n'), /reason=no-token/)
+    savedRefs.set(REF, TOKEN)
 
     outbound.length = 0
     warnings.length = 0
@@ -2613,6 +2643,20 @@ async function pickerScenarios () {
       'premount brief replies stay silent outside the allowlist',
     )
     assert.match(warnings.join('\n'), /arrived before bot runtime mounted/)
+
+    assert.ok(telegramWarnings.length > 0, 'telegram-log-hygiene: premount/handle paths logged warnings')
+    const assertTelegramLogHygiene = (lines) => {
+      const blob = lines.join('\n')
+      for (const line of lines) {
+        assert.match(line, /^mobile access: telegram bot:/, 'telegram-log-hygiene: telegram path uses the bot prefix')
+      }
+      assert.doesNotMatch(blob, /chat=\S|user=\S/, 'telegram-log-hygiene: no chat or user ids in logs')
+      assert.equal(blob.includes(TOKEN), false, 'telegram-log-hygiene: no bot token in logs')
+      assert.doesNotMatch(blob, new RegExp(HANDLE_PROBE_MESSAGE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'telegram-log-hygiene: no raw error text in logs')
+      assert.doesNotMatch(blob, /\b42\b/, 'telegram-log-hygiene: no numeric chat id in logs')
+    }
+    assertTelegramLogHygiene(telegramWarnings)
+    assert.doesNotMatch(telegramWarnings.join('\n'), /mobile access: Telegram /, 'telegram-log-hygiene: no legacy Telegram prefix on the bot channel')
   } finally {
     globalThis.fetch = realFetch
     ctx.logger.warn = realWarn

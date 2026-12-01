@@ -2651,7 +2651,7 @@ export async function apply (ctx) {
       // resetting the delivery queue.
       const settleMenu = async (token) => {
         const chats = await readTelegramUsers(ctx.credentials).catch((cause) => {
-          ctx.logger.warn(`mobile access: could not read the allowed Telegram accounts: ${firstLine(cause)}`)
+          logTelegramBot(ctx.logger, `could not read the allowed Telegram accounts: ${errorKind(cause)}`)
           return []
         })
         // The identity of one check: another bot or another allowlist makes the
@@ -2792,9 +2792,9 @@ export async function apply (ctx) {
     let allowed
     try {
       allowed = await readTelegramUsers(ctx.credentials)
-    } catch (cause) {
-      logTelegramBot(ctx.logger, `brief webhook reply allowlist unreadable path=${path} error=${errorKind(cause)}`)
-      allowed = undefined
+    } catch {
+      logTelegramBot(ctx.logger, 'brief webhook reply allowlist unreadable')
+      return
     }
     if (allowed !== undefined && !isAllowedUser(update.userId, allowed)) {
       logTelegramBot(ctx.logger, `brief webhook reply suppressed path=${path} reason=not-allowlisted`)
@@ -3945,7 +3945,7 @@ export async function apply (ctx) {
     if (!verified.ok) {
       // The reason names the check, not the payload: the log is not the place for
       // a signed user object.
-      ctx.logger.warn(`mobile access: a Mini App launch was refused: ${describeInitDataFailure(verified.reason)}`)
+      logTelegramBot(ctx.logger, `Mini App launch refused reason=${String(verified.reason)}`)
       reply(400, 'refused', MINI_APP_TEXTS.refused)
       return
     }
@@ -3957,7 +3957,7 @@ export async function apply (ctx) {
     try {
       allowed = await readTelegramUsers(ctx.credentials)
     } catch (cause) {
-      ctx.logger.warn(`mobile access: the Telegram allowlist cannot be read: ${firstLine(cause)}`)
+      logTelegramBot(ctx.logger, `Mini App allowlist unreadable: ${errorKind(cause)}`)
       reply(403, 'denied', texts.denied)
       return
     }
