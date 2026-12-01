@@ -967,8 +967,13 @@ function navigationHost (options = {}) {
       if (name === 'layout') {
         return {
           toggleSidebar () {
-            log.push('toggle')
-            frame.collapsed = !frame.collapsed
+            const apply = () => {
+              log.push('toggle')
+              frame.collapsed = !frame.collapsed
+            }
+            if (options.deferToggle === 'microtask') queueMicrotask(apply)
+            else if (options.deferToggle === 'timeout') setTimeout(apply, 0)
+            else apply()
           },
           selectPanel (id) {
             log.push(['panel', id])
@@ -1317,6 +1322,7 @@ function act (host, change) {
       ctrlKey: false,
       timeStamp: partial.time,
       target: null,
+      isTrusted: true,
       preventDefault () {},
     })
   }
@@ -1368,6 +1374,7 @@ function act (host, change) {
       ctrlKey: false,
       timeStamp: partial.time,
       target: null,
+      isTrusted: true,
       preventDefault () {},
     })
   }
@@ -1386,6 +1393,186 @@ function act (host, change) {
   assert.equal(step.exited, false)
   assert.deepEqual(log.splice(0), ['toggle'])
   assert.equal(frame.collapsed, true, 'Back closes the panel a swipe opened')
+  handle.stop()
+}
+
+function macInstalled (extra = {}) {
+  return {
+    width: 1200,
+    coarse: false,
+    drawer: false,
+    displayMode: 'standalone',
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/17.5 Safari/605.1.15',
+    ...extra,
+  }
+}
+
+function sectionSet (order, activeId, schedule) {
+  const buttons = order.map((id) => ({
+    id,
+    clicks: 0,
+    current: id === activeId ? 'true' : null,
+    getAttribute (name) {
+      if (name === 'aria-current') return this.current
+      if (name === 'type') return 'button'
+      return null
+    },
+    click () {
+      const apply = () => {
+        for (const button of buttons) button.current = button === this ? 'true' : null
+        this.clicks += 1
+      }
+      if (typeof schedule === 'function') schedule(apply)
+      else apply()
+    },
+  }))
+  const rows = order.map((id, index) => ({ id, order: index * 10 }))
+  const slots = {
+    entries (name) {
+      if (name !== 'settings.section') return []
+      return rows.map((row) => ({ options: { id: row.id, order: row.order } }))
+    },
+  }
+  return { buttons, slots }
+}
+
+function sendWheel (host, partial) {
+  host.dispatch('wheel', {
+    deltaX: partial.deltaX,
+    deltaY: partial.deltaY ?? 0,
+    deltaMode: 0,
+    ctrlKey: false,
+    timeStamp: partial.time,
+    target: null,
+    isTrusted: partial.trusted !== false,
+    preventDefault () {},
+  })
+}
+
+function settle () {
+  return new Promise((resolve) => setTimeout(resolve, 0))
+}
+
+// r4: a trackpad gesture does not need a recent click. userActivation.isActive
+// is already false, which is where a wheel sits a few seconds after the last tap.
+{
+  const order = ['general', 'models', 'agent', 'mobile-access']
+  const { buttons, slots } = sectionSet(order, 'general')
+  const { host, ctx, dialog, world } = navigationHost({ ...macInstalled(), buttons, slots })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  act(host, () => { world.settings = true })
+  const opened = host.history.pushes
+  assert.equal(host.history.state.place.settings, 'general')
+  host.navigator.userActivation.isActive = false
+  const swipeSection = (time) => {
+    sendWheel(host, { deltaX: 45, deltaY: 0, time, trusted: true })
+    sendWheel(host, { deltaX: 45, deltaY: 0, time: time + 16, trusted: true })
+  }
+  swipeSection(400)
+  assert.equal(buttons[1].clicks, 1, 'the idle trackpad gesture still reaches Models')
+  assert.equal(host.history.pushes, opened + 1, 'a trackpad section swipe records a step while user activation is idle')
+  swipeSection(900)
+  swipeSection(1400)
+  assert.equal(host.history.pushes, opened + 3, 'three idle trackpad swipes record three section steps')
+  let step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.equal(buttons[2].clicks, 2, 'Back from the last idle swipe returns to the section before it')
+  step = goBack(host)
+  assert.equal(buttons[1].clicks, 2, 'Back returns through the idle swipes to Models')
+  step = goBack(host)
+  assert.equal(buttons[0].clicks, 1, 'Back returns through the idle swipes to General')
+  step = goBack(host)
+  assert.equal(dialog.clicks, 1, 'the next Back closes Settings after the idle swipes')
+  assert.equal(world.settings, false)
+  handle.stop()
+}
+
+// r4: opening the panel with the trackpad, with no recent click.
+{
+  const { log, frame, host, ctx } = navigationHost(macInstalled({ userActivation: { isActive: false } }))
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  sendWheel(host, { deltaX: -45, deltaY: 0, time: 400, trusted: true })
+  sendWheel(host, { deltaX: -45, deltaY: 0, time: 416, trusted: true })
+  assert.equal(frame.collapsed, false, 'the idle trackpad swipe opens the panel')
+  assert.equal(host.history.pushes, 1, 'a trackpad swipe records the open panel while user activation is idle')
+  const step = goBack(host)
+  assert.equal(step.exited, false)
+  assert.deepEqual(log.splice(0), ['toggle', 'toggle'])
+  assert.equal(frame.collapsed, true, 'Back closes the panel a swipe opened while user activation was idle')
+  handle.stop()
+}
+
+// r4: a scripted wheel or touch is not a user action, even when the screen changes.
+{
+  const order = ['general', 'models', 'agent']
+  const { buttons, slots } = sectionSet(order, 'general')
+  const { host, ctx, world } = navigationHost({ buttons, slots })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  act(host, () => { world.settings = true })
+  const opened = host.history.pushes
+  sendWheel(host, { deltaX: 45, deltaY: 0, time: 400, trusted: false })
+  sendWheel(host, { deltaX: 45, deltaY: 0, time: 416, trusted: false })
+  assert.equal(buttons[1].clicks, 1, 'the untrusted trackpad gesture still reaches the next section')
+  assert.equal(host.history.pushes, opened, 'an untrusted trackpad gesture does not record a step')
+  handle.stop()
+}
+
+{
+  const { log, frame, host, ctx } = navigationHost()
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  const down = touch(80, 40)
+  down.isTrusted = false
+  const move = touch(200, 42)
+  move.isTrusted = false
+  host.dispatch('touchstart', down)
+  host.dispatch('touchmove', move)
+  host.dispatch('touchend', { type: 'touchend', isTrusted: false, touches: [] })
+  assert.deepEqual(log, ['toggle'], 'the untrusted touch still opens the panel')
+  assert.equal(frame.collapsed, false)
+  assert.equal(host.history.pushes, 0, 'an untrusted touch gesture does not record a step')
+  handle.stop()
+}
+
+// r4: the shell paints the new section after the handler, in a microtask.
+{
+  const order = ['general', 'models', 'agent']
+  const { buttons, slots } = sectionSet(order, 'general', (apply) => queueMicrotask(apply))
+  const { host, ctx, world } = navigationHost({ buttons, slots })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  act(host, () => { world.settings = true })
+  const opened = host.history.pushes
+  sendWheel(host, { deltaX: 45, deltaY: 0, time: 400, trusted: true })
+  sendWheel(host, { deltaX: 45, deltaY: 0, time: 416, trusted: true })
+  await settle()
+  assert.equal(buttons[1].clicks, 1, 'the section click lands after the gesture')
+  assert.equal(host.history.pushes, opened + 1, 'a section painted after the gesture records one step')
+  assert.equal(host.history.state.place.settings, 'models', 'the recorded step is the section painted after the gesture')
+  queueMicrotask(() => { buttons[1].current = 'true' })
+  await settle()
+  assert.equal(host.history.pushes, opened + 1, 'a second paint of the same section does not record another step')
+  handle.stop()
+}
+
+// r4: the shell paints the open panel after the handler, on a timer.
+{
+  const { frame, host, ctx } = navigationHost({ deferToggle: 'timeout' })
+  bind(host)
+  const handle = installNavigationGestures(ctx, undefined, host)
+  sendWheel(host, { deltaX: -45, deltaY: 0, time: 400, trusted: true })
+  sendWheel(host, { deltaX: -45, deltaY: 0, time: 416, trusted: true })
+  assert.equal(frame.collapsed, true, 'the panel is still shut inside the gesture')
+  assert.equal(host.history.pushes, 0, 'the gesture does not record the panel before it paints')
+  await settle()
+  assert.equal(frame.collapsed, false)
+  assert.equal(host.history.pushes, 1, 'a panel painted after the swipe records one step')
+  setTimeout(() => { frame.collapsed = false }, 0)
+  await settle()
+  assert.equal(host.history.pushes, 1, 'a second paint of the open panel does not record another step')
   handle.stop()
 }
 

@@ -395,10 +395,13 @@ saving the bot token or the account list cannot change them.
   steps in reverse and leaves the app only from the first screen. Forward
   restores the later step and does not add an entry. A step is a tap, a click,
   a key, or a gesture that fired — a swipe that changes the Settings section,
-  or a swipe that opens or closes the panel. A vertical scroll and the inertial
-  tail are not that gesture, so they add no step. A change the page makes
-  by itself joins a step only when it arrives within a moment of one of those
-  actions. Back ends that moment, so a late update adds nothing and does not
+  or a swipe that opens or closes the panel. The gesture counts when its wheel
+  or touch is a real user event, including long after the last click; a scripted
+  event does not. The screen is read again just after the gesture, so a paint
+  that lands then is still that one step, and painting the same screen again
+  does not add another. A vertical scroll and the inertial tail are not that
+  gesture, so they add no step. A change the page makes by itself joins a step
+  only when it arrives within a moment of one of those actions. Back ends that moment, so a late update adds nothing and does not
   discard Forward; with no recent action the next tap records the screen as it
   stands. Back moves through Settings one section at a time
   and closes the dialog when it reaches the step from before Settings opened.
@@ -1002,8 +1005,11 @@ network gets its Wi-Fi link back without pressing **Try again**.
   keep in sync in two places.
 - In-app Back records a step from a real user action: a tap, a click, a key,
   or a gesture that fired (a swipe that changes the Settings section, or a
-  swipe that opens or closes the panel). A vertical scroll and the inertial
-  tail of a swipe do not. A change the page makes on its own joins that step
+  swipe that opens or closes the panel). The gesture counts when its wheel or
+  touch is a real user event, including long after the last click; a scripted
+  event does not. The screen is read again just after the gesture, so a paint
+  that lands then is still that one step, and painting the same screen again
+  does not add another. A vertical scroll and the inertial tail of a swipe do not. A change the page makes on its own joins that step
   when it arrives within a moment of the action. Back ends that moment, so a late update does
   not add a step and does not discard Forward. With no recent action the change
   waits, and the next tap records the screen as it stands. Back from the

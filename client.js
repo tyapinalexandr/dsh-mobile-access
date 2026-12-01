@@ -1040,7 +1040,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const shut = drawerShut();
 				if (shut === undefined) return reset();
 				if (settingsRoot(document) != null) return reset();
-				if ((shut ? dx > 0 : dx < 0) && toggle()) recordUserGesture();
+				if ((shut ? dx > 0 : dx < 0) && toggle()) recordUserGesture(event);
 				reset();
 			};
 
@@ -1928,7 +1928,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (fromEdge && verdict.direction === "right") return reset();
 				if (settingsRoot(view.document) != null) return reset();
 				if (scrollableAncestor(origin, verdict.direction) != null) return reset();
-				if (menuSwipeWanted(view.document, verdict.direction) && toggleSidebar(ctx)) recordUserGesture();
+				if (menuSwipeWanted(view.document, verdict.direction) && toggleSidebar(ctx)) recordUserGesture(event);
 				reset();
 			};
 			const passive = { passive: true };
@@ -1977,7 +1977,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				});
 				wheelState = result.state;
 				if (result.prevent === true && typeof event.preventDefault === "function") event.preventDefault();
-				if (result.fire != null && menuSwipeWanted(view.document, result.fire.direction) && toggleSidebar(ctx)) recordUserGesture();
+				if (result.fire != null && menuSwipeWanted(view.document, result.fire.direction) && toggleSidebar(ctx)) recordUserGesture(event);
 			};
 			return listen(win, "wheel", onWheel, { passive: false });
 		}
@@ -2024,7 +2024,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (verdict.kind === "pending") return;
 				decided = true;
 				if (verdict.kind === "swipe" && scrollableAncestor(origin, verdict.direction) == null) {
-					if (applySettingsSwipe(view.document, verdict.direction, settingsSectionRows(ctx)) >= 0) recordUserGesture();
+					if (applySettingsSwipe(view.document, verdict.direction, settingsSectionRows(ctx)) >= 0) recordUserGesture(event);
 				}
 				reset();
 			};
@@ -2053,7 +2053,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				});
 				wheelState = result.state;
 				if (result.prevent === true && typeof event.preventDefault === "function") event.preventDefault();
-				if (result.fire != null && applySettingsSwipe(view.document, result.fire.direction, settingsSectionRows(ctx)) >= 0) recordUserGesture();
+				if (result.fire != null && applySettingsSwipe(view.document, result.fire.direction, settingsSectionRows(ctx)) >= 0) recordUserGesture(event);
 			};
 			const passive = { passive: true };
 			const stops = [
@@ -2269,12 +2269,14 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		/**
 		 * A gesture that has already fired is the user action. The wheel
 		 * sample is not a click, and the click a section swipe synthesises
-		 * is not trusted, so {@link installBackInApp} records from here.
-		 * No listener is installed until Back itself is.
+		 * is not trusted, so {@link installBackInApp} records from the
+		 * original wheel or touch. No listener is installed until Back itself is.
+		 *
+		 * @param {object | null | undefined} event
 		 */
-		function recordUserGesture() {
+		function recordUserGesture(event) {
 			const fn = onUserGesture;
-			if (typeof fn === "function") fn();
+			if (typeof fn === "function") fn(event);
 		}
 
 		/**
@@ -2293,12 +2295,14 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * A click is read on the way back up, after the shell has applied it.
 		 * `pointerdown` only notes the time, so a session list that updates in
 		 * the same turn can still record the step. A gesture records when the
-		 * decision has fired — the section changed, or the panel opened or
-		 * closed. The wheel sample is not a click, and the click the gesture
-		 * synthesises is not a trusted one, so neither of those events can
-		 * record the step. Back clears the note: a store that publishes
-		 * afterwards must not push, or it would drop the entries Forward
-		 * still has.
+		 * decision has fired. Its own wheel or touch is the trusted event:
+		 * a wheel does not start `navigator.userActivation`, so a swipe a few
+		 * seconds after the last click is still a step, and a scripted event
+		 * is not. The shell paints the section and the panel after this
+		 * handler returns, so the place is read again on the microtask and on
+		 * the next turn; the same screen twice is still one step. Back clears
+		 * the note: a store that publishes afterwards must not push, or it
+		 * would drop the entries Forward still has.
 		 *
 		 * @param {object} ctx
 		 * @param {object} view
@@ -2345,16 +2349,29 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (sameNavigationPlace(next, place)) return;
 				remember(next, "pushState");
 			};
-			const onGesture = () => {
-				if (restoring) return;
-				if (activationOf(view) === false) return;
-				// The decision has landed. A store that publishes in this
-				// moment joins the step, as it would after a tap. Back
-				// clears the note, so a late update cannot cut off Forward.
+			let disposed = false;
+			const timers = [];
+			const onGesture = (event) => {
+				if (disposed || restoring) return;
+				// Trust the wheel or touch that fired the gesture. userActivation
+				// stays false for a wheel, including seconds after the last click.
+				if (event?.isTrusted !== true) return;
 				activatedAt = Date.now();
-				const next = readNavigationPlace(ctx, view);
-				if (sameNavigationPlace(next, place)) return;
-				remember(next, "pushState");
+				const read = () => {
+					if (disposed || restoring) return;
+					// Back zeroes the note. A read that was already queued must
+					// not push the screen it lands on, or it would cut off Forward.
+					if (!(Date.now() - activatedAt <= 1500)) return;
+					const next = readNavigationPlace(ctx, view);
+					if (sameNavigationPlace(next, place)) return;
+					remember(next, "pushState");
+				};
+				// The shell's own click applies at once in tests. React paints
+				// data-sidebar-collapsed and aria-current after this handler:
+				// a microtask for a discrete flush, a timer for the scheduler.
+				read();
+				queueMicrotask(read);
+				timers.push(setTimeout(read, 0));
 			};
 			onUserGesture = onGesture;
 			const onPop = (event) => {
@@ -2398,7 +2415,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			watch(serviceOf(ctx, "sessions")?.list);
 			watch(serviceOf(ctx, "layout")?.panelInfo);
 			return () => {
+				disposed = true;
 				if (onUserGesture === onGesture) onUserGesture = null;
+				for (const timer of timers) clearTimeout(timer);
 				for (const stop of stops) stop();
 			};
 		}
