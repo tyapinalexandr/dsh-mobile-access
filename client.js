@@ -3175,14 +3175,15 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (mounted != null && typeof mounted.subscribe === "function" && target.rightbar !== "none") {
 				let seen = false;
 				try {
-					const stop = mounted.subscribe(() => {
+					let unsubscribe = () => {};
+					unsubscribe = mounted.subscribe(() => {
 						if (seen) return;
 						seen = true;
-						stop();
+						unsubscribe();
 						if (onMountedWait != null) onMountedWait(null);
 						queueMicrotask(runFinish);
 					});
-					if (onMountedWait != null && !seen) onMountedWait(stop);
+					if (onMountedWait != null && !seen) onMountedWait(unsubscribe);
 				} catch {
 					queueMicrotask(runFinish);
 				}

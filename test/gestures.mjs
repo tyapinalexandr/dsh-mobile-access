@@ -2762,6 +2762,7 @@ async function test14_session_restore_generations () {
             subscribe (fn) {
               const gen = subscribeGens += 1
               const stop = () => { mountStops.push(gen) }
+              // Already mounted: useSyncExternalStore may notify during subscribe.
               fn()
               return stop
             },
@@ -2782,9 +2783,14 @@ async function test14_session_restore_generations () {
     }
     hostS.dispatch('popstate', { type: 'popstate', state: { ma: 'nav', place: placeRestore, seq: hostS.history.state.seq } })
     await settle()
-    assert.deepEqual(mountStops, [], 'test 14 synchronous mounted notify leaves no pending wait handle')
+    assert.equal(subscribeGens, 1, 'test 14 sync mounted store opens one subscription')
+    assert.deepEqual(mountStops, [], 'test 14 sync mounted notify during subscribe uses noop unsubscribe')
     handleS.stop()
-    assert.deepEqual(mountStops, [], 'test 14 stop after sync mount does not double-unsubscribe pending handle')
+    assert.deepEqual(
+      mountStops,
+      [],
+      'test 14 sync mounted notify does not re-register onMountedWait stop for dispose',
+    )
   }
   {
     const { host: host3, ctx: ctx3, world: world3 } = navigationHost()
