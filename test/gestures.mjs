@@ -1883,6 +1883,9 @@ async function test03_touchOpenR_narrow () {
     t += 16
   }
   assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 quiet coast ×0.93 over scroller does not toggle R during quiet feed')
+  wheel({ deltaX: 60, deltaY: 0, time: t, target: scroller })
+  wheel({ deltaX: 60, deltaY: 0, time: t + 16, target: scroller })
+  assert.equal(log.filter((x) => x === 'toggleR').length, 0, 'test 5 M5 scroller branch keeps quiet tail from closing R after coast')
   handle.stop()
 }
 function test06_executePanelAction_sidebarRight () {

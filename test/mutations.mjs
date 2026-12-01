@@ -47,7 +47,6 @@ const mutations = [
 \t\t\t\t}`,
         `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
 \t\t\t\t\twheelState = null;
-\t\t\t\t\treturn;
 \t\t\t\t}`,
       ).replace(
         `if (scrollableAncestor(target, undefined) != null) {
@@ -56,7 +55,6 @@ const mutations = [
 \t\t\t\t}`,
         `if (scrollableAncestor(target, undefined) != null) {
 \t\t\t\t\twheelState = null;
-\t\t\t\t\treturn;
 \t\t\t\t}`,
       )
       return src.slice(0, start) + chunk + src.slice(end)
@@ -77,6 +75,23 @@ const mutations = [
       chunk = chunk.slice(0, fqStart)
         + `const feedQuiet = (_event) => {};`
         + chunk.slice(fqEnd)
+      chunk = chunk.replace(
+        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t\treturn;
+\t\t\t\t}`,
+        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t}`,
+      ).replace(
+        `if (scrollableAncestor(target, undefined) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t\treturn;
+\t\t\t\t}`,
+        `if (scrollableAncestor(target, undefined) != null) {
+\t\t\t\t\tfeedQuiet(event);
+\t\t\t\t}`,
+      )
       return src.slice(0, start) + chunk + src.slice(end)
     },
     testHint: '5',
