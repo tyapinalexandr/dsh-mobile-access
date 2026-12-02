@@ -8,8 +8,6 @@ export const PLAN_3_4_EN = {
   settingsCommand: '/settings — chat settings',
   menuSettingsButton: 'Chat settings',
   settingsTitle: '⚙️ Chat settings',
-  settingsScopeNote:
-    'The context window and Fast mode apply to this model in every chat. Fast mode is changed in /model.',
   settingsModelButton: '🧠 Model and thinking',
   settingsRefresh: '🔄 Refresh',
   settingsBusy: 'The previous tap is still being handled.',
@@ -70,8 +68,6 @@ export const PLAN_3_4_RU = {
   settingsCommand: '/settings — настройки чата',
   menuSettingsButton: 'Настройки чата',
   settingsTitle: '⚙️ Настройки чата',
-  settingsScopeNote:
-    'Окно и Быстрый — общие для этой модели во всех чатах. Быстрый меняется в /model.',
   settingsModelButton: '🧠 Модель и размышление',
   settingsRefresh: '🔄 Обновить',
   settingsBusy: 'Предыдущее нажатие ещё выполняется.',

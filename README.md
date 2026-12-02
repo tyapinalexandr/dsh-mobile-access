@@ -643,8 +643,8 @@ Telegram redeliver the same update; the secret Telegram must present in
 | `/stop` | cancel the running turn |
 | `/model` | pick a model, its thinking level when the model offers one, then fast mode when the provider offers it for that model |
 | `/access` | permission mode for the bound chat; only while `permissionPresets` is composed |
-| `/status` | the chat in effect, its model, context window, thinking, fast mode, and what it is doing; a **Chat settings** button opens the same overview as `/settings` |
-| `/settings` | change the context window (global per model), agent mode, teamwork, model and permission mode from the phone |
+| `/status` | the chat in effect, its model, context window, thinking, fast mode, and what it is doing; a **Chat settings** button opens `/settings` |
+| `/settings` | a short card for this chat, then the same buttons: context window (global per model), agent mode, teamwork, model and permission mode |
 | `/chats` | list this machine's chats and switch to one |
 | `/archive` | list the archived chats; picking one restores it and switches to it |
 | `/restart` | restart the desktop app; only while a restart is available |
@@ -654,6 +654,30 @@ The order is the order of the command menu and of the buttons under the help
 text: what a turn needs first, then what describes it, then the lists and the
 help. `/restart` sits just before `/help` when it is present, and it is not one
 of those buttons.
+
+`/settings` stays one message and is edited in place, including after **Refresh**.
+The card is the chat title, `area:` and the directory, then one line
+`Name · window · effort · fast` (the window, the effort and `fast` only when
+that fact is present), then the access value, the agent mode as DSH names it,
+and agent teamwork on or off. It does not prefix Chat, Model, Access or Agent
+mode, and it does not say that the window and fast mode are shared across chats.
+The buttons under the card are unchanged.
+
+Choosing from a list removes that list: chats (including another page), the
+archive, workspaces, models, a thinking level, fast mode, access and its
+confirmation, and agent modes. The bot deletes the message. The button toast
+names what was chosen: "Now working in" plus the chat title, the same for a
+restored archive chat, "New chat in" plus the workspace name, and fast mode on
+or off plus the model name. When Telegram will not delete the list — the
+message is older than 48 hours, or the call fails for any other reason — the
+bot edits it down to one short line and does not tell the chat, or the log,
+that the delete failed. Turning a page leaves the list where it is. Context tiers open by replacing the
+`/settings` text; the choice writes `/settings` back into that same message.
+Changing the agent mode edits the `/settings` message that opened the list and
+deletes the list. It does not turn the list into a second settings card. A
+workspace create that fails — the folder could not be attached, it is missing,
+or the Host refused — leaves that sentence on the same message. The button was
+already answered with "creating", so deleting the menu would hide the failure.
 
 If the Host does not expose the workspace registry, `/workspace` answers that the
 list is unavailable (in Russian: «недоступно»). The command stays in the menu;
