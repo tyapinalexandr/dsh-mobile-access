@@ -2857,6 +2857,47 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return false;
 		}
 
+		/**
+		 * The plugin page's own back control, one level at a time.
+		 *
+		 * A package, a row and an item each render a crumb as the first button of
+		 * `[data-window-drag]`. The "more" list does the same. The plugin list's
+		 * header is also a drag bar, but it contains `[data-plugin-header-part]`,
+		 * so it is not a back control. Detail wins over the more-list header when
+		 * both are on screen.
+		 *
+		 * @param {Document | object | null | undefined} doc
+		 */
+		function pluginPageBackButton(doc) {
+			if (doc == null || typeof doc.querySelector !== "function") return null;
+			const buttonIn = (scope) => {
+				if (scope == null || scope.isConnected === false || typeof scope.querySelector !== "function") return null;
+				if (scope.querySelector("[data-plugin-header-part]") != null) return null;
+				const button = scope.querySelector("button");
+				if (button == null || typeof button.click !== "function") return null;
+				return button;
+			};
+			for (const sel of ["[data-plugin-row-detail]", "[data-plugin-item-detail]", "[data-plugin-detail]"]) {
+				const root = doc.querySelector(sel);
+				if (root == null || root.isConnected === false) continue;
+				const bar = typeof root.querySelector === "function" ? root.querySelector("[data-window-drag]") : null;
+				const button = buttonIn(bar ?? root);
+				if (button != null) return button;
+			}
+			if (typeof doc.querySelectorAll !== "function") return null;
+			let bars;
+			try {
+				bars = doc.querySelectorAll("[data-plugin-panel] [data-window-drag]");
+			} catch {
+				return null;
+			}
+			for (const bar of bars) {
+				const button = buttonIn(bar);
+				if (button != null) return button;
+			}
+			return null;
+		}
+
 		/** Top-level overlays only (§5.1 О5 — not nested under another overlay). */
 		function topLevelGestureOverlays(doc) {
 			if (doc == null || typeof doc.querySelectorAll !== "function") return [];
@@ -3473,6 +3514,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				}
 			};
 			let disposed = false;
+			let pluginBackUndo = 0;
 			const timers = [];
 			const commit = (event) => {
 				if (restoring) return;
@@ -3537,12 +3579,40 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const forward = hasBrowserIndex
 					? indexNow > historyIndex
 					: (typeof arrived?.seq === "number" && arrived.seq > curSeq);
+				if (pluginBackUndo > 0) {
+					pluginBackUndo -= 1;
+					if (hasBrowserIndex) historyIndex = indexNow;
+					else historyIndex += 1;
+					if (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);
+					return;
+				}
 				if (hasBrowserIndex) historyIndex = indexNow;
 				else if (forward) historyIndex += 1;
 				else historyIndex = Math.max(0, historyIndex - 1);
 				if (overlayBack.tryConsumePop(arrived, { forward })) {
 					if (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);
 					return;
+				}
+				if (!forward) {
+					const pageBack = pluginPageBackButton(view.document);
+					if (pageBack != null && typeof history?.forward === "function") {
+						let pressed = false;
+						try {
+							pageBack.click();
+							pressed = true;
+						} catch {
+							// The page refused. The history step below still applies.
+						}
+						if (pressed) {
+							pluginBackUndo += 1;
+							try {
+								history.forward();
+							} catch {
+								pluginBackUndo -= 1;
+							}
+							return;
+						}
+					}
 				}
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
 				dropPendingRestoreMount();

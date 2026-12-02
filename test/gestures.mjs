@@ -4517,6 +4517,118 @@ async function test29_listbox_not_overlay_static_and_picker () {
     'test 29 NM rule: non-modal dialog with listbox is gesture overlay',
   )
 }
+async function test31_plugin_page_back () {
+  const { log, frame, world, host, ctx } = navigationHost({
+    realisticPopstate: true,
+    width: 390,
+    drawer: true,
+    coarse: true,
+  })
+  enableRealisticPopstate(host)
+  const detailBack = {
+    clicks: 0,
+    click () {
+      this.clicks += 1
+      detail.connected = false
+    },
+  }
+  const rowBack = {
+    clicks: 0,
+    click () { this.clicks += 1 },
+  }
+  const detail = {
+    connected: false,
+    get isConnected () { return this.connected },
+    querySelector (sel) {
+      if (sel === '[data-window-drag]') return detailBar
+      if (sel === 'button') return detailBack
+      return null
+    },
+  }
+  const detailBar = {
+    get isConnected () { return detail.connected },
+    querySelector (sel) {
+      if (String(sel).includes('data-plugin-header-part')) return null
+      if (sel === 'button') return detailBack
+      return null
+    },
+  }
+  const row = {
+    connected: false,
+    get isConnected () { return this.connected },
+    querySelector (sel) {
+      if (sel === '[data-window-drag]') return rowBar
+      if (sel === 'button') return rowBack
+      return null
+    },
+  }
+  const rowBar = {
+    get isConnected () { return row.connected },
+    querySelector (sel) {
+      if (String(sel).includes('data-plugin-header-part')) return null
+      if (sel === 'button') return rowBack
+      return null
+    },
+  }
+  const listBar = {
+    isConnected: true,
+    querySelector (sel) {
+      if (String(sel).includes('data-plugin-header-part')) return { isConnected: true }
+      if (sel === 'button') return { click () { listBar.clicks += 1 } }
+      return null
+    },
+    clicks: 0,
+  }
+  const origQuery = host.document.querySelector.bind(host.document)
+  host.document.querySelector = (sel) => {
+    if (sel === '[data-plugin-row-detail]') return row.connected ? row : null
+    if (sel === '[data-plugin-item-detail]') return null
+    if (sel === '[data-plugin-detail]') return detail.connected ? detail : null
+    return origQuery(sel)
+  }
+  host.document.querySelectorAll = (sel) => {
+    if (sel === '[data-plugin-panel] [data-window-drag]' && !detail.connected && !row.connected) return [listBar]
+    return []
+  }
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+  act(host, () => { frame.collapsed = false })
+  await settle()
+  act(host, () => { frame.collapsed = true; world.panelId = 'plugins' })
+  await settle()
+  detail.connected = true
+  row.connected = true
+  log.length = 0
+  host.history.back()
+  await settle()
+  await settle()
+  assert.equal(rowBack.clicks, 1, 'test 31 Back inside a plugin row presses that row back button')
+  assert.equal(detailBack.clicks, 0, 'test 31 Back inside a plugin row does not skip to the package button')
+  assert.equal(world.panelId, 'plugins', 'test 31 Back inside a plugin keeps the plugins panel')
+  assert.equal(frame.collapsed, true, 'test 31 Back inside a plugin does not open the left drawer')
+  assert.deepEqual(log, [], 'test 31 Back inside a plugin does not move the shell')
+  row.connected = false
+  detail.connected = true
+  log.length = 0
+  host.history.back()
+  await settle()
+  await settle()
+  assert.equal(detailBack.clicks, 1, 'test 31 Back inside a plugin package presses the package back button')
+  assert.equal(world.panelId, 'plugins', 'test 31 Back inside a package keeps the plugins panel')
+  assert.equal(frame.collapsed, true, 'test 31 Back inside a package does not open the left drawer')
+  log.length = 0
+  host.history.back()
+  await settle()
+  await settle()
+  assert.equal(listBar.clicks, 0, 'test 31 Back on the plugin list does not press the list header')
+  assert.equal(world.panelId, null, 'test 31 Back on the plugin list leaves the panel')
+  assert.equal(frame.collapsed, false, 'test 31 Back on the plugin list restores the open drawer')
+  host.history.back()
+  await settle()
+  await settle()
+  assert.equal(frame.collapsed, true, 'test 31 the next Back closes the drawer and leaves the chat')
+  handle.stop()
+}
 async function runGestureTests () {
   const only = SCENARIO_ONLY
   if (only) {
@@ -4543,6 +4655,7 @@ async function runGestureTests () {
       27: () => test27_nav_back_pause_and_forward(),
       28: () => test28_command_listbox_overlay_back(),
       29: () => test29_listbox_not_overlay_static_and_picker(),
+      31: () => test31_plugin_page_back(),
     }
     const run = runners[only]
     assert.ok(typeof run === 'function', `unknown GESTURES_SCENARIO ${only}`)
@@ -4568,6 +4681,7 @@ async function runGestureTests () {
       ['27', () => test27_nav_back_pause_and_forward()],
       ['28', () => test28_command_listbox_overlay_back()],
       ['29', () => test29_listbox_not_overlay_static_and_picker()],
+      ['31', () => test31_plugin_page_back()],
     ]
     const failures = []
     for (const [id, run] of slices) {
@@ -4604,6 +4718,7 @@ async function runGestureTests () {
   await test27_nav_back_pause_and_forward()
   await test28_command_listbox_overlay_back()
   await test29_listbox_not_overlay_static_and_picker()
+  await test31_plugin_page_back()
   await test_edge_close_R_middle_and_anywhere_both_open()
   await test25_overlayLifecycle()
   await test12_tabChip_capture()
