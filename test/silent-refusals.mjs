@@ -1,9 +1,11 @@
 // Silence after the bot runtime is mounted.
 //
 // A group, a stranger and an unreadable allowlist used to be answered with a
-// sentence. They must produce no sendMessage and no text-bearing Telegram call,
-// and they must not run a turn. The owner's own private chat still gets the
-// reply it got before. The Bot API is a fetch stub: nothing here dials Telegram.
+// sentence. A refused message, including an edit, makes no Bot API call of any
+// method. A refused button is the exception: one `answerCallbackQuery` whose
+// body has no `text` field, so the spinner stops and no toast is shown. Nothing
+// is executed. The owner's own private chat still gets the reply it got before.
+// The Bot API is a fetch stub: nothing here dials Telegram.
 //
 //   node test/silent-refusals.mjs
 
@@ -124,18 +126,6 @@ function sendMessageTexts (calls) {
     .map((call) => call.params?.text)
 }
 
-/** Every Telegram call from one update that carried visible text. */
-function textBearing (calls) {
-  const found = []
-  for (const call of calls) {
-    const text = call.params?.text
-    if (typeof text === 'string' && text !== '') found.push({ method: call.method, text })
-    const markdown = call.params?.rich_message?.markdown
-    if (typeof markdown === 'string' && markdown !== '') found.push({ method: call.method, text: markdown })
-  }
-  return found
-}
-
 /**
  * The refusal must be logged, and the line must not carry the chat, the account,
  * the token or the message.
@@ -153,17 +143,22 @@ function assertQuietLogs (warnings, leaked) {
   }
 }
 
-/** One private text message, as Telegram delivers it. */
-function textMessage ({ chatId, userId, text, chatType }) {
-  return {
-    update_id: 1,
-    message: {
-      message_id: 7,
-      chat: { id: Number(chatId), type: chatType },
-      from: { id: Number(userId), language_code: 'en' },
-      text,
-    },
+/** One text message, or an edit of one, as Telegram delivers it. */
+function textMessage ({ chatId, userId, text, chatType, edited = false }) {
+  const message = {
+    message_id: 7,
+    chat: { id: Number(chatId), type: chatType },
+    from: { id: Number(userId), language_code: 'en' },
+    text,
   }
+  return edited
+    ? { update_id: 1, edited_message: message }
+    : { update_id: 1, message }
+}
+
+/** Method plus text, so a refusal sentence shows up in the assertion diff. */
+function callsOf (calls) {
+  return calls.map((call) => ({ method: call.method, text: call.params?.text }))
 }
 
 /** One pressed inline button. */
@@ -193,10 +188,10 @@ async function expectSilentMessage (label, options) {
     userId: options.userId,
     text: 'hello',
     chatType: options.chatType,
+    edited: options.edited === true,
   })))
   const added = world.calls.slice(world.mark)
-  assert.deepEqual(sendMessageTexts(added), [], `${label}: zero sendMessage`)
-  assert.deepEqual(textBearing(added), [], `${label}: no text-bearing Telegram call`)
+  assert.deepEqual(callsOf(added), [], `${label}: zero Bot API calls`)
   assert.deepEqual(world.executed, [], `${label}: nothing executed`)
   assert.deepEqual(world.writes, [], `${label}: nothing stored`)
   assert.ok(world.warnings.some((line) => options.log(line)), `${label}: refusal reason logged`)
@@ -219,13 +214,13 @@ async function expectSilentCallback (label, options) {
     chatType: options.chatType,
   })))
   const added = world.calls.slice(world.mark)
-  assert.deepEqual(sendMessageTexts(added), [], `${label}: zero sendMessage`)
-  assert.deepEqual(textBearing(added), [], `${label}: no text-bearing Telegram call`)
+  // `answerCallbackQuery` omits `text` unless it is a non-empty string, so a
+  // silent acknowledgement has no such field. The list is that one call.
+  assert.deepEqual(callsOf(added), [{ method: 'answerCallbackQuery', text: undefined }],
+    `${label}: only an empty answerCallbackQuery`)
+  assert.equal(Object.hasOwn(added[0].params, 'text'), false, `${label}: callback answer has no text field`)
   assert.deepEqual(world.executed, [], `${label}: nothing executed`)
   assert.deepEqual(world.writes, [], `${label}: nothing stored`)
-  const answers = added.filter((call) => call.method === 'answerCallbackQuery')
-  assert.equal(answers.length, 1, `${label}: the spinner is acknowledged`)
-  assert.equal(answers[0].params.text, undefined, `${label}: callback answer has no text`)
   assert.ok(world.warnings.some((line) => options.log(line)), `${label}: refusal reason logged`)
   assertQuietLogs(world.warnings, [TOKEN, 'hello', 'a:new', chatId, options.userId])
 }
@@ -284,6 +279,52 @@ scenario('unreadable callback after mount', async () => {
     usersThrow: true,
     log: (line) => line.startsWith('mobile access: telegram bot: allowlist unreadable:'),
   })
+})
+
+scenario('edited group message after mount', async () => {
+  for (const chatType of ['group', 'supergroup', 'channel']) {
+    await expectSilentMessage(`edited ${chatType} message after mount`, {
+      chatType,
+      userId: '42',
+      edited: true,
+      log: (line) => line === 'mobile access: telegram bot: private only',
+    })
+  }
+})
+
+scenario('edited outsider private message after mount', async () => {
+  await expectSilentMessage('edited outsider private message after mount', {
+    chatType: 'private',
+    userId: '99',
+    users: ['42'],
+    edited: true,
+    log: (line) => line === 'mobile access: telegram bot: denied',
+  })
+})
+
+scenario('edited owner private message', async () => {
+  const world = await mounted()
+  await world.bot.handle(readUpdate(textMessage({
+    chatId: '42',
+    userId: '42',
+    text: 'hello',
+    chatType: 'private',
+  })))
+  assert.ok(
+    sendMessageTexts(world.calls.slice(world.mark)).some((text) => typeof text === 'string' && text.includes('No chat is chosen yet')),
+    'a normal message still gets the usual reply before the edit',
+  )
+  const at = world.calls.length
+  await world.bot.handle(readUpdate(textMessage({
+    chatId: '42',
+    userId: '42',
+    text: 'hello',
+    chatType: 'private',
+    edited: true,
+  })))
+  assert.deepEqual(callsOf(world.calls.slice(at)), [], 'an edited message from the owner adds no Bot API call')
+  assert.equal(world.executed.includes('prompt'), false, 'an edited message does not start a turn')
+  assert.equal(world.executed.includes('create'), false, 'an edited message does not create a chat')
 })
 
 scenario('owner private message', async () => {

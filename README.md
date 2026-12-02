@@ -590,9 +590,11 @@ sent and nothing runs.
 An id removed from the list stops receiving anything on the next message, not on
 the next restart: the answer of a turn that is already running is dropped, the
 thinking bubble stops, and a confirmation or a question for that chat is left to
-the other front ends. A group or a stranger receives nothing either. The chat
-itself cannot show whether the account was refused or the token never connected;
-the **Delivery** line on the card is what says which.
+the other front ends. A message from a group or a stranger makes no Bot API
+call. A button press from a stranger gets only an empty `answerCallbackQuery`:
+that answer stops the spinner and carries no text. The chat itself cannot show
+whether the account was refused or the token never connected; the **Delivery**
+line on the card is what says which.
 
 Once a token is saved the card also shows **Delivery**: the address Telegram
 dials. A bot with a valid token and no delivery answers nothing, which looks

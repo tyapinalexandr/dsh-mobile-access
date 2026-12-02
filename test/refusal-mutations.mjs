@@ -72,6 +72,28 @@ const mutations = [
     }`,
   ),
   mutation(
+    'private-only typing',
+    'group message after mount',
+    `      this.warn('private only')
+      await this.quietCallback(update)
+      return false`,
+    `      this.warn('private only')
+      await this.chatAction(update.chatId)
+      await this.quietCallback(update)
+      return false`,
+  ),
+  mutation(
+    'edited refusal reply',
+    'edited group message after mount',
+    `      this.warn('private only')
+      await this.quietCallback(update)
+      return false`,
+    `      this.warn('private only')
+      if (update.edited === true) await this.say(update.chatId, botMessages(update.locale).privateOnly)
+      await this.quietCallback(update)
+      return false`,
+  ),
+  mutation(
     'callback refusal text',
     'outsider callback after mount',
     `  async quietCallback (update) {
