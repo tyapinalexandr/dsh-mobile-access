@@ -3629,8 +3629,9 @@ scenario('workspace attach-failed leaves the binding unchanged', async () => {
   const pick = lastPickButton(world.api)
   await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
   assert.equal(world.bot.bindings.get('42'), 's1')
-  assertDismissed(world.api, 55, /still bound to the previous one/)
-  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+  const attached = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  assert.match(String(attached?.params?.text ?? ''), /still bound to the previous one/)
+  assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false, 'the failure stays in the chat')
   assert.equal(world.records.get(CHAT_RECORD)?.payload?.chats?.['42'], 's1')
 })
 
@@ -3645,12 +3646,10 @@ scenario('picking a missing workspace answers with workspace not found', async (
   await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
   const pick = lastPickButton(world.api)
   await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
-  assertDismissed(world.api, 55, /This workspace was not found/)
-  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
-  const notFound = world.api.filter((call) => call.method === 'editMessageText')
-    .map((call) => String(call.params.text ?? ''))
-    .find((text) => /This workspace was not found/.test(text))
-  if (notFound !== undefined) assert.equal(/unavailable/i.test(notFound), false)
+  const notFound = String(world.api.filter((call) => call.method === 'editMessageText').at(-1)?.params?.text ?? '')
+  assert.match(notFound, /This workspace was not found/)
+  assert.equal(/unavailable/i.test(notFound), false)
+  assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false, 'the failure stays in the chat')
 })
 
 scenario('/new with attach-failed on workspace create shows the attach message', async () => {
@@ -3687,8 +3686,8 @@ scenario('workspace create errors reach the chat text', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
   const pick = lastPickButton(world.api)
   await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
-  assertDismissed(world.api, 55, /Could not start a chat in this workspace: the Host refused/)
-  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+  assert.match(String(world.api.filter((call) => call.method === 'editMessageText').at(-1)?.params?.text ?? ''), /Could not start a chat in this workspace: the Host refused/)
+  assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false, 'the failure stays in the chat')
 })
 
 scenario('stale, foreign and denied workspace callbacks do not create', async () => {

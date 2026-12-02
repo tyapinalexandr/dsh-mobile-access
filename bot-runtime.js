@@ -2267,14 +2267,17 @@ export class TelegramBot {
       await this.dismiss(update.chatId, update.messageId, line)
     } catch (cause) {
       const code = typeof cause?.code === 'string' ? cause.code : ''
+      // The callback was already answered with "creating". Deleting the menu
+      // would drop the only copy of the failure, so the list is edited down
+      // to that sentence and left in the chat.
       if (code === 'session/workspace-attach-failed') {
-        await this.dismiss(update.chatId, update.messageId, messages.workspaceAttachFailed)
+        await this.editPlain(update.chatId, update.messageId, messages.workspaceAttachFailed, null)
         return
       }
       const reason = code === 'workspace/not-found'
         ? messages.workspaceNotFound
         : `${messages.workspaceCreateFailed}: ${firstLine(cause)}`
-      await this.dismiss(update.chatId, update.messageId, reason)
+      await this.editPlain(update.chatId, update.messageId, reason, null)
     }
   }
 

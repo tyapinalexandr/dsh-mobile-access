@@ -5,7 +5,7 @@
 // that fails to parse, is not a kill. The suite copies the modules into a
 // temporary directory and never rewrites this checkout.
 //
-//   node test/mutations.mjs
+//   node test/settings-mutations.mjs
 
 import { spawnSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -90,15 +90,15 @@ const botMutations = [
     'bot-runtime.js',
     'workspace attach failure stays on the list',
     'workspace attach-failed leaves the binding unchanged',
+    '        await this.editPlain(update.chatId, update.messageId, messages.workspaceAttachFailed, null)',
     '        await this.dismiss(update.chatId, update.messageId, messages.workspaceAttachFailed)',
-    '        await this.replace(update, messages.workspaceAttachFailed)',
   ),
   botMutation(
     'bot-runtime.js',
     'workspace error stays on the list',
     'picking a missing workspace answers with workspace not found',
+    '      await this.editPlain(update.chatId, update.messageId, reason, null)',
     '      await this.dismiss(update.chatId, update.messageId, reason)',
-    '      await this.replace(update, reason)',
   ),
   botMutation(
     'bot-runtime.js',

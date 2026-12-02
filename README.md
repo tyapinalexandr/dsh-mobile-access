@@ -651,7 +651,10 @@ other reason — the bot edits it down to one short line and does not tell the
 chat, or the log, that the delete failed. Context tiers open by replacing the
 `/settings` text; the choice writes `/settings` back into that same message.
 Changing the agent mode edits the `/settings` message that opened the list and
-deletes the list. It does not turn the list into a second settings card.
+deletes the list. It does not turn the list into a second settings card. A
+workspace create that fails — the folder could not be attached, it is missing,
+or the Host refused — leaves that sentence on the same message. The button was
+already answered with "creating", so deleting the menu would hide the failure.
 
 If the Host does not expose the workspace registry, `/workspace` answers that the
 list is unavailable (in Russian: «недоступно»). The command stays in the menu;
