@@ -3536,6 +3536,12 @@ async function test26_sidebarRight_lifecycle () {
   }
   {
     let polls = 0
+    let clearIntervalCalls = 0
+    const realClearInterval = clearInterval
+    globalThis.clearInterval = (id) => {
+      clearIntervalCalls += 1
+      return realClearInterval(id)
+    }
     const { host, ctx } = navigationHost()
     const prior = ctx.get.bind(ctx)
     ctx.get = (name) => {
@@ -3552,6 +3558,8 @@ async function test26_sidebarRight_lifecycle () {
     handle.stop()
     await new Promise((resolve) => setTimeout(resolve, 400))
     assert.equal(polls, pollsAtStop, 'test 26 stop() ends polling before service appears')
+    assert.ok(clearIntervalCalls >= 1, 'test 26 stop() clears sidebar poll interval')
+    globalThis.clearInterval = realClearInterval
   }
   {
     let sidebarGets = 0
@@ -4133,18 +4141,18 @@ async function test28_command_listbox_overlay_back () {
     await settle()
     act(host, () => { world.setRight(true, 'dock-1') })
     await settle()
-    const listbox = fakeOverlay({ role: 'listbox', 'aria-label': 'Suggestions' }, host.document, { escapesToClose: 1 })
+    const listbox = fakeOverlay({ 'data-trigger-menu': '' }, host.document, { escapesToClose: 1 })
     const overlays = [listbox]
     host.document.querySelectorAll = overlayList(overlays)
     host.dispatch('click', { type: 'click', isTrusted: true })
     host.mutate(host.document.documentElement, [{ type: 'childList' }])
     await settle()
-    assert.equal(host.history.state.ma, 'overlay', 'test 28 command listbox overlay records history stub')
+    assert.equal(host.history.state.ma, 'overlay', 'test 28 command trigger menu overlay records history stub')
     const sessionBefore = world.session
     const rightBefore = ctx.get('sidebarRight').isExpanded()
     host.history.back()
     await new Promise((resolve) => setTimeout(resolve, 200))
-    assert.equal(listbox.isConnected, false, 'test 28 Back closes command listbox overlay')
+    assert.equal(listbox.isConnected, false, 'test 28 Back closes command menu overlay')
     assert.equal(world.session, sessionBefore, 'test 28 Back over listbox does not change session')
     assert.equal(ctx.get('sidebarRight').isExpanded(), rightBefore, 'test 28 Back over listbox keeps R on screen')
     assert.equal(host.history.state.place.session, sessionBefore, 'test 28 Back over listbox keeps history session')
@@ -4152,16 +4160,103 @@ async function test28_command_listbox_overlay_back () {
     handle.stop()
   }
   assert.ok(
-    isGestureOverlayNode({
+    !isGestureOverlayNode({
       getAttribute (n) {
         if (n === 'role') return 'listbox'
-        if (n === 'aria-label') return 'Suggestions'
+        if (n === 'aria-label') return 'Sessions'
         return null
       },
       isConnected: true,
     }),
-    'test 28 listbox with aria-label counts as gesture overlay',
+    'test 28 static aria-labelled listbox is not a gesture overlay',
   )
+  assert.ok(
+    isGestureOverlayNode({
+      getAttribute (n) {
+        if (n === 'data-trigger-menu') return ''
+        return null
+      },
+      isConnected: true,
+    }),
+    'test 28 data-trigger-menu counts as gesture overlay',
+  )
+}
+async function test29_listbox_not_overlay_static_and_picker () {
+  {
+    const { host, ctx, world } = navigationHost({ realisticPopstate: true })
+    enableRealisticPopstate(host)
+    const lb = fakeOverlay({ role: 'listbox', 'aria-label': 'Sessions' }, host.document, { escapesToClose: 999 })
+    host.document.querySelectorAll = overlayList([lb])
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    act(host, () => { world.session = 'B' })
+    await settle()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(world.session, 'A', 'test 29 static aria-labelled listbox: Back from B lands on A')
+    handle.stop()
+  }
+  {
+    const { log, host, ctx, world } = navigationHostRight({ drawer: true, width: 390, coarse: true, rightOpen: false })
+    const lb = fakeOverlay({ role: 'listbox', 'aria-label': 'Sessions' }, host.document, { escapesToClose: 999 })
+    host.document.querySelectorAll = overlayList([lb])
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    host.dispatch('touchstart', touch(380, 300))
+    host.dispatch('touchmove', touch(250, 302))
+    host.dispatch('touchend', touch(250, 302))
+    await settle()
+    assert.equal(ctx.get('sidebarRight').isExpanded(), true, 'test 29 static listbox: left swipe from right edge still opens R')
+    handle.stop()
+  }
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    const popover = fakeOverlay({ role: 'dialog' }, host.document, { escapesToClose: 999 })
+    const cols = []
+    const closeAll = () => {
+      for (const c of cols) c.disconnect()
+      popover.disconnect()
+    }
+    const origPop = popover.dispatchEvent.bind(popover)
+    popover.querySelector = (sel) => (sel === '[role="listbox"]' && cols.some((c) => c.isConnected) ? cols[0] : null)
+    popover.dispatchEvent = (e) => {
+      origPop(e)
+      if (e?.key === 'Escape') closeAll()
+      return true
+    }
+    for (const l of ['Hour', 'Minute', 'AM/PM']) {
+      cols.push(fakeOverlay({ role: 'listbox', 'aria-label': l }, host.document, { escapesToClose: 999 }))
+    }
+    host.document.querySelectorAll = overlayList([popover])
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.equal(host.history.state.ma, 'overlay', 'test 29 picker columns: one overlay stub for multi-column popover')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(cols.every((c) => !c.isConnected), true, 'test 29 picker Back closes all columns')
+    assert.equal(world.session, 'B', 'test 29 picker Back keeps screen on B')
+    assert.equal(host.history.state?.place?.session, 'B', 'test 29 picker history top B after Back')
+    assert.equal(host.history.state.ma, 'nav', 'test 29 picker Back returns to nav stub not dead overlay')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(world.session, 'A', 'test 29 picker next Back lands on A')
+    handle.stop()
+  }
 }
 async function runGestureTests () {
   const only = SCENARIO_ONLY
@@ -4188,6 +4283,7 @@ async function runGestureTests () {
       26: () => test26_sidebarRight_lifecycle(),
       27: () => test27_nav_back_pause_and_forward(),
       28: () => test28_command_listbox_overlay_back(),
+      29: () => test29_listbox_not_overlay_static_and_picker(),
     }
     const run = runners[only]
     assert.ok(typeof run === 'function', `unknown GESTURES_SCENARIO ${only}`)
@@ -4212,6 +4308,7 @@ async function runGestureTests () {
       ['26', () => test26_sidebarRight_lifecycle()],
       ['27', () => test27_nav_back_pause_and_forward()],
       ['28', () => test28_command_listbox_overlay_back()],
+      ['29', () => test29_listbox_not_overlay_static_and_picker()],
     ]
     const failures = []
     for (const [id, run] of slices) {
@@ -4247,6 +4344,7 @@ async function runGestureTests () {
   await test26_sidebarRight_lifecycle()
   await test27_nav_back_pause_and_forward()
   await test28_command_listbox_overlay_back()
+  await test29_listbox_not_overlay_static_and_picker()
   await test_edge_close_R_middle_and_anywhere_both_open()
   await test25_overlayLifecycle()
   await test12_tabChip_capture()

@@ -269,19 +269,16 @@ const mutations = [
     scenarioOnly: '27',
   },
   {
-    id: 'O28listbox',
-    name: 'command listbox not recognized as overlay',
+    id: 'O28menu',
+    name: 'command data-trigger-menu not recognized as overlay',
     apply (src) {
       return src.replace(
-        ', [role="listbox"][aria-label], [role="listbox"][aria-activedescendant]',
+        ', [data-trigger-menu]',
         '',
       ).replace(
-        `if (role === "listbox") {
-				const label = typeof node.getAttribute === "function" ? node.getAttribute("aria-label") : null;
-				const activeDesc = typeof node.getAttribute === "function" ? node.getAttribute("aria-activedescendant") : null;
-				// DSH ui-input-trigger command menu (combobox popup over the composer).
-				if (typeof label === "string" && label !== "") return true;
-				if (typeof activeDesc === "string" && activeDesc !== "") return true;
+        `if (typeof node.getAttribute === "function" && node.getAttribute("data-trigger-menu") != null) {
+				// DSH ui-input-trigger MenuView (combobox popup over the composer).
+				return true;
 			}
 			`,
         '',
@@ -289,6 +286,21 @@ const mutations = [
     },
     testHint: '28',
     scenarioOnly: '28',
+  },
+  {
+    id: 'K12',
+    name: 'sidebar poll interval not cleared on stop',
+    apply (src) {
+      return src.replace(
+        `sidebarPollStopped = true;
+				if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
+				if (onUserGesture === onGesture) onUserGesture = null;`,
+        `/* K12 */
+				if (onUserGesture === onGesture) onUserGesture = null;`,
+      )
+    },
+    testHint: '26',
+    scenarioOnly: '26',
   },
   {
     id: 'K13',
@@ -567,10 +579,15 @@ const mutations = [
     id: 'M25',
     name: 'overlay stub pushed while swallowing',
     apply (src) {
-      return src.replace(
+      let out = src.replace(
         'if (isSwallowing() || hooks.restoring?.() === true) {\n\t\t\t\t\tpendingOverlays.push({ seenAt, node });\n\t\t\t\t\treturn;\n\t\t\t\t}',
         'if (isSwallowing() || hooks.restoring?.() === true) {\n\t\t\t\t\tpushStub(seenAt, overlayMarks + 1, node);\n\t\t\t\t\treturn;\n\t\t\t\t}',
       )
+      out = out.replace(
+        'for (const node of newcomers) pendingOverlays.push({ seenAt, node });',
+        'for (const node of newcomers) pushStub(seenAt, overlayMarks + 1, node); /* M25 */',
+      )
+      return out
     },
     testHint: '25',
     scenarioOnly: '25',

@@ -1552,7 +1552,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return x >= w - RIGHT_PANEL_EDGE_PX;
 		}
 
-		const OVERLAY_SELECTOR = '[role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"], [data-model-menu], [role="listbox"][aria-label], [role="listbox"][aria-activedescendant]';
+		const OVERLAY_SELECTOR = '[role="dialog"], [data-menu-popup], [role="menu"], [data-model-menu], [data-trigger-menu]';
 
 		/** @param {object | null | undefined} node */
 		function isGestureOverlayNode(node) {
@@ -1568,12 +1568,13 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (typeof node.getAttribute === "function" && node.getAttribute("data-menu-popup") != null) return true;
 			if (role === "menu") return true;
 			if (typeof node.getAttribute === "function" && node.getAttribute("data-model-menu") != null) return true;
-			if (role === "listbox") {
-				const label = typeof node.getAttribute === "function" ? node.getAttribute("aria-label") : null;
-				const activeDesc = typeof node.getAttribute === "function" ? node.getAttribute("aria-activedescendant") : null;
-				// DSH ui-input-trigger command menu (combobox popup over the composer).
-				if (typeof label === "string" && label !== "") return true;
-				if (typeof activeDesc === "string" && activeDesc !== "") return true;
+			if (typeof node.getAttribute === "function" && node.getAttribute("data-trigger-menu") != null) {
+				// DSH ui-input-trigger MenuView (combobox popup over the composer).
+				return true;
+			}
+			if (role === "dialog" && modal !== "true") {
+				// ClockPicker and similar: one non-modal dialog hosts several listbox columns.
+				if (typeof node.querySelector === "function" && node.querySelector('[role="listbox"]') != null) return true;
 			}
 			return false;
 		}
@@ -2372,7 +2373,16 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let escapePasses = 0;
 			let stubUsedReplace = false;
 			let popHandledOverlayClose = 0;
-			const OVERLAY_ATTRS = ["role", "aria-modal", "aria-label", "aria-activedescendant", "data-menu-popup", "data-model-menu", "data-shortcut-modal"];
+			let lastOverlayOpenBatch = 0;
+			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-trigger-menu", "data-shortcut-modal"];
+			const shouldBatchOverlayStub = (nodes) => {
+				if (nodes.length <= 1) return false;
+				for (const node of nodes) {
+					const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
+					if (role !== "listbox") return false;
+				}
+				return true;
+			};
 			const domNodes = () => topLevelGestureOverlays(doc);
 			const domCount = () => domNodes().length;
 			const activatedAt = () => Number(hooks.getActivatedAt?.() ?? 0);
@@ -2533,12 +2543,29 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const count = nodes.length;
 				const seenAt = Date.now();
 				if (count > lastDomCount) {
-					for (const node of nodes) queueOverlayOpen(node, seenAt);
+					const newcomers = nodes.filter((node) => !tracked.has(node));
+					const batchOneStub = shouldBatchOverlayStub(newcomers);
+					lastOverlayOpenBatch = batchOneStub ? newcomers.length : 0;
+					for (const node of newcomers) tracked.add(node);
+					if (newcomers.length > 0) {
+						if (isSwallowing() || hooks.restoring?.() === true) {
+							for (const node of newcomers) pendingOverlays.push({ seenAt, node });
+						} else if (mayRecordOverlay(seenAt)) {
+							if (batchOneStub) {
+								pushStub(seenAt, overlayMarks + 1, newcomers[0]);
+							} else {
+								for (const node of newcomers) pushStub(seenAt, overlayMarks + 1, node);
+							}
+						}
+					}
 				} else if (count < lastDomCount) {
+					const dropped = lastDomCount - count;
 					for (const node of [...tracked]) {
 						if (!node.isConnected) tracked.delete(node);
 					}
-					onOverlayClosed(lastDomCount - count);
+					const batchClose = dropped > 1 && count === 0 && lastOverlayOpenBatch > 1;
+					onOverlayClosed(batchClose ? 1 : dropped);
+					lastOverlayOpenBatch = 0;
 				}
 				lastDomCount = count;
 			};
