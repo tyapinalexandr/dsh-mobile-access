@@ -4334,30 +4334,6 @@ async function test29_listbox_not_overlay_static_and_picker () {
     assert.equal(world.session, 'A', 'test 29 picker next Back lands on A')
     handle.stop()
   }
-  {
-    const ua = { isActive: true }
-    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
-    enableRealisticPopstate(host)
-    bind(host)
-    const pre = mkDockedPicker(host, 'micro')
-    host.document.querySelectorAll = overlayList([pre])
-    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-    act(host, () => { world.session = 'A' })
-    await settle()
-    act(host, () => { world.session = 'B' })
-    await settle()
-    host.history.back()
-    await settle()
-    await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
-    await new Promise((resolve) => setTimeout(resolve, 1300))
-    assert.equal(pre.isConnected, false, 'test 29 pre-install docked picker: Back closes microtask Escape shell')
-    assert.equal(world.session, 'B', 'test 29 pre-install docked picker: Back keeps screen on B')
-    assert.equal(host.history.state?.place?.session, 'B', 'test 29 pre-install docked picker: history top B')
-    host.history.back()
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    assert.equal(world.session, 'A', 'test 29 pre-install docked picker: next Back lands on A')
-    handle.stop()
-  }
   async function pickerAsyncEscapeBack (withStub) {
     const ua = { isActive: true }
     const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
@@ -4405,6 +4381,30 @@ async function test29_listbox_not_overlay_static_and_picker () {
   }
   await pickerAsyncEscapeBack(true)
   await pickerAsyncEscapeBack(false)
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const pre = mkDockedPicker(host, 'micro')
+    host.document.querySelectorAll = overlayList([pre])
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    host.history.back()
+    await settle()
+    await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(pre.isConnected, false, 'test 29 pre-install docked picker: Back closes microtask Escape shell')
+    assert.equal(world.session, 'B', 'test 29 pre-install docked picker: Back keeps screen on B')
+    assert.equal(host.history.state?.place?.session, 'B', 'test 29 pre-install docked picker: history top B')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(world.session, 'A', 'test 29 pre-install docked picker: next Back lands on A')
+    handle.stop()
+  }
   {
     const ua = { isActive: true }
     const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
