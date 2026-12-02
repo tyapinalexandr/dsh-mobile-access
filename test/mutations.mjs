@@ -399,10 +399,11 @@ const mutations = [
     name: 'docked overlay Back peels nav without microtask wait',
     apply (src) {
       return src.replace(
-        `if (remain.every((node) => preExistingOverlays.has(node))) return false;
+        `const peelArm = ++dockedPeelArm;
 						const queue = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => setTimeout(fn, 0);
 						queue(() => {
 							queue(() => {
+								if (peelArm !== dockedPeelArm) return;
 								if (domCount() > 0) dockedShellNavPeel = true;
 							});
 						});
@@ -414,12 +415,26 @@ const mutations = [
 							// The host may not implement forward.
 						}
 						return true;`,
-        `if (remain.every((node) => preExistingOverlays.has(node))) return false;
-						/* PA */ if (domCount() > 0) return false;
+        `/* PA */ if (domCount() > 0) return false;
 						return true;`,
       )
     },
     testHint: '29 PA Back over picker keeps screen B',
+    scenarioOnly: '29',
+  },
+  {
+    id: 'D7',
+    name: 'dockedShellNavPeel never reset when overlays gone',
+    apply (src) {
+      return src.replace(
+        `if (count === 0) {
+					dockedShellNavPeel = false;
+					dockedPeelArm += 1;
+				}`,
+        `/* D7 */`,
+      )
+    },
+    testHint: '29 stale peel flag cleared',
     scenarioOnly: '29',
   },
   {

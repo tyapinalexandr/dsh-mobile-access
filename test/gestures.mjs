@@ -4316,48 +4316,6 @@ async function test29_listbox_not_overlay_static_and_picker () {
     assert.equal(world.session, 'A', 'test 29 picker next Back lands on A')
     handle.stop()
   }
-  {
-    const ua = { isActive: true }
-    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
-    enableRealisticPopstate(host)
-    bind(host)
-    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-    act(host, () => { world.session = 'A' })
-    await settle()
-    act(host, () => { world.session = 'B' })
-    await settle()
-    const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false' }, host.document, { escapesToClose: 999 })
-    popover.querySelector = (sel) => (sel === '[role="listbox"]' && popover.isConnected ? {} : null)
-    host.document.querySelectorAll = overlayList([popover])
-    host.dispatch('click', { type: 'click', isTrusted: true })
-    host.mutate(host.document.documentElement, [{ type: 'childList' }])
-    await settle()
-    host.history.back()
-    await new Promise((resolve) => setTimeout(resolve, 1300))
-    host.history.back()
-    await new Promise((resolve) => setTimeout(resolve, 1300))
-    assert.equal(world.session, 'A', 'test 29 stubborn non-modal picker: second Back lands on A')
-    handle.stop()
-  }
-  {
-    const { host, ctx, world } = navigationHost({ realisticPopstate: true })
-    enableRealisticPopstate(host)
-    const docked = fakeOverlay({ role: 'dialog', 'aria-modal': 'false' }, host.document, { escapesToClose: 999 })
-    docked.querySelector = (sel) => (sel === '[role="listbox"]' ? {} : null)
-    host.document.querySelectorAll = overlayList([docked])
-    bind(host)
-    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-    act(host, () => { world.session = 'A' })
-    await settle()
-    host.dispatch('click', { type: 'click', isTrusted: true })
-    act(host, () => { world.session = 'B' })
-    await settle()
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    host.history.back()
-    await new Promise((resolve) => setTimeout(resolve, 1300))
-    assert.equal(world.session, 'A', 'test 29 static non-modal dialog with listbox: Back from B lands on A')
-    handle.stop()
-  }
   async function pickerAsyncEscapeBack (withStub) {
     const ua = { isActive: true }
     const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
@@ -4405,6 +4363,147 @@ async function test29_listbox_not_overlay_static_and_picker () {
   }
   await pickerAsyncEscapeBack(true)
   await pickerAsyncEscapeBack(false)
+  {
+    function mkDockedPicker (host, mode) {
+      const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false', 'aria-label': 'Time' }, host.document, { escapesToClose: 999 })
+      popover.querySelector = (sel) => (sel === '[role="listbox"]' && popover.isConnected ? {} : null)
+      const orig = popover.dispatchEvent.bind(popover)
+      popover.dispatchEvent = (e) => {
+        orig(e)
+        if (e?.key === 'Escape') {
+          const close = () => {
+            popover.disconnect()
+            host.mutate(host.document.documentElement, [{ type: 'childList' }])
+          }
+          if (mode === 'sync') close()
+          else if (mode === 'micro') queueMicrotask(close)
+        }
+        return true
+      }
+      return popover
+    }
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const pre = mkDockedPicker(host, 'micro')
+    host.document.querySelectorAll = overlayList([pre])
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    host.history.back()
+    await settle()
+    await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(pre.isConnected, false, 'test 29 pre-install docked picker: Back closes microtask Escape shell')
+    assert.equal(world.session, 'B', 'test 29 pre-install docked picker: Back keeps screen on B')
+    assert.equal(host.history.state?.place?.session, 'B', 'test 29 pre-install docked picker: history top B')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(world.session, 'A', 'test 29 pre-install docked picker: next Back lands on A')
+    handle.stop()
+  }
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    function mkDockedPickerStale (host, stubborn) {
+      const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false' }, host.document, { escapesToClose: 999 })
+      popover.querySelector = (sel) => (sel === '[role="listbox"]' && popover.isConnected ? {} : null)
+      const orig = popover.dispatchEvent.bind(popover)
+      popover.dispatchEvent = (e) => {
+        if (stubborn && e?.key === 'Escape') return true
+        orig(e)
+        if (e?.key === 'Escape') {
+          queueMicrotask(() => {
+            popover.disconnect()
+            host.mutate(host.document.documentElement, [{ type: 'childList' }])
+          })
+        }
+        return true
+      }
+      return popover
+    }
+    let overlays = []
+    host.document.querySelectorAll = (sel) => overlayList(overlays)(sel)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    const stubborn = mkDockedPickerStale(host, true)
+    overlays = [stubborn]
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    stubborn.disconnect()
+    overlays = []
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await new Promise((resolve) => setTimeout(resolve, 1700))
+    const popover = mkDockedPickerStale(host, false)
+    overlays = [popover]
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    host.history.back()
+    await settle()
+    await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(popover.isConnected, false, 'test 29 stale peel flag cleared: Back closes async picker')
+    assert.equal(world.session, 'B', 'test 29 stale peel flag cleared: Back over picker keeps screen B')
+    assert.equal(host.history.state?.place?.session, 'B', 'test 29 stale peel flag cleared: history B after Back')
+    handle.stop()
+  }
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false' }, host.document, { escapesToClose: 999 })
+    popover.querySelector = (sel) => (sel === '[role="listbox"]' && popover.isConnected ? {} : null)
+    host.document.querySelectorAll = overlayList([popover])
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(world.session, 'A', 'test 29 stubborn non-modal picker: second Back lands on A')
+    handle.stop()
+  }
+  {
+    const { host, ctx, world } = navigationHost({ realisticPopstate: true })
+    enableRealisticPopstate(host)
+    const docked = fakeOverlay({ role: 'dialog', 'aria-modal': 'false' }, host.document, { escapesToClose: 999 })
+    docked.querySelector = (sel) => (sel === '[role="listbox"]' ? {} : null)
+    host.document.querySelectorAll = overlayList([docked])
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    act(host, () => { world.session = 'B' })
+    await settle()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(world.session, 'B', 'test 29 static non-modal dialog with listbox: first Back stays on B')
+    assert.ok(docked.isConnected, 'test 29 static non-modal dialog with listbox: stubborn shell open until peel')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(world.session, 'A', 'test 29 static non-modal dialog with listbox: peel Back lands on A')
+    handle.stop()
+  }
   assert.ok(
     isGestureOverlayNode({
       getAttribute (n) {
