@@ -3495,7 +3495,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const indexNow = hasBrowserIndex ? Number(history.index) : historyIndex;
 				const forward = hasBrowserIndex
 					? indexNow > historyIndex
-					: false; /* K3a */
+					: (typeof arrived?.seq === "number" && arrived.seq > curSeq);
 				if (hasBrowserIndex) historyIndex = indexNow;
 				else if (forward) historyIndex += 1;
 				else historyIndex = Math.max(0, historyIndex - 1);

@@ -2141,6 +2141,38 @@ function test06_executePanelAction_sidebarRight () {
   assert.equal(corePanelAction(true, 'open', 'none', false, 'right'), null, 'test 6 narrow open L R none no session swipe right')
   assert.equal(corePanelAction(false, 'open', 'shut', true, 'right'), null, 'test 6 wide open L R shut swipe right')
 }
+async function test07_xterm_gesture_veto () {
+  const frame = makeShell({ collapsed: true, drawer: false })
+  let rightOpen = false
+  const log = []
+  const xterm = {
+    classList: { contains: (c) => c === 'xterm' },
+    className: 'xterm',
+    parent: null,
+    closest: () => null,
+  }
+  const host = createHost({ width: 1200, coarse: true, query: (sel) => frame.query(sel) })
+  const ctx = {
+    get (name) {
+      if (name === 'layout') return { toggleSidebar () { log.push('toggle') } }
+      if (name === 'sidebarRight') {
+        return {
+          isExpanded: () => rightOpen,
+          toggleExpanded () { log.push('toggleR'); rightOpen = !rightOpen },
+          mounted: { getSnapshot: () => true, subscribe: () => () => {} },
+        }
+      }
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+      return undefined
+    },
+  }
+  bind(host)
+  const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
+  host.dispatch('touchstart', touch(200, 80, xterm))
+  host.dispatch('touchmove', touch(280, 82, xterm))
+  assert.deepEqual(log, [], 'test 7 K7 xterm target vetoes horizontal panel swipe')
+  handle.stop()
+}
 if (!SKIP_INLINE) {
 {
   const st = { narrow: false, L: 'open', R: 'open', session: true }
@@ -3958,8 +3990,14 @@ async function runGestureTests () {
   const only = SCENARIO_ONLY
   if (only) {
     const runners = {
+      '01': () => test01_panelSwipeAction_tables(),
       '05': () => test05_trackpad_quiet_coast(),
+      '07': () => test07_xterm_gesture_veto(),
       12: () => test12_tabChip_capture(),
+      13: async () => {
+        await test13_back_start_and_guide_tab()
+        await test13_start_tab_restore()
+      },
       14: () => test14_session_restore_generations(),
       15: () => test15_back_overlay_escape_layers(),
       18: () => test18_m4_userActivation_false(),

@@ -57,6 +57,7 @@ const mutations = [
       )
     },
     testHint: '5',
+    scenarioOnly: '05',
   },
   {
     id: 'K3a',
@@ -68,6 +69,7 @@ const mutations = [
       )
     },
     testHint: '22',
+    scenarioOnly: '22',
   },
   {
     id: 'K3b',
@@ -76,6 +78,7 @@ const mutations = [
       return src.replace('arrived.seq > curSeq', 'arrived.seq > histSeq /* K3b */')
     },
     testHint: '22',
+    scenarioOnly: '22',
   },
   {
     id: 'K3c',
@@ -98,6 +101,7 @@ const mutations = [
       )
     },
     testHint: '22',
+    scenarioOnly: '22',
   },
   {
     id: 'K4',
@@ -109,6 +113,7 @@ const mutations = [
       )
     },
     testHint: '26',
+    scenarioOnly: '26',
   },
   {
     id: 'K7',
@@ -120,6 +125,7 @@ const mutations = [
       )
     },
     testHint: '7',
+    scenarioOnly: '07',
   },
   {
     id: 'K8a',
@@ -131,6 +137,7 @@ const mutations = [
       )
     },
     testHint: '25',
+    scenarioOnly: '25',
   },
   {
     id: 'K8c',
@@ -146,6 +153,7 @@ const mutations = [
       )
     },
     testHint: '25',
+    scenarioOnly: '25',
   },
   {
     id: 'K8b',
@@ -167,6 +175,7 @@ const mutations = [
       )
     },
     testHint: '19',
+    scenarioOnly: '19',
   },
   {
     id: 'K9',
@@ -178,6 +187,7 @@ const mutations = [
       )
     },
     testHint: '18',
+    scenarioOnly: '18',
   },
   {
     id: 'K10',
@@ -196,6 +206,7 @@ const mutations = [
       )
     },
     testHint: '25',
+    scenarioOnly: '25',
   },
   {
     id: 'K13',
@@ -204,6 +215,7 @@ const mutations = [
       return src.replace('stop: () => {\n\t\t\t\t\tobserver.disconnect();', 'stop: () => { /* K13 */')
     },
     testHint: '25',
+    scenarioOnly: '25',
   },
   {
     id: 'K16a',
@@ -215,6 +227,7 @@ const mutations = [
       )
     },
     testHint: '1',
+    scenarioOnly: '01',
   },
   {
     id: 'K16b',
@@ -245,6 +258,7 @@ const mutations = [
       )
     },
     testHint: '1',
+    scenarioOnly: '01',
   },
   {
     id: 'B1',
@@ -350,6 +364,7 @@ const mutations = [
       )
     },
     testHint: '14',
+    scenarioOnly: '14',
   },
   {
     id: 'V3sync',
@@ -361,6 +376,7 @@ const mutations = [
       )
     },
     testHint: '14',
+    scenarioOnly: '14',
   },
   {
     id: 'V1ctrl',
@@ -372,6 +388,7 @@ const mutations = [
       )
     },
     testHint: '25',
+    scenarioOnly: '25',
   },
   {
     id: 'M23',
@@ -395,6 +412,7 @@ const mutations = [
       )
     },
     testHint: '13',
+    scenarioOnly: '13',
   },
   {
     id: 'M5a',
@@ -423,6 +441,7 @@ const mutations = [
       return src.slice(0, start) + chunk + src.slice(end)
     },
     testHint: '5',
+    scenarioOnly: '05',
   },
   {
     id: 'M11',
@@ -456,6 +475,7 @@ const mutations = [
       )
     },
     testHint: '14',
+    scenarioOnly: '14',
   },
   {
     id: 'M25',
@@ -467,6 +487,7 @@ const mutations = [
       )
     },
     testHint: '25',
+    scenarioOnly: '25',
   },
 ]
 
