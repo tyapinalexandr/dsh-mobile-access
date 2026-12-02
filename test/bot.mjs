@@ -469,22 +469,34 @@ scenario('a group chat and a stranger are both refused', async () => {
   await flush()
   const group = message('42', '42', 'hi')
   group.message.chat.type = 'group'
+  const groupAt = world.api.length
   await world.bot.handle(readUpdate(group))
-  assert.match(sentTexts(world.api).at(-1), /private chat/)
+  const groupCalls = world.api.slice(groupAt)
+  assert.equal(groupCalls.filter((call) => call.method === 'sendMessage').length, 0)
+  assert.equal(groupCalls.some((call) => typeof call.params?.text === 'string' && call.params.text !== ''), false)
   assert.equal(world.controller.prompts.length, 0)
+  assert.match(world.warnings.join('\n'), /mobile access: telegram bot: private only/)
 
+  const strangerAt = world.api.length
   await world.bot.handle(readUpdate(message('999', '999', 'let me in')))
-  assert.match(sentTexts(world.api).at(-1), /only answers its owner/)
+  const strangerCalls = world.api.slice(strangerAt)
+  assert.equal(strangerCalls.filter((call) => call.method === 'sendMessage').length, 0)
+  assert.equal(strangerCalls.some((call) => typeof call.params?.text === 'string' && call.params.text !== ''), false)
   assert.equal(world.controller.prompts.length, 0)
+  assert.match(world.warnings.join('\n'), /mobile access: telegram bot: denied/)
 })
 
 scenario('an unreadable allowlist admits nobody', async () => {
   const world = makeWorld({ usersThrow: true })
   world.bot.start()
   await flush()
+  const at = world.api.length
   await world.bot.handle(readUpdate(message('42', '42', 'hello')))
-  assert.match(sentTexts(world.api).at(-1), /only answers its owner/)
+  const calls = world.api.slice(at)
+  assert.equal(calls.filter((call) => call.method === 'sendMessage').length, 0)
+  assert.equal(calls.some((call) => typeof call.params?.text === 'string' && call.params.text !== ''), false)
   assert.equal(world.controller.prompts.length, 0)
+  assert.match(world.warnings.join('\n'), /allowlist unreadable/)
   assert.match(world.warnings.join('\n'), /allowed Telegram accounts/)
 })
 
@@ -1167,12 +1179,14 @@ scenario('a page button on a stale, foreign or disallowed menu does not change t
   await world.bot.handle(readUpdate(press('42', '99', denied)))
   assert.equal(edits(), late.edits, 'an account outside the allowlist does not turn the page')
   assert.equal(sends(), late.sends)
-  assert.match(
-    String(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text),
-    /only answers its owner/,
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    undefined,
+    'an account outside the allowlist gets no refusal text',
   )
+  const sentBefore = sentTexts(world.api).length
   await world.bot.handle(readUpdate(message('99', '99', '/chats 2')))
-  assert.match(sentTexts(world.api).at(-1), /only answers its owner/)
+  assert.equal(sentTexts(world.api).length, sentBefore, 'an outsider command sends nothing')
   assert.equal(world.bot.bindings.get('42'), undefined)
 })
 
@@ -2723,8 +2737,11 @@ scenario('a restart confirmation that is stale, foreign, or the wrong menu does 
   assert.equal(restart.calls.length, 0, 'a menu of another kind does not restart')
 
   await world.bot.handle(readUpdate(press('42', '7', fresh)))
-  assert.match(world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
-    /only answers its owner/)
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    undefined,
+    'an account outside the allowlist gets no refusal text',
+  )
   assert.equal(restart.calls.length, 0, 'an account outside the allowlist does not restart')
   assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
 })
@@ -3677,7 +3694,12 @@ scenario('stale, foreign and denied workspace callbacks do not create', async ()
   await denied.bot.handle(readUpdate(message('42', '42', '/workspace')))
   const pick = lastPickButton(denied.api).callback_data
   await denied.bot.handle(readUpdate(press('42', '999', pick)))
-  assert.match(denied.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text, /only answers its owner/i)
+  assert.equal(
+    denied.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    undefined,
+    'an account outside the allowlist gets no refusal text',
+  )
+  assert.equal(denied.controller.createCalls.length, 0)
 })
 
 scenario('the workspace page chip only answers the callback', async () => {
@@ -5151,9 +5173,11 @@ scenario('denied', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
+  const callsBefore = agentTeams.calls.length
   await world.bot.handle(readUpdate(press('99', '99', toggle.callback_data)))
   const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.match(String(answer?.params?.text ?? ''), /only answers its owner|только владельцу/i)
+  assert.equal(answer?.params?.text, undefined, 'an account outside the allowlist gets no refusal text')
+  assert.equal(agentTeams.calls.length, callsBefore, 'an account outside the allowlist does not change teamwork')
 })
 
 scenario('callbacks-fit', () => {

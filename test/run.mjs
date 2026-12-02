@@ -16,6 +16,8 @@ const gestures = fileURLToPath(new URL('./gestures.mjs', import.meta.url))
 const push = fileURLToPath(new URL('./push.mjs', import.meta.url))
 const webhookChatType = fileURLToPath(new URL('./webhook-callback-chat-type.mjs', import.meta.url))
 const cordisLike = fileURLToPath(new URL('./cordis-like.mjs', import.meta.url))
+const silentRefusals = fileURLToPath(new URL('./silent-refusals.mjs', import.meta.url))
+const mutations = fileURLToPath(new URL('./mutations.mjs', import.meta.url))
 
 /** One sign-in configuration per run; `null` leaves the variable unset, which is
  * the factory state a fresh install has. */
@@ -54,5 +56,7 @@ run('gestures', gestures, {})
 run('push', push, {})
 run('webhook callback chatType', webhookChatType, {})
 run('cordis-like proxy', cordisLike, {})
+run('silent refusals', silentRefusals, {})
+run('refusal mutations', mutations, {})
 
 process.exit(failed === 0 ? 0 : 1)

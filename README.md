@@ -564,15 +564,17 @@ Then name the accounts allowed to talk to it: **Allowed Telegram accounts** take
 one numeric id per line, `#` starts a comment. Send `/start` to
 [@userinfobot](https://t.me/userinfobot) to learn your own id. The list is
 **closed by default**: with no ids the bot answers nobody, and an id that is not
-in the list is answered with a single refusal. Private chats only — in a group
-the whole workspace would be visible to every member, so the bot declines there.
+in the list gets no reply. Private chats only — in a group, supergroup or
+channel the whole workspace would be visible to every member, so the bot stays
+silent there. An allowlist that cannot be read stays closed as well: nothing is
+sent and nothing runs.
 
 An id removed from the list stops receiving anything on the next message, not on
 the next restart: the answer of a turn that is already running is dropped, the
 thinking bubble stops, and a confirmation or a question for that chat is left to
-the other front ends. The same rule applies to a group or a stranger: they get
-one sentence back rather than silence, so an owner testing the bot can tell
-"wrong account" from "wrong token".
+the other front ends. A group or a stranger receives nothing either. The chat
+itself cannot show whether the account was refused or the token never connected;
+the **Delivery** line on the card is what says which.
 
 Once a token is saved the card also shows **Delivery**: the address Telegram
 dials. A bot with a valid token and no delivery answers nothing, which looks

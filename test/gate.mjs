@@ -2388,18 +2388,28 @@ async function pickerScenarios () {
     )
 
     // The allowlist is applied per delivery, not once at mount: another account
-    // gets a refusal and starts nothing, and a group is refused as a room.
+    // is answered with nothing and starts nothing, and a group stays silent too.
     outbound.length = 0
     await deliver(message('привет', { userId: 43 }))
     await settle()
     assert.equal(controller.prompts.length, 1, 'a stranger starts no turn')
-    assert.match(sentTexts().join('\n'), /только владельцу/)
+    assert.equal(sentTexts().length, 0, 'a stranger is not answered')
+    assert.equal(
+      outbound.some((call) => typeof call.body?.text === 'string' && call.body.text !== ''),
+      false,
+      'a stranger gets no text-bearing Telegram call',
+    )
 
     outbound.length = 0
     await deliver(message('привет', { chatId: -100500, chatType: 'group' }))
     await settle()
     assert.equal(controller.prompts.length, 1, 'a group chat starts no turn')
-    assert.match(sentTexts().join('\n'), /в личном чате/)
+    assert.equal(sentTexts().length, 0, 'a group is not answered')
+    assert.equal(
+      outbound.some((call) => typeof call.body?.text === 'string' && call.body.text !== ''),
+      false,
+      'a group gets no text-bearing Telegram call',
+    )
 
     // The archive is wired through `ctx.get('workspaceRegistry')`, which only the
     // outer context can answer: an injected context names three services and this
