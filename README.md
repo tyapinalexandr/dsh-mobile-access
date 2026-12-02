@@ -374,10 +374,27 @@ saving the bot token or the account list cannot change them.
   apply. A code block, a table, or any other horizontal scroller that still has
   room in that direction keeps the gesture, and so does a text field or a text
   selection. In an iPhone Safari tab the leftmost 24px is left to the system,
-  whose Back the in-app history answers. On a wide window the same swipe opens and
-  closes the sidebar. The frame carries `data-sidebar-collapsed` only while that
-  column is shut; an open column is the frame around `data-rightbar-col`. The
-  shell has no `data-sidebar` attribute.
+  whose Back the in-app history answers; the rightmost 24px is left to the
+  system’s Forward. On a wide window the same swipe opens and closes the
+  sidebar. The frame carries `data-sidebar-collapsed` only while that column is
+  shut; an open column is the frame around `data-rightbar-col`. The shell has no
+  `data-sidebar` attribute. With a chat on screen, a left swipe that starts in
+  the rightmost 28px (outside the system Forward band on iPhone Safari) opens the
+  session panel through `sidebarRight.toggleExpanded()`
+  — the plugin never calls `layout.openRightbar` or `closeRightbar`. When both
+  panels are open, a left swipe closes the left column first (phone and wide). On
+  a narrow screen with the right panel open, a right swipe from the session
+  panel’s left 28px closes that panel (the guaranteed close strip). Pop-up layers (`role="dialog"`
+  with `aria-modal`, menus and model pickers) block list gestures; Back closes
+  them first (Escape is tried up to three times on the focused node inside the
+  overlay) before the main place changes. Each overlay adds a same-URL
+  `ma: "overlay"` history stub with depth and `seq`; closing the layer removes
+  matching stubs with `history.go` while a short swallow window keeps stray
+  `popstate` events from applying navigation. On a wide window, when both panels
+  are open, a left swipe from the middle still closes the left column first
+  (plan M1 — intentional). The right session panel's left 28px is the
+  guaranteed close strip on narrow screens. If `sidebarRight` appears late
+  (~3s after load), gestures for R and history still catch up via polling.
 - **Trackpad swipe** is two fingers. Fingers moving right open the sidebar,
   fingers moving left close it. The listener calls `preventDefault` only once
   that horizontal gesture has been recognised, so an ordinary vertical scroll
@@ -390,7 +407,8 @@ saving the bot token or the account list cannot change them.
   icon, a standalone window) and in a phone browser narrower than 768px. The
   Desktop window and a wide browser tab keep the ordinary Back. Each screen the
   user reaches is one history entry at the current URL: opening or closing the
-  panel, opening a chat, opening another panel, and each Settings section.
+  panel, opening a chat, opening another panel, each Settings section, and the
+  right session panel with its active tab.
   Closing the panel is a step of its own, so Back reopens it. Back undoes those
   steps in reverse and leaves the app only from the first screen. Forward
   restores the later step and does not add an entry. A step is a tap, a click,
