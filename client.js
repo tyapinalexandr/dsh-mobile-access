@@ -2374,6 +2374,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let stubUsedReplace = false;
 			let popHandledOverlayClose = 0;
 			let dockedShellNavPeel = false;
+			let dockedPeelArm = 0;
 			const preExistingOverlays = new Set();
 			const isDockedPickerShell = (node) => {
 				if (node == null) return false;
@@ -2559,6 +2560,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					}
 					onOverlayClosed(lastDomCount - count);
 				}
+				if (count === 0) {
+					dockedShellNavPeel = false;
+					dockedPeelArm += 1;
+				}
 				lastDomCount = count;
 			};
 			const scheduleReconcile = () => {
@@ -2658,10 +2663,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 							dockedShellNavPeel = false;
 							return false;
 						}
-						if (remain.every((node) => preExistingOverlays.has(node))) return false;
+						const peelArm = ++dockedPeelArm;
 						const queue = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => setTimeout(fn, 0);
 						queue(() => {
 							queue(() => {
+								if (peelArm !== dockedPeelArm) return;
 								if (domCount() > 0) dockedShellNavPeel = true;
 							});
 						});
@@ -2698,6 +2704,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					clearSwallowTimer();
 					overlayMarks = 0;
 					swallow = 0;
+					dockedShellNavPeel = false;
+					dockedPeelArm += 1;
 					pendingOverlays.length = 0;
 					tracked.clear();
 				},
