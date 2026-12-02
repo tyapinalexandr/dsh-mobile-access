@@ -1552,7 +1552,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return x >= w - RIGHT_PANEL_EDGE_PX;
 		}
 
-		const OVERLAY_SELECTOR = '[role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"], [data-model-menu]';
+		const OVERLAY_SELECTOR = '[role="dialog"][aria-modal="true"], [data-menu-popup], [role="menu"], [data-model-menu], [role="listbox"][aria-label], [role="listbox"][aria-activedescendant]';
 
 		/** @param {object | null | undefined} node */
 		function isGestureOverlayNode(node) {
@@ -1568,6 +1568,13 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (typeof node.getAttribute === "function" && node.getAttribute("data-menu-popup") != null) return true;
 			if (role === "menu") return true;
 			if (typeof node.getAttribute === "function" && node.getAttribute("data-model-menu") != null) return true;
+			if (role === "listbox") {
+				const label = typeof node.getAttribute === "function" ? node.getAttribute("aria-label") : null;
+				const activeDesc = typeof node.getAttribute === "function" ? node.getAttribute("aria-activedescendant") : null;
+				// DSH ui-input-trigger command menu (combobox popup over the composer).
+				if (typeof label === "string" && label !== "") return true;
+				if (typeof activeDesc === "string" && activeDesc !== "") return true;
+			}
 			return false;
 		}
 
@@ -2365,7 +2372,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let escapePasses = 0;
 			let stubUsedReplace = false;
 			let popHandledOverlayClose = 0;
-			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-shortcut-modal"];
+			const OVERLAY_ATTRS = ["role", "aria-modal", "aria-label", "aria-activedescendant", "data-menu-popup", "data-model-menu", "data-shortcut-modal"];
 			const domNodes = () => topLevelGestureOverlays(doc);
 			const domCount = () => domNodes().length;
 			const activatedAt = () => Number(hooks.getActivatedAt?.() ?? 0);

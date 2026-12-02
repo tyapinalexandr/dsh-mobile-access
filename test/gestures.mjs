@@ -39,7 +39,7 @@ const __names = ['classifyTouch','classifyWheel','scrollableAncestor','detectEnv
   'isActivatingEvent','nextSettingsSection','applySettingsSwipe','installNavigationGestures',
   'isIosSafariTab','normalizeGestureFlags','GESTURE_FLAG_KEYS','sidebarShut',
   'panelSwipeAction','corePanelAction','readPanelGestureState','executePanelAction','toggleRightExpanded',
-  'leaveToSystemForward','fromAppRightPanelEdge','gestureOverlayActive','countGestureOverlays','inGuaranteedCloseStrip',
+  'leaveToSystemForward','fromAppRightPanelEdge','gestureOverlayActive','countGestureOverlays','isGestureOverlayNode','inGuaranteedCloseStrip',
   'sameNavigationPlace','readNavigationPlace','resolveView'];
 const __out = {};
 for (const __n of __names) { try { const __v = eval(__n); if (__v !== undefined) __out[__n] = __v; } catch {} }
@@ -50,7 +50,7 @@ return {
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
   isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
   panelSwipeAction, corePanelAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
-  leaveToSystemForward, fromAppRightPanelEdge, gestureOverlayActive, countGestureOverlays, inGuaranteedCloseStrip,
+  leaveToSystemForward, fromAppRightPanelEdge, gestureOverlayActive, countGestureOverlays, isGestureOverlayNode, inGuaranteedCloseStrip,
   sameNavigationPlace, readNavigationPlace, resolveView,
 };`)()
 
@@ -59,7 +59,7 @@ const {
   isActivatingEvent, nextSettingsSection, applySettingsSwipe, installNavigationGestures,
   isIosSafariTab, normalizeGestureFlags, GESTURE_FLAG_KEYS, sidebarShut,
   panelSwipeAction, corePanelAction, readPanelGestureState, executePanelAction, toggleRightExpanded,
-  leaveToSystemForward, fromAppRightPanelEdge, gestureOverlayActive, countGestureOverlays, inGuaranteedCloseStrip,
+  leaveToSystemForward, fromAppRightPanelEdge, gestureOverlayActive, countGestureOverlays, isGestureOverlayNode, inGuaranteedCloseStrip,
   sameNavigationPlace, readNavigationPlace,
 } = api
 
@@ -3958,6 +3958,44 @@ async function test25_overlayLifecycle () {
   }
 }
 async function test27_nav_back_pause_and_forward () {
+  for (const gap of [1100, 1300, 1500]) {
+    const { host, ctx, world } = navigationHostRight({
+      realisticPopstate: true,
+      width: 390,
+      drawer: true,
+      coarse: true,
+    })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp', 'swipeAnywhere'), host)
+    const rightOpen = () => ctx.get('sidebarRight').isExpanded()
+    const histRightOpen = () => host.history.state.place.rightbar === 'open'
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.setRight(true, 'dock-1') })
+    await settle()
+    act(host, () => { world.setRight(false) })
+    await settle()
+    assert.equal(rightOpen(), false, `test 27 N1 R gap ${gap}ms: R closed on screen before Back sequence`)
+    assert.equal(histRightOpen(), false, `test 27 N1 R gap ${gap}ms: history R shut before Back sequence`)
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, gap))
+    assert.equal(
+      rightOpen(),
+      histRightOpen(),
+      `test 27 N1 R-only Back pause ${gap}ms: screen R matches history after first Back`,
+    )
+    assert.equal(rightOpen(), true, `test 27 N1 R-only first Back reopens R on screen (gap ${gap}ms)`)
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(
+      rightOpen(),
+      histRightOpen(),
+      `test 27 N1 R-only Back pause ${gap}ms: second Back applies to screen R`,
+    )
+    assert.equal(world.session, 'A', `test 27 N1 R-only second Back does not change session (gap ${gap}ms)`)
+    handle.stop()
+  }
   for (const gap of [1100, 1300, 1800]) {
     const { host, ctx, world } = navigationHost({ realisticPopstate: true })
     enableRealisticPopstate(host)
@@ -4078,6 +4116,53 @@ async function test27_nav_back_pause_and_forward () {
     handle.stop()
   }
 }
+async function test28_command_listbox_overlay_back () {
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHostRight({
+      userActivation: ua,
+      realisticPopstate: true,
+      width: 390,
+      drawer: true,
+      coarse: true,
+    })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.setRight(true, 'dock-1') })
+    await settle()
+    const listbox = fakeOverlay({ role: 'listbox', 'aria-label': 'Suggestions' }, host.document, { escapesToClose: 1 })
+    const overlays = [listbox]
+    host.document.querySelectorAll = overlayList(overlays)
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.equal(host.history.state.ma, 'overlay', 'test 28 command listbox overlay records history stub')
+    const sessionBefore = world.session
+    const rightBefore = ctx.get('sidebarRight').isExpanded()
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    assert.equal(listbox.isConnected, false, 'test 28 Back closes command listbox overlay')
+    assert.equal(world.session, sessionBefore, 'test 28 Back over listbox does not change session')
+    assert.equal(ctx.get('sidebarRight').isExpanded(), rightBefore, 'test 28 Back over listbox keeps R on screen')
+    assert.equal(host.history.state.place.session, sessionBefore, 'test 28 Back over listbox keeps history session')
+    assert.equal(host.history.state.place.rightbar, 'open', 'test 28 Back over listbox does not peel R-open nav step')
+    handle.stop()
+  }
+  assert.ok(
+    isGestureOverlayNode({
+      getAttribute (n) {
+        if (n === 'role') return 'listbox'
+        if (n === 'aria-label') return 'Suggestions'
+        return null
+      },
+      isConnected: true,
+    }),
+    'test 28 listbox with aria-label counts as gesture overlay',
+  )
+}
 async function runGestureTests () {
   const only = SCENARIO_ONLY
   if (only) {
@@ -4102,6 +4187,7 @@ async function runGestureTests () {
       25: () => test25_overlayLifecycle(),
       26: () => test26_sidebarRight_lifecycle(),
       27: () => test27_nav_back_pause_and_forward(),
+      28: () => test28_command_listbox_overlay_back(),
     }
     const run = runners[only]
     assert.ok(typeof run === 'function', `unknown GESTURES_SCENARIO ${only}`)
@@ -4125,6 +4211,7 @@ async function runGestureTests () {
       ['25', () => test25_overlayLifecycle()],
       ['26', () => test26_sidebarRight_lifecycle()],
       ['27', () => test27_nav_back_pause_and_forward()],
+      ['28', () => test28_command_listbox_overlay_back()],
     ]
     const failures = []
     for (const [id, run] of slices) {
@@ -4159,6 +4246,7 @@ async function runGestureTests () {
   await test24_overlay_pop_and_guide_step()
   await test26_sidebarRight_lifecycle()
   await test27_nav_back_pause_and_forward()
+  await test28_command_listbox_overlay_back()
   await test_edge_close_R_middle_and_anywhere_both_open()
   await test25_overlayLifecycle()
   await test12_tabChip_capture()

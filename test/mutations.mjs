@@ -269,6 +269,28 @@ const mutations = [
     scenarioOnly: '27',
   },
   {
+    id: 'O28listbox',
+    name: 'command listbox not recognized as overlay',
+    apply (src) {
+      return src.replace(
+        ', [role="listbox"][aria-label], [role="listbox"][aria-activedescendant]',
+        '',
+      ).replace(
+        `if (role === "listbox") {
+				const label = typeof node.getAttribute === "function" ? node.getAttribute("aria-label") : null;
+				const activeDesc = typeof node.getAttribute === "function" ? node.getAttribute("aria-activedescendant") : null;
+				// DSH ui-input-trigger command menu (combobox popup over the composer).
+				if (typeof label === "string" && label !== "") return true;
+				if (typeof activeDesc === "string" && activeDesc !== "") return true;
+			}
+			`,
+        '',
+      )
+    },
+    testHint: '28',
+    scenarioOnly: '28',
+  },
+  {
     id: 'K13',
     name: 'overlay observer not disconnected on stop',
     apply (src) {
