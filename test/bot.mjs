@@ -481,18 +481,44 @@ scenario('a group chat and a stranger are both refused', async () => {
   const groupAt = world.api.length
   await world.bot.handle(readUpdate(group))
   const groupCalls = world.api.slice(groupAt)
-  assert.equal(groupCalls.filter((call) => call.method === 'sendMessage').length, 0)
-  assert.equal(groupCalls.some((call) => typeof call.params?.text === 'string' && call.params.text !== ''), false)
+  assert.deepEqual(groupCalls.map((call) => call.method), [], 'a group message makes no Bot API call')
   assert.equal(world.controller.prompts.length, 0)
   assert.match(world.warnings.join('\n'), /mobile access: telegram bot: private only/)
 
   const strangerAt = world.api.length
   await world.bot.handle(readUpdate(message('999', '999', 'let me in')))
   const strangerCalls = world.api.slice(strangerAt)
-  assert.equal(strangerCalls.filter((call) => call.method === 'sendMessage').length, 0)
-  assert.equal(strangerCalls.some((call) => typeof call.params?.text === 'string' && call.params.text !== ''), false)
+  assert.deepEqual(strangerCalls.map((call) => call.method), [], 'a stranger makes no Bot API call')
   assert.equal(world.controller.prompts.length, 0)
   assert.match(world.warnings.join('\n'), /mobile access: telegram bot: denied/)
+
+  const editedGroup = {
+    update_id: 4,
+    edited_message: {
+      message_id: 8,
+      chat: { id: -100500, type: 'group' },
+      from: { id: 42, language_code: 'en' },
+      text: 'edited in the room',
+    },
+  }
+  const editedGroupAt = world.api.length
+  await world.bot.handle(readUpdate(editedGroup))
+  assert.deepEqual(world.api.slice(editedGroupAt).map((call) => call.method), [], 'an edited group message makes no Bot API call')
+  assert.equal(world.controller.prompts.length, 0)
+
+  const editedStranger = {
+    update_id: 5,
+    edited_message: {
+      message_id: 9,
+      chat: { id: 999, type: 'private' },
+      from: { id: 999, language_code: 'en' },
+      text: 'edited by a stranger',
+    },
+  }
+  const editedStrangerAt = world.api.length
+  await world.bot.handle(readUpdate(editedStranger))
+  assert.deepEqual(world.api.slice(editedStrangerAt).map((call) => call.method), [], 'an edited stranger makes no Bot API call')
+  assert.equal(world.controller.prompts.length, 0)
 })
 
 scenario('an unreadable allowlist admits nobody', async () => {
@@ -502,8 +528,7 @@ scenario('an unreadable allowlist admits nobody', async () => {
   const at = world.api.length
   await world.bot.handle(readUpdate(message('42', '42', 'hello')))
   const calls = world.api.slice(at)
-  assert.equal(calls.filter((call) => call.method === 'sendMessage').length, 0)
-  assert.equal(calls.some((call) => typeof call.params?.text === 'string' && call.params.text !== ''), false)
+  assert.deepEqual(calls.map((call) => call.method), [], 'an unreadable allowlist makes no Bot API call')
   assert.equal(world.controller.prompts.length, 0)
   assert.match(world.warnings.join('\n'), /allowlist unreadable/)
   assert.match(world.warnings.join('\n'), /allowed Telegram accounts/)
@@ -622,12 +647,14 @@ scenario('an edited message does not run twice, and the wrong kind is named', as
   world.bot.start()
   await flush()
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const editedAt = world.api.length
   await world.bot.handle(readUpdate({ update_id: 3, edited_message: {
     message_id: 8,
     chat: { id: 923, type: 'private' },
     from: { id: 42, language_code: 'en' },
     text: 'fixed typo',
   } }))
+  assert.deepEqual(world.api.slice(editedAt).map((call) => call.method), [], 'an edited message from the owner adds no Bot API call')
   assert.equal(world.controller.prompts.length, 0)
 
   // A sticker carries neither text nor an attachment.
@@ -1185,17 +1212,16 @@ scenario('a page button on a stale, foreign or disallowed menu does not change t
 
   const denied = lastKeyboard(world.api).at(-1).find((key) => key.callback_data.startsWith('g:')).callback_data
   const late = { edits: edits(), sends: sends() }
+  const deniedAt = world.api.length
   await world.bot.handle(readUpdate(press('42', '99', denied)))
+  const deniedCalls = world.api.slice(deniedAt)
   assert.equal(edits(), late.edits, 'an account outside the allowlist does not turn the page')
   assert.equal(sends(), late.sends)
-  assert.equal(
-    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
-    undefined,
-    'an account outside the allowlist gets no refusal text',
-  )
-  const sentBefore = sentTexts(world.api).length
+  assert.deepEqual(deniedCalls.map((call) => call.method), ['answerCallbackQuery'], 'an outsider callback is only answerCallbackQuery')
+  assert.equal(Object.hasOwn(deniedCalls[0].params, 'text'), false, 'an outsider callback has no text field')
+  const sentAt = world.api.length
   await world.bot.handle(readUpdate(message('99', '99', '/chats 2')))
-  assert.equal(sentTexts(world.api).length, sentBefore, 'an outsider command sends nothing')
+  assert.deepEqual(world.api.slice(sentAt).map((call) => call.method), [], 'an outsider command makes no Bot API call')
   assert.equal(world.bot.bindings.get('42'), undefined)
 })
 
@@ -2748,12 +2774,11 @@ scenario('a restart confirmation that is stale, foreign, or the wrong menu does 
     /out of date/)
   assert.equal(restart.calls.length, 0, 'a menu of another kind does not restart')
 
+  const outsiderAt = world.api.length
   await world.bot.handle(readUpdate(press('42', '7', fresh)))
-  assert.equal(
-    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
-    undefined,
-    'an account outside the allowlist gets no refusal text',
-  )
+  const outsiderCalls = world.api.slice(outsiderAt)
+  assert.deepEqual(outsiderCalls.map((call) => call.method), ['answerCallbackQuery'], 'an outsider callback is only answerCallbackQuery')
+  assert.equal(Object.hasOwn(outsiderCalls[0].params, 'text'), false, 'an outsider callback has no text field')
   assert.equal(restart.calls.length, 0, 'an account outside the allowlist does not restart')
   assert.equal(world.records.has(RESTART_NOTICE_RECORD), false)
 })
@@ -3711,12 +3736,11 @@ scenario('stale, foreign and denied workspace callbacks do not create', async ()
   await flush()
   await denied.bot.handle(readUpdate(message('42', '42', '/workspace')))
   const pick = lastPickButton(denied.api).callback_data
+  const deniedAt = denied.api.length
   await denied.bot.handle(readUpdate(press('42', '999', pick)))
-  assert.equal(
-    denied.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
-    undefined,
-    'an account outside the allowlist gets no refusal text',
-  )
+  const deniedCalls = denied.api.slice(deniedAt)
+  assert.deepEqual(deniedCalls.map((call) => call.method), ['answerCallbackQuery'], 'an outsider callback is only answerCallbackQuery')
+  assert.equal(Object.hasOwn(deniedCalls[0].params, 'text'), false, 'an outsider callback has no text field')
   assert.equal(denied.controller.createCalls.length, 0)
 })
 
@@ -5201,9 +5225,11 @@ scenario('denied', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   const toggle = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('t:'))
   const callsBefore = agentTeams.calls.length
+  const deniedAt = world.api.length
   await world.bot.handle(readUpdate(press('99', '99', toggle.callback_data)))
-  const answer = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.equal(answer?.params?.text, undefined, 'an account outside the allowlist gets no refusal text')
+  const deniedCalls = world.api.slice(deniedAt)
+  assert.deepEqual(deniedCalls.map((call) => call.method), ['answerCallbackQuery'], 'an outsider callback is only answerCallbackQuery')
+  assert.equal(Object.hasOwn(deniedCalls[0].params, 'text'), false, 'an outsider callback has no text field')
   assert.equal(agentTeams.calls.length, callsBefore, 'an account outside the allowlist does not change teamwork')
 })
 
