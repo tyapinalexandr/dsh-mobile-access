@@ -2373,16 +2373,15 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let escapePasses = 0;
 			let stubUsedReplace = false;
 			let popHandledOverlayClose = 0;
-			let lastOverlayOpenBatch = 0;
-			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-trigger-menu", "data-shortcut-modal"];
-			const shouldBatchOverlayStub = (nodes) => {
-				if (nodes.length <= 1) return false;
-				for (const node of nodes) {
-					const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
-					if (role !== "listbox") return false;
-				}
-				return true;
+			const preExistingOverlays = new Set();
+			const isDockedPickerShell = (node) => {
+				if (node == null) return false;
+				const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
+				const modal = typeof node.getAttribute === "function" ? node.getAttribute("aria-modal") : null;
+				if (role !== "dialog" || modal === "true") return false;
+				return typeof node.querySelector === "function" && node.querySelector('[role="listbox"]') != null;
 			};
+			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-trigger-menu", "data-shortcut-modal"];
 			const domNodes = () => topLevelGestureOverlays(doc);
 			const domCount = () => domNodes().length;
 			const activatedAt = () => Number(hooks.getActivatedAt?.() ?? 0);
@@ -2543,29 +2542,15 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const count = nodes.length;
 				const seenAt = Date.now();
 				if (count > lastDomCount) {
-					const newcomers = nodes.filter((node) => !tracked.has(node));
-					const batchOneStub = shouldBatchOverlayStub(newcomers);
-					lastOverlayOpenBatch = batchOneStub ? newcomers.length : 0;
-					for (const node of newcomers) tracked.add(node);
-					if (newcomers.length > 0) {
-						if (isSwallowing() || hooks.restoring?.() === true) {
-							for (const node of newcomers) pendingOverlays.push({ seenAt, node });
-						} else if (mayRecordOverlay(seenAt)) {
-							if (batchOneStub) {
-								pushStub(seenAt, overlayMarks + 1, newcomers[0]);
-							} else {
-								for (const node of newcomers) pushStub(seenAt, overlayMarks + 1, node);
-							}
-						}
+					for (const node of nodes) {
+						if (preExistingOverlays.has(node) && !tracked.has(node)) continue;
+						queueOverlayOpen(node, seenAt);
 					}
 				} else if (count < lastDomCount) {
-					const dropped = lastDomCount - count;
 					for (const node of [...tracked]) {
 						if (!node.isConnected) tracked.delete(node);
 					}
-					const batchClose = dropped > 1 && count === 0 && lastOverlayOpenBatch > 1;
-					onOverlayClosed(batchClose ? 1 : dropped);
-					lastOverlayOpenBatch = 0;
+					onOverlayClosed(lastDomCount - count);
 				}
 				lastDomCount = count;
 			};
@@ -2604,6 +2589,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				});
 			} catch {
 				return noop;
+			}
+			for (const node of domNodes()) {
+				if (isDockedPickerShell(node)) preExistingOverlays.add(node);
 			}
 			scheduleReconcile();
 			const capture = { capture: true, passive: false };
@@ -2655,10 +2643,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						bumpSwallow(1);
 						return true;
 					}
-					popHandledOverlayClose += 1;
 					closeOverlayEscape();
-					// Overlay still in the DOM without a history stub: one swallow and
-					// forward() realign the stack without peeling an extra nav entry.
+					const remain = domNodes();
+					const dockedOnly = remain.length > 0 && remain.every(isDockedPickerShell);
+					if (dockedOnly) return false;
+					popHandledOverlayClose += 1;
 					bumpSwallow(1);
 					try {
 						history?.forward?.();

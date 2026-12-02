@@ -2398,6 +2398,16 @@ async function test13_back_start_and_guide_tab () {
   await settle()
   assert.equal(svc._focusCalls(), 1, 'test 13 guide-next calls focus on restore')
   assert.deepEqual(svc._openTabArgs(), ['guide'], 'test 13 guide-next non-magic id still uses openTab(guide)')
+  svc._resetCalls()
+  host.history.replaceState({
+    ma: 'nav',
+    place: { ...host.history.state.place, rightbar: 'open', rightbarTab: { id: 'dock-x', kind: 'file' } },
+    seq: host.history.state.seq,
+  }, '', host.history.lastHref)
+  goBack(host)
+  await host.dispatchPopstate({ type: 'popstate', state: host.history.state })
+  await settle()
+  assert.equal(svc._openTabCalls(), 0, 'test 13 non-guide restore does not call openTab with tab id')
   handle.stop()
 }
 async function test13_start_tab_restore () {
@@ -2702,14 +2712,35 @@ async function test12_tabChip_capture () {
   await test12_tabChip_capture_from(host, world)
   handle.stop()
 }
+function nodeMatchesOverlaySelectorPart (node, part) {
+  const p = part.trim()
+  if (p === '[role="dialog"]') return node.getAttribute('role') === 'dialog'
+  if (p === '[role="dialog"][aria-modal="true"]') {
+    return node.getAttribute('role') === 'dialog' && node.getAttribute('aria-modal') === 'true'
+  }
+  if (p === '[data-menu-popup]') return node.getAttribute('data-menu-popup') != null
+  if (p === '[role="menu"]') return node.getAttribute('role') === 'menu'
+  if (p === '[data-model-menu]') return node.getAttribute('data-model-menu') != null
+  if (p === '[data-trigger-menu]') return node.getAttribute('data-trigger-menu') != null
+  return false
+}
+
+const overlaySelectorMatch = client.match(/const OVERLAY_SELECTOR = '([^']+)'/)
+const OVERLAY_SELECTOR = overlaySelectorMatch?.[1] ?? ''
+
 function fakeOverlay (attrs = {}, doc, opts = {}) {
   const parent = attrs.parent ?? null
+  const defaultRole = attrs.role ?? 'dialog'
   let escapesLeft = opts.escapesToClose ?? 1
   const node = {
     getAttribute (n) {
       if (attrs[n] != null) return attrs[n]
-      if (n === 'role') return 'dialog'
-      if (n === 'aria-modal') return 'true'
+      if (n === 'role') return defaultRole
+      if (n === 'aria-modal') {
+        if (attrs['aria-modal'] != null) return attrs['aria-modal']
+        if (defaultRole === 'dialog' && attrs['aria-modal'] == null && !('aria-modal' in attrs)) return 'true'
+        return null
+      }
       return null
     },
     parent,
@@ -2984,7 +3015,15 @@ async function test14_session_restore_generations () {
   }
 }
 function overlayList (nodes) {
-  return () => nodes.filter((n) => n.isConnected !== false)
+  return (selector) => {
+    const sel = selector ?? OVERLAY_SELECTOR
+    const parts = String(sel).split(',').map((s) => s.trim())
+    return nodes.filter((n) => {
+      if (n.isConnected === false) return false
+      if (!parts.some((part) => nodeMatchesOverlaySelectorPart(n, part))) return false
+      return isGestureOverlayNode(n)
+    })
+  }
 }
 async function test15_back_overlay_escape_layers () {
   {
@@ -3535,31 +3574,27 @@ async function test26_sidebarRight_lifecycle () {
     handle.stop()
   }
   {
-    let polls = 0
-    let clearIntervalCalls = 0
-    const realClearInterval = clearInterval
-    globalThis.clearInterval = (id) => {
-      clearIntervalCalls += 1
-      return realClearInterval(id)
+    let intervalTicks = 0
+    const realSetInterval = globalThis.setInterval
+    const realClearInterval = globalThis.clearInterval
+    globalThis.setInterval = (fn, ms) => realSetInterval(() => {
+      if (ms === 250) intervalTicks += 1
+      fn()
+    }, ms)
+    globalThis.clearInterval = (id) => realClearInterval(id)
+    try {
+      const { host, ctx } = navigationHost()
+      bind(host)
+      const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+      await new Promise((resolve) => setTimeout(resolve, 350))
+      const ticksAtStop = intervalTicks
+      handle.stop()
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      assert.equal(intervalTicks, ticksAtStop, 'test 26 stop() clears sidebar poll interval (no ticks after stop)')
+    } finally {
+      globalThis.setInterval = realSetInterval
+      globalThis.clearInterval = realClearInterval
     }
-    const { host, ctx } = navigationHost()
-    const prior = ctx.get.bind(ctx)
-    ctx.get = (name) => {
-      if (name === 'sidebarRight') {
-        polls += 1
-        return undefined
-      }
-      return prior(name)
-    }
-    bind(host)
-    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    const pollsAtStop = polls
-    handle.stop()
-    await new Promise((resolve) => setTimeout(resolve, 400))
-    assert.equal(polls, pollsAtStop, 'test 26 stop() ends polling before service appears')
-    assert.ok(clearIntervalCalls >= 1, 'test 26 stop() clears sidebar poll interval')
-    globalThis.clearInterval = realClearInterval
   }
   {
     let sidebarGets = 0
@@ -4159,6 +4194,36 @@ async function test28_command_listbox_overlay_back () {
     assert.equal(host.history.state.place.rightbar, 'open', 'test 28 Back over listbox does not peel R-open nav step')
     handle.stop()
   }
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHostRight({
+      userActivation: ua,
+      realisticPopstate: true,
+      width: 390,
+      drawer: true,
+      coarse: true,
+    })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    const menuShell = {
+      isConnected: true,
+      attrs: {},
+      getAttribute (n) { return this.attrs[n] ?? null },
+      parent: null,
+      dispatchEvent () { return true },
+      disconnect () { this.isConnected = false },
+    }
+    host.document.querySelectorAll = overlayList([menuShell])
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    menuShell.attrs['data-trigger-menu'] = ''
+    host.mutate(host.document.documentElement, [{ type: 'attributes', attributeName: 'data-trigger-menu' }])
+    await settle()
+    assert.equal(host.history.state.ma, 'overlay', 'test 28 data-trigger-menu attribute change records overlay stub')
+    handle.stop()
+  }
   assert.ok(
     !isGestureOverlayNode({
       getAttribute (n) {
@@ -4225,19 +4290,13 @@ async function test29_listbox_not_overlay_static_and_picker () {
     await settle()
     act(host, () => { world.session = 'B' })
     await settle()
-    const popover = fakeOverlay({ role: 'dialog' }, host.document, { escapesToClose: 999 })
+    const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false', 'aria-label': 'Time' }, host.document, { escapesToClose: 1 })
     const cols = []
     const closeAll = () => {
       for (const c of cols) c.disconnect()
       popover.disconnect()
     }
-    const origPop = popover.dispatchEvent.bind(popover)
     popover.querySelector = (sel) => (sel === '[role="listbox"]' && cols.some((c) => c.isConnected) ? cols[0] : null)
-    popover.dispatchEvent = (e) => {
-      origPop(e)
-      if (e?.key === 'Escape') closeAll()
-      return true
-    }
     for (const l of ['Hour', 'Minute', 'AM/PM']) {
       cols.push(fakeOverlay({ role: 'listbox', 'aria-label': l }, host.document, { escapesToClose: 999 }))
     }
@@ -4248,7 +4307,7 @@ async function test29_listbox_not_overlay_static_and_picker () {
     assert.equal(host.history.state.ma, 'overlay', 'test 29 picker columns: one overlay stub for multi-column popover')
     host.history.back()
     await new Promise((resolve) => setTimeout(resolve, 1300))
-    assert.equal(cols.every((c) => !c.isConnected), true, 'test 29 picker Back closes all columns')
+    assert.equal(popover.isConnected, false, 'test 29 picker Back closes non-modal popover')
     assert.equal(world.session, 'B', 'test 29 picker Back keeps screen on B')
     assert.equal(host.history.state?.place?.session, 'B', 'test 29 picker history top B after Back')
     assert.equal(host.history.state.ma, 'nav', 'test 29 picker Back returns to nav stub not dead overlay')
@@ -4257,6 +4316,60 @@ async function test29_listbox_not_overlay_static_and_picker () {
     assert.equal(world.session, 'A', 'test 29 picker next Back lands on A')
     handle.stop()
   }
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false' }, host.document, { escapesToClose: 999 })
+    popover.querySelector = (sel) => (sel === '[role="listbox"]' && popover.isConnected ? {} : null)
+    host.document.querySelectorAll = overlayList([popover])
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(world.session, 'A', 'test 29 stubborn non-modal picker: second Back lands on A')
+    handle.stop()
+  }
+  {
+    const { host, ctx, world } = navigationHost({ realisticPopstate: true })
+    enableRealisticPopstate(host)
+    const docked = fakeOverlay({ role: 'dialog', 'aria-modal': 'false' }, host.document, { escapesToClose: 999 })
+    docked.querySelector = (sel) => (sel === '[role="listbox"]' ? {} : null)
+    host.document.querySelectorAll = overlayList([docked])
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    act(host, () => { world.session = 'B' })
+    await settle()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(world.session, 'A', 'test 29 static non-modal dialog with listbox: Back from B lands on A')
+    handle.stop()
+  }
+  assert.ok(
+    isGestureOverlayNode({
+      getAttribute (n) {
+        if (n === 'role') return 'dialog'
+        if (n === 'aria-modal') return 'false'
+        return null
+      },
+      querySelector () { return {} },
+      isConnected: true,
+    }),
+    'test 29 NM rule: non-modal dialog with listbox is gesture overlay',
+  )
 }
 async function runGestureTests () {
   const only = SCENARIO_ONLY

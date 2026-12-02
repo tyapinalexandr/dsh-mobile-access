@@ -291,16 +291,105 @@ const mutations = [
     id: 'K12',
     name: 'sidebar poll interval not cleared on stop',
     apply (src) {
-      return src.replace(
-        `sidebarPollStopped = true;
-				if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
-				if (onUserGesture === onGesture) onUserGesture = null;`,
-        `/* K12 */
-				if (onUserGesture === onGesture) onUserGesture = null;`,
+      return src.replaceAll(
+        'if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);',
+        '/* K12 */',
       )
     },
     testHint: '26',
     scenarioOnly: '26',
+  },
+  {
+    id: 'NM',
+    name: 'non-modal dialog with listbox not overlay',
+    apply (src) {
+      return src.replace(
+        `if (role === "dialog" && modal !== "true") {
+				// ClockPicker and similar: one non-modal dialog hosts several listbox columns.
+				if (typeof node.querySelector === "function" && node.querySelector('[role="listbox"]') != null) return true;
+			}
+			`,
+        '',
+      )
+    },
+    testHint: '29',
+    scenarioOnly: '29',
+  },
+  {
+    id: 'DSEL',
+    name: 'overlay selector modal dialog only',
+    apply (src) {
+      return src.replace(
+        "const OVERLAY_SELECTOR = '[role=\"dialog\"], [data-menu-popup]",
+        "const OVERLAY_SELECTOR = '[role=\"dialog\"][aria-modal=\"true\"], [data-menu-popup]",
+      )
+    },
+    testHint: '29',
+    scenarioOnly: '29',
+  },
+  {
+    id: 'TMsel',
+    name: 'data-trigger-menu dropped from overlay selector',
+    apply (src) {
+      return src.replace(
+        ', [data-trigger-menu]',
+        '',
+      )
+    },
+    testHint: '28',
+    scenarioOnly: '28',
+  },
+  {
+    id: 'TMattr',
+    name: 'data-trigger-menu dropped from overlay observer',
+    apply (src) {
+      return src.replace(
+        '"data-trigger-menu", ',
+        '',
+      )
+    },
+    testHint: '28',
+    scenarioOnly: '28',
+  },
+  {
+    id: 'OT',
+    name: 'openTab called for non-guide tab id',
+    apply (src) {
+      return src.replace(
+        `if (typeof service.openTab === "function" && tab.kind === "guide") {
+\t\t\t\t\t\tservice.openTab("guide");
+\t\t\t\t\t}`,
+        `if (typeof service.openTab === "function" && tab.kind === "guide") {
+\t\t\t\t\t\tservice.openTab("guide");
+\t\t\t\t\t} else if (typeof service.openTab === "function" && tab.id != null) {
+\t\t\t\t\t\tservice.openTab(tab.id); /* OT */
+\t\t\t\t\t}`,
+      )
+    },
+    testHint: '13',
+    scenarioOnly: '13',
+  },
+  {
+    id: 'OF',
+    name: 'stubborn overlay forward bounce restored',
+    apply (src) {
+      return src.replace(
+        `const dockedOnly = remain.length > 0 && remain.every(isDockedPickerShell);
+					if (dockedOnly) return false;`,
+        `const dockedOnly = remain.length > 0 && remain.every(isDockedPickerShell);
+					/* OF */ if (dockedOnly) {
+						bumpSwallow(1);
+						try {
+							history?.forward?.();
+						} catch {
+							// ignore
+						}
+						return true;
+					}`,
+      )
+    },
+    testHint: '29',
+    scenarioOnly: '29',
   },
   {
     id: 'K13',
@@ -359,12 +448,10 @@ const mutations = [
     name: 'popHandledOverlayClose skipped on no-stub overlay Back',
     apply (src) {
       return src.replace(
-        `\t\t\t\t\tpopHandledOverlayClose += 1;
-\t\t\t\t\tcloseOverlayEscape();
-\t\t\t\t\t// Overlay still in the DOM without a history stub`,
-        `\t\t\t\t\t/* B1 */
-\t\t\t\t\tcloseOverlayEscape();
-\t\t\t\t\t// Overlay still in the DOM without a history stub`,
+        `if (dockedOnly) return false;
+					popHandledOverlayClose += 1;`,
+        `if (dockedOnly) return false;
+					/* B1 */`,
       )
     },
     testHint: '19',
@@ -393,12 +480,12 @@ const mutations = [
     name: 'orphan overlay bumpSwallow(2)',
     apply (src) {
       return src.replace(
-        `\t\t\t\t\t// Overlay still in the DOM without a history stub: one swallow and
-\t\t\t\t\t// forward() realign the stack without peeling an extra nav entry.
-\t\t\t\t\tbumpSwallow(1);`,
-        `\t\t\t\t\t// Overlay still in the DOM without a history stub: one swallow and
-\t\t\t\t\t// forward() realign the stack without peeling an extra nav entry.
-\t\t\t\t\tbumpSwallow(2); /* V1bump2 */`,
+        `if (dockedOnly) return false;
+					popHandledOverlayClose += 1;
+					bumpSwallow(1);`,
+        `if (dockedOnly) return false;
+					popHandledOverlayClose += 1;
+					bumpSwallow(2); /* V1bump2 */`,
       )
     },
     testHint: '19',
