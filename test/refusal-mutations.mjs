@@ -6,7 +6,7 @@
 // kill. The suite copies the modules into a temporary directory and never
 // rewrites this checkout.
 //
-//   node test/mutations.mjs
+//   node test/refusal-mutations.mjs
 
 import { spawnSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
