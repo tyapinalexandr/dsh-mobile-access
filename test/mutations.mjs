@@ -476,16 +476,36 @@ const mutations = [
   },
   {
     id: 'B1',
-    name: 'popHandledOverlayClose skipped on no-stub overlay Back',
+    name: 'popHandledOverlayClose skipped on orphan overlay Back',
     apply (src) {
       return src.replace(
-        `if (dockedOnly) return false;
-					popHandledOverlayClose += 1;`,
-        `if (dockedOnly) return false;
-					/* B1 */`,
+        `					}
+					popHandledOverlayClose += 1;
+					bumpSwallow(1);
+					try {
+						history?.forward?.();
+					} catch {
+						// ignore
+					}
+					return true;
+				}
+				return false;
+			};`,
+        `					}
+					/* B1 */
+					bumpSwallow(1);
+					try {
+						history?.forward?.();
+					} catch {
+						// ignore
+					}
+					return true;
+				}
+				return false;
+			};`,
       )
     },
-    testHint: '19',
+    testHint: '19 P2',
     scenarioOnly: '19',
   },
   {
@@ -511,15 +531,33 @@ const mutations = [
     name: 'orphan overlay bumpSwallow(2)',
     apply (src) {
       return src.replace(
-        `if (dockedOnly) return false;
+        `					}
 					popHandledOverlayClose += 1;
-					bumpSwallow(1);`,
-        `if (dockedOnly) return false;
+					bumpSwallow(1);
+					try {
+						history?.forward?.();
+					} catch {
+						// ignore
+					}
+					return true;
+				}
+				return false;
+			};`,
+        `					}
 					popHandledOverlayClose += 1;
-					bumpSwallow(2); /* V1bump2 */`,
+					bumpSwallow(2); /* V1bump2 */
+					try {
+						history?.forward?.();
+					} catch {
+						// ignore
+					}
+					return true;
+				}
+				return false;
+			};`,
       )
     },
-    testHint: '19',
+    testHint: '19 P2b',
     scenarioOnly: '19',
   },
   {
