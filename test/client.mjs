@@ -665,11 +665,19 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   assert.match(gesture, /TOUCH_MIN_RUN_PX/, 'a flick shorter than a real swipe must not count')
   assert.match(gesture, /TOUCH_DIRECTION_RATIO/, 'and neither must a mostly vertical drag')
   assert.match(gesture, /touchcancel/, 'a gesture the browser cancels must be dropped')
-  assert.equal(
-    (gesture.match(/\blisten\(/g) ?? []).length,
-    (gesture.match(/removeEventListener/g) ?? []).length,
-    'every gesture listener is removed again',
+  assert.match(gesture, /function listen\(target, type, fn, options\) \{[\s\S]*removeEventListener/, 'each listen() pairs add with remove')
+  assert.match(gesture, /return \(\) => \{\s*for \(const stop of stops\) stop\(\)/, 'touch installers unwind via stops')
+  const navGestures = client.slice(
+    client.indexOf('function installNavigationGestures'),
+    client.indexOf('/* gestures:pure-end */'),
   )
+  assert.match(navGestures, /stop\(\) \{[\s\S]*for \(const stop of stops\) stop\(\)/, 'navigation gestures stop unwinds every installer')
+  const backInApp = client.slice(
+    client.indexOf('function installBackInApp'),
+    client.indexOf('function installNavigationGestures'),
+  )
+  assert.match(backInApp, /overlayBack\.stop/, 'back-in-app teardown includes overlay listeners')
+  assert.match(backInApp, /for \(const stop of stops\) stop\(\)/, 'back-in-app teardown unwinds every listener')
   assert.match(client, /"mobile-access: drawer swipe"/, 'and the effect is mounted')
 }
 
