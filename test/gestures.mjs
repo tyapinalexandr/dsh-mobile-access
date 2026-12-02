@@ -4358,6 +4358,53 @@ async function test29_listbox_not_overlay_static_and_picker () {
     assert.equal(world.session, 'A', 'test 29 static non-modal dialog with listbox: Back from B lands on A')
     handle.stop()
   }
+  async function pickerAsyncEscapeBack (withStub) {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false', 'aria-label': 'Time' }, host.document, { escapesToClose: 999 })
+    popover.querySelector = (sel) => (sel === '[role="listbox"]' && popover.isConnected ? {} : null)
+    const orig = popover.dispatchEvent.bind(popover)
+    popover.dispatchEvent = (e) => {
+      orig(e)
+      if (e?.key === 'Escape') {
+        queueMicrotask(() => {
+          popover.disconnect()
+          host.mutate(host.document.documentElement, [{ type: 'childList' }])
+        })
+      }
+      return true
+    }
+    host.document.querySelectorAll = overlayList([popover])
+    host.document.activeElement = popover
+    ua.isActive = withStub
+    if (withStub) {
+      host.dispatch('click', { type: 'click', isTrusted: true })
+    }
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    ua.isActive = true
+    if (withStub) assert.equal(host.history.state.ma, 'overlay', 'test 29 PA picker with activation records overlay stub')
+    host.history.back()
+    await settle()
+    await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(popover.isConnected, false, 'test 29 PA picker closed by Back')
+    assert.equal(world.session, 'B', 'test 29 PA Back over picker keeps screen B')
+    assert.equal(host.history.state?.place?.session, 'B', 'test 29 PA history B after Back over async picker')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(world.session, 'A', 'test 29 PA next Back lands on A')
+    handle.stop()
+  }
+  await pickerAsyncEscapeBack(true)
+  await pickerAsyncEscapeBack(false)
   assert.ok(
     isGestureOverlayNode({
       getAttribute (n) {

@@ -2373,6 +2373,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let escapePasses = 0;
 			let stubUsedReplace = false;
 			let popHandledOverlayClose = 0;
+			let dockedShellNavPeel = false;
 			const preExistingOverlays = new Set();
 			const isDockedPickerShell = (node) => {
 				if (node == null) return false;
@@ -2533,6 +2534,12 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					win.requestAnimationFrame(() => {
 						const after = domCount();
 						if (after < lastDomCount) onOverlayClosed(lastDomCount - after);
+						else {
+							const nodes = domNodes();
+							if (nodes.length > 0 && nodes.every(isDockedPickerShell)) {
+								dockedShellNavPeel = true;
+							}
+						}
 						lastDomCount = after;
 					});
 				}
@@ -2646,7 +2653,27 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					closeOverlayEscape();
 					const remain = domNodes();
 					const dockedOnly = remain.length > 0 && remain.every(isDockedPickerShell);
-					if (dockedOnly) return false;
+					if (dockedOnly) {
+						if (dockedShellNavPeel) {
+							dockedShellNavPeel = false;
+							return false;
+						}
+						if (remain.every((node) => preExistingOverlays.has(node))) return false;
+						const queue = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => setTimeout(fn, 0);
+						queue(() => {
+							queue(() => {
+								if (domCount() > 0) dockedShellNavPeel = true;
+							});
+						});
+						popHandledOverlayClose += 1;
+						bumpSwallow(1);
+						try {
+							history?.forward?.();
+						} catch {
+							// The host may not implement forward.
+						}
+						return true;
+					}
 					popHandledOverlayClose += 1;
 					bumpSwallow(1);
 					try {

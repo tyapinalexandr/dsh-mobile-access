@@ -371,24 +371,55 @@ const mutations = [
   },
   {
     id: 'OF',
-    name: 'stubborn overlay forward bounce restored',
+    name: 'stubborn docked peel replaced with forward bounce',
     apply (src) {
       return src.replace(
-        `const dockedOnly = remain.length > 0 && remain.every(isDockedPickerShell);
-					if (dockedOnly) return false;`,
-        `const dockedOnly = remain.length > 0 && remain.every(isDockedPickerShell);
-					/* OF */ if (dockedOnly) {
+        `if (dockedShellNavPeel) {
+							dockedShellNavPeel = false;
+							return false;
+						}`,
+        `if (dockedShellNavPeel) {
+							dockedShellNavPeel = false;
+							/* OF */
+							bumpSwallow(1);
+							try {
+								history?.forward?.();
+							} catch {
+								// ignore
+							}
+							return true;
+						}`,
+      )
+    },
+    testHint: '29',
+    scenarioOnly: '29',
+  },
+  {
+    id: 'PA',
+    name: 'docked overlay Back peels nav without microtask wait',
+    apply (src) {
+      return src.replace(
+        `if (remain.every((node) => preExistingOverlays.has(node))) return false;
+						const queue = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => setTimeout(fn, 0);
+						queue(() => {
+							queue(() => {
+								if (domCount() > 0) dockedShellNavPeel = true;
+							});
+						});
+						popHandledOverlayClose += 1;
 						bumpSwallow(1);
 						try {
 							history?.forward?.();
 						} catch {
-							// ignore
+							// The host may not implement forward.
 						}
-						return true;
-					}`,
+						return true;`,
+        `if (remain.every((node) => preExistingOverlays.has(node))) return false;
+						/* PA */ if (domCount() > 0) return false;
+						return true;`,
       )
     },
-    testHint: '29',
+    testHint: '29 PA Back over picker keeps screen B',
     scenarioOnly: '29',
   },
   {
