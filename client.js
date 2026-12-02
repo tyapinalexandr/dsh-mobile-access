@@ -984,76 +984,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * @returns a cleanup that removes every listener it added.
 		 */
 		function installDrawerSwipe(ctx) {
-			const toggle = () => {
-				let service;
-				try {
-					service = ctx.get("layout");
-				} catch {
-					return false;
-				}
-				if (service !== undefined && typeof service.toggleSidebar === "function") {
-					service.toggleSidebar();
-					return true;
-				}
-				return false;
-			};
-
-			let startX = 0;
-			let startY = 0;
-			let tracking = false;
-			let decided = false;
-
-			const reset = () => {
-				tracking = false;
-				decided = false;
-			};
-
-			const onStart = (event) => {
-				if (event.touches.length !== 1) return reset();
-				// Settings sits over the drawer. The section gesture, and a
-				// right swipe on the first section that does nothing, must not
-				// also open or close the list underneath.
-				if (settingsRoot(document) != null) return reset();
-				const shut = drawerShut();
-				if (shut === undefined) return reset();
-				const touch = event.touches[0];
-				// A shut drawer can only be pulled from its own edge; an open one can be
-				// pushed shut from anywhere, because its mask covers the whole screen and
-				// a swipe there is unambiguous.
-				if (shut && touch.clientX > DRAWER_EDGE_PX) return reset();
-				tracking = true;
-				startX = touch.clientX;
-				startY = touch.clientY;
-			};
-
-			const onMove = (event) => {
-				if (!tracking || decided) return;
-				const touch = event.touches[0];
-				if (touch === undefined) return reset();
-				const dx = touch.clientX - startX;
-				const dy = touch.clientY - startY;
-				// Wait for a real run before judging: a tap that drifts by a pixel is not a
-				// gesture, and a mostly vertical drag is a scroll.
-				if (Math.abs(dx) < DRAWER_MIN_RUN_PX && Math.abs(dy) < DRAWER_MIN_RUN_PX) return;
-				decided = true;
-				if (Math.abs(dx) <= Math.abs(dy) * DRAWER_DIRECTION_RATIO) return reset();
-				const shut = drawerShut();
-				if (shut === undefined) return reset();
-				if (settingsRoot(document) != null) return reset();
-				if ((shut ? dx > 0 : dx < 0) && toggle()) recordUserGesture(event);
-				reset();
-			};
-
-			window.addEventListener("touchstart", onStart, { passive: true });
-			window.addEventListener("touchmove", onMove, { passive: true });
-			window.addEventListener("touchcancel", reset, { passive: true });
-			window.addEventListener("touchend", reset, { passive: true });
-			return () => {
-				window.removeEventListener("touchstart", onStart);
-				window.removeEventListener("touchmove", onMove);
-				window.removeEventListener("touchcancel", reset);
-				window.removeEventListener("touchend", reset);
-			};
+			return installPanelEdgeSwipe(ctx, resolveView());
 		}
 
 		/**
@@ -1107,6 +1038,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * there is left completely alone.
 		 */
 		const IOS_SYSTEM_EDGE_PX = 24;
+		/** iPhone/iPad Safari tab: app does not own drawer pulls in (24, 52). */
+		const IOS_DRAWER_INSET_END_PX = 52;
 
 		/** Horizontal run and lead over the vertical one, shared with the edge swipe. */
 		const TOUCH_MIN_RUN_PX = 56;
@@ -1578,6 +1511,138 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return startX >= 0 && startX <= IOS_SYSTEM_EDGE_PX;
 		}
 
+		/** @param {object | undefined} facts @param {number} startX */
+		function fromAppLeftDrawerEdge(facts, startX) {
+			const x = Number(startX);
+			if (leaveToSystemBack(facts, x)) return false;
+			if (isIosSafariTab(facts) && x > IOS_SYSTEM_EDGE_PX && x < IOS_DRAWER_INSET_END_PX) return false;
+			if (isIosSafariTab(facts)) {
+				return x >= IOS_DRAWER_INSET_END_PX && x < IOS_DRAWER_INSET_END_PX + DRAWER_EDGE_PX;
+			}
+			return x <= DRAWER_EDGE_PX;
+		}
+
+		/** @param {object | undefined} facts @param {number} startX */
+		function inIosDrawerDeadZone(facts, startX) {
+			if (!isIosSafariTab(facts)) return false;
+			const x = Number(startX);
+			return x > IOS_SYSTEM_EDGE_PX && x < IOS_DRAWER_INSET_END_PX;
+		}
+
+		/** How far from the right edge the iPhone Safari tab owns forward. */
+		const RIGHT_PANEL_EDGE_PX = 28;
+
+		/** @param {object} facts @param {number} startX @param {number} width */
+		function leaveToSystemForward(facts, startX, width) {
+			if (!isIosSafariTab(facts)) return false;
+			const edge = Number(width) - IOS_SYSTEM_EDGE_PX;
+			return startX >= edge && startX <= Number(width);
+		}
+
+		/** @param {object | undefined} facts @param {number} startX @param {number} width */
+		function fromAppRightPanelEdge(facts, startX, width) {
+			const w = Number(width);
+			const x = Number(startX);
+			if (!(w > 0)) return false;
+			if (leaveToSystemForward(facts, startX, width)) return false;
+			if (isIosSafariTab(facts)) {
+				const inset = IOS_SYSTEM_EDGE_PX;
+				return x >= w - inset - RIGHT_PANEL_EDGE_PX && x < w - inset;
+			}
+			return x >= w - RIGHT_PANEL_EDGE_PX;
+		}
+
+		const OVERLAY_SELECTOR = '[role="dialog"], [data-menu-popup], [role="menu"], [data-model-menu], [data-trigger-menu]';
+
+		/** @param {object | null | undefined} node */
+		function isGestureOverlayNode(node) {
+			if (node == null || typeof node !== "object") return false;
+			if (node.isConnected === false) return false;
+			const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
+			const modal = typeof node.getAttribute === "function" ? node.getAttribute("aria-modal") : null;
+			if (role === "dialog" && modal === "true") {
+				const shortcut = typeof node.getAttribute === "function" ? node.getAttribute("data-shortcut-modal") : null;
+				if (shortcut === "settings" || shortcut === "sidebar") return false;
+				return true;
+			}
+			if (typeof node.getAttribute === "function" && node.getAttribute("data-menu-popup") != null) return true;
+			if (role === "menu") return true;
+			if (typeof node.getAttribute === "function" && node.getAttribute("data-model-menu") != null) return true;
+			if (typeof node.getAttribute === "function" && node.getAttribute("data-trigger-menu") != null) {
+				// DSH ui-input-trigger MenuView (combobox popup over the composer).
+				return true;
+			}
+			if (role === "dialog" && modal !== "true") {
+				// ClockPicker and similar: one non-modal dialog hosts several listbox columns.
+				if (typeof node.querySelector === "function" && node.querySelector('[role="listbox"]') != null) return true;
+			}
+			return false;
+		}
+
+		/** @param {object | null | undefined} doc @param {object | null | undefined} target */
+		function gestureOverlayActive(doc, target) {
+			if (settingsRoot(doc) != null) return true;
+			const seen = new Set();
+			for (let current = target; current != null; current = parentOf(current)) {
+				if (seen.has(current)) return false;
+				seen.add(current);
+				if (isGestureOverlayNode(current)) return true;
+			}
+			if (doc != null && typeof doc.querySelectorAll === "function") {
+				try {
+					for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
+						if (node?.isConnected === false) continue;
+						if (!isGestureOverlayNode(node)) continue;
+						return true;
+					}
+				} catch {
+					// A test host may not implement the full selector engine.
+				}
+			}
+			return false;
+		}
+
+		/** @param {object | null | undefined} node @param {object | null | undefined} doc */
+		function isGestureVetoTarget(node, doc) {
+			const seen = new Set();
+			for (let current = node; current != null; current = parentOf(current)) {
+				if (seen.has(current)) return false;
+				seen.add(current);
+				if (typeof current.closest === "function" && current.closest("[data-sidebar-right-session]") != null) {
+					if (canScrollToward(current, "left") || canScrollToward(current, "right")) return true;
+				}
+				if (typeof current.classList?.contains === "function" && current.classList.contains("xterm")) return true;
+				const tag = String(current.className ?? "");
+				if (/\bxterm\b/.test(tag)) return true;
+				const touchAction = computedTouchAction(current);
+				if (touchAction === "none") return true;
+			}
+			return false;
+		}
+
+		/** @param {object} node */
+		function computedTouchAction(node) {
+			const views = [];
+			if (node?.ownerDocument?.defaultView != null) views.push(node.ownerDocument.defaultView);
+			if (typeof globalThis !== "undefined") views.push(globalThis);
+			for (const view of views) {
+				if (typeof view?.getComputedStyle !== "function") continue;
+				try {
+					const value = view.getComputedStyle(node)?.touchAction;
+					if (typeof value === "string" && value !== "") return value;
+				} catch {
+					// Not an Element.
+				}
+			}
+			return "";
+		}
+
+		/** @param {Document | object | null | undefined} doc */
+		function isNarrowDrawer(doc) {
+			if (doc == null || typeof doc.querySelector !== "function") return false;
+			return doc.querySelector("[data-sidebar-drawer]") != null;
+		}
+
 		/**
 		 * The Settings dialog, found by role and attribute. A CSS-module class
 		 * would silently break on the next shell build; these two are the
@@ -1887,6 +1952,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 */
 		function installMenuTouch(ctx, view, edge) {
 			const win = view.window;
+			const envFacts = () => readEnvFacts(view);
 			let startX = 0;
 			let startY = 0;
 			let tracking = false;
@@ -1901,17 +1967,14 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			};
 			const onStart = (event) => {
 				if (event.touches == null || event.touches.length !== 1) return reset();
-				if (settingsRoot(view.document) != null) return reset();
+				if (gestureOverlayActive(view.document, event.target)) return reset();
 				const touch = event.touches[0];
-				if (leaveToSystemBack(readEnvFacts(view), touch.clientX)) return reset();
-				// The edge switch only owns opening. With it off, a right swipe
-				// that starts in the left 28px must not open the drawer, or
-				// the switch would do nothing while swipe-anywhere is on. A
-				// left swipe from that strip still closes a drawer that is
-				// already open: that is the anywhere gesture, not the edge one.
-				fromEdge = edge === false && Number(touch.clientX) <= DRAWER_EDGE_PX;
+				if (leaveToSystemBack(envFacts(), touch.clientX)) return reset();
+				if (inIosDrawerDeadZone(envFacts(), touch.clientX)) return reset();
+				fromEdge = edge === false && fromAppLeftDrawerEdge(envFacts(), touch.clientX);
 				if (textIsSelected(view)) return reset();
 				origin = event.target ?? touch.target ?? null;
+				if (isGestureVetoTarget(origin, view.document)) return reset();
 				if (scrollableAncestor(origin, undefined) != null) return reset();
 				tracking = true;
 				startX = touch.clientX;
@@ -1919,16 +1982,26 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			};
 			const onMove = (event) => {
 				if (!tracking || decided) return;
+				if (panelSwipeConsumed) return reset();
 				const touch = event.touches?.[0];
 				if (touch == null) return reset();
 				const verdict = classifyTouch({ dx: touch.clientX - startX, dy: touch.clientY - startY });
 				if (verdict.kind === "pending") return;
 				decided = true;
 				if (verdict.kind !== "swipe") return reset();
-				if (fromEdge && verdict.direction === "right") return reset();
-				if (settingsRoot(view.document) != null) return reset();
+				if (gestureOverlayActive(view.document, origin)) return reset();
 				if (scrollableAncestor(origin, verdict.direction) != null) return reset();
-				if (menuSwipeWanted(view.document, verdict.direction) && toggleSidebar(ctx)) recordUserGesture(event);
+				const state = readPanelGestureState(ctx, view.document);
+				const action = panelSwipeAction(state, {
+					direction: verdict.direction,
+					startX,
+					width: win.innerWidth,
+					mode: "anywhere",
+					fromEdge,
+					edgeSwipeOff: edge === false,
+					envFacts: envFacts(),
+				});
+				if (action != null && executePanelAction(ctx, view.document, action)) recordUserGesture(event);
 				reset();
 			};
 			const passive = { passive: true };
@@ -1951,21 +2024,40 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 */
 		function installMenuWheel(ctx, view) {
 			const win = view.window;
+			const envFacts = () => readEnvFacts(view);
 			let wheelState = null;
+			const sampleTime = (event) => (typeof event.timeStamp === "number" ? event.timeStamp : Date.now());
+			const feedQuiet = (event) => {
+				if (wheelState?.quietUntil == null) return;
+				const time = sampleTime(event);
+				if (time >= wheelState.quietUntil) return;
+				const deltaX = Number(event.deltaX) || 0;
+				wheelState = classifyWheel(wheelState, {
+					deltaX,
+					deltaY: Number(event.deltaY) || 0,
+					deltaMode: event.deltaMode,
+					ctrlKey: event.ctrlKey === true,
+					time,
+				}).state;
+			};
 			const onWheel = (event) => {
-				if (settingsRoot(view.document) != null) {
-					wheelState = null;
+				if (gestureOverlayActive(view.document, event.target)) {
+					feedQuiet(event);
 					return;
 				}
 				const deltaX = Number(event.deltaX) || 0;
 				const hint = deltaX < 0 ? "right" : deltaX > 0 ? "left" : undefined;
 				const target = event.target ?? null;
+				if (isGestureVetoTarget(target, view.document)) {
+					feedQuiet(event);
+					return;
+				}
 				if (hint !== undefined && scrollableAncestor(target, hint) != null) {
-					wheelState = null;
+					feedQuiet(event);
 					return;
 				}
 				if (scrollableAncestor(target, undefined) != null) {
-					wheelState = null;
+					feedQuiet(event);
 					return;
 				}
 				const result = classifyWheel(wheelState, {
@@ -1973,11 +2065,20 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					deltaY: Number(event.deltaY) || 0,
 					deltaMode: event.deltaMode,
 					ctrlKey: event.ctrlKey === true,
-					time: typeof event.timeStamp === "number" ? event.timeStamp : Date.now(),
+					time: sampleTime(event),
 				});
 				wheelState = result.state;
 				if (result.prevent === true && typeof event.preventDefault === "function") event.preventDefault();
-				if (result.fire != null && menuSwipeWanted(view.document, result.fire.direction) && toggleSidebar(ctx)) recordUserGesture(event);
+				if (result.fire == null) return;
+				const state = readPanelGestureState(ctx, view.document);
+				const action = panelSwipeAction(state, {
+					direction: result.fire.direction,
+					startX: win.innerWidth / 2,
+					width: win.innerWidth,
+					mode: "anywhere",
+					envFacts: envFacts(),
+				});
+				if (action != null && executePanelAction(ctx, view.document, action)) recordUserGesture(event);
 			};
 			return listen(win, "wheel", onWheel, { passive: false });
 		}
@@ -2066,6 +2167,551 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return () => { for (const stop of stops) stop(); };
 		}
 
+		/**
+		 * Edge-only panel swipe. Works on a phone drawer and on a wide column:
+		 * a shut column opens from the left strip; an open column closes from
+		 * anywhere. The right strip opens the session panel when a chat is on
+		 * screen.
+		 *
+		 * @param {object} ctx
+		 * @param {object} view
+		 */
+		function installPanelEdgeSwipe(ctx, view) {
+			const win = view.window;
+			const envFacts = () => readEnvFacts(view);
+			let startX = 0;
+			let startY = 0;
+			let tracking = false;
+			let decided = false;
+			let origin = null;
+			const reset = () => {
+				tracking = false;
+				decided = false;
+				origin = null;
+			};
+			const onStart = (event) => {
+				if (event.touches == null || event.touches.length !== 1) return reset();
+				if (gestureOverlayActive(view.document, event.target)) return reset();
+				const touch = event.touches[0];
+				if (leaveToSystemBack(envFacts(), touch.clientX)) return reset();
+				if (inIosDrawerDeadZone(envFacts(), touch.clientX)) return reset();
+				if (leaveToSystemForward(envFacts(), touch.clientX, win.innerWidth)) return reset();
+				const state = readPanelGestureState(ctx, view.document);
+				if (state.L === "shut" && touch.clientX > DRAWER_EDGE_PX) {
+					if (!fromAppLeftDrawerEdge(envFacts(), touch.clientX)) {
+						const nearRight = touch.clientX >= win.innerWidth - DRAWER_EDGE_PX;
+						const trackRight = state.session && state.R !== "none";
+						const closeROpen = state.R === "open";
+						if (!(trackRight && (nearRight || closeROpen))) return reset();
+					}
+				}
+				origin = event.target ?? touch.target ?? null;
+				if (isGestureVetoTarget(origin, view.document)) return reset();
+				tracking = true;
+				startX = touch.clientX;
+				startY = touch.clientY;
+			};
+			const closeFromAnywhere = (action, state, direction) => {
+				if (action === "closeL" && state.L === "open") return true;
+				if (action === "closeR" && state.R === "open" && direction === "right") return true;
+				return false;
+			};
+			const onMove = (event) => {
+				if (!tracking || decided) return;
+				const touch = event.touches?.[0];
+				if (touch == null) return reset();
+				const verdict = classifyTouch({ dx: touch.clientX - startX, dy: touch.clientY - startY });
+				if (verdict.kind === "pending") return;
+				decided = true;
+				if (verdict.kind !== "swipe") return reset();
+				const state = readPanelGestureState(ctx, view.document);
+				const action = panelSwipeAction(state, {
+					direction: verdict.direction,
+					startX,
+					width: win.innerWidth,
+					mode: "edge",
+					envFacts: envFacts(),
+				});
+				if (closeFromAnywhere(action, state, verdict.direction) && scrollableAncestor(origin, verdict.direction) != null) {
+					return reset();
+				}
+				if (action != null && executePanelAction(ctx, view.document, action)) recordUserGesture(event);
+				reset();
+			};
+			const passive = { passive: true };
+			const stops = [
+				listen(win, "touchstart", onStart, passive),
+				listen(win, "touchmove", onMove, passive),
+				listen(win, "touchcancel", reset, passive),
+				listen(win, "touchend", reset, passive),
+			];
+			return () => { for (const stop of stops) stop(); };
+		}
+
+		/**
+		 * On a narrow screen with the right panel open, a right swipe that
+		 * starts in the session panel’s left strip closes R (§3.4).
+		 *
+		 * @param {object} ctx
+		 * @param {object} view
+		 */
+		function installGuaranteedCloseStrip(ctx, view) {
+			const win = view.window;
+			let startX = 0;
+			let startY = 0;
+			let tracking = false;
+			let decided = false;
+			let startTarget = null;
+			const reset = () => {
+				tracking = false;
+				decided = false;
+				startTarget = null;
+			};
+			const onStart = (event) => {
+				if (event.touches == null || event.touches.length !== 1) return reset();
+				const touch = event.touches[0];
+				const state = readPanelGestureState(ctx, view.document);
+				if (!state.narrow || state.R !== "open") return reset();
+				if (!inGuaranteedCloseStrip(view.document, event.target ?? touch.target, touch.clientX)) return reset();
+				tracking = true;
+				startX = touch.clientX;
+				startY = touch.clientY;
+				startTarget = event.target ?? touch.target ?? null;
+			};
+			const onMove = (event) => {
+				if (!tracking || decided) return;
+				const touch = event.touches?.[0];
+				if (touch == null) return reset();
+				const verdict = classifyTouch({ dx: touch.clientX - startX, dy: touch.clientY - startY });
+				if (verdict.kind === "pending") return;
+				decided = true;
+				if (verdict.kind !== "swipe" || verdict.direction !== "right") return reset();
+				const action = panelSwipeAction(readPanelGestureState(ctx, view.document), {
+					direction: "right",
+					guaranteedStrip: true,
+					startX,
+					width: win.innerWidth,
+					mode: "anywhere",
+				});
+				if (action != null && executePanelAction(ctx, view.document, action)) {
+					panelSwipeConsumed = true;
+					recordUserGesture(event);
+				}
+				reset();
+			};
+			const passive = { passive: true };
+			const stops = [
+				listen(win, "touchstart", onStart, passive),
+				listen(win, "touchmove", onMove, passive),
+				listen(win, "touchcancel", reset, passive),
+				listen(win, "touchend", reset, passive),
+			];
+			return () => { for (const stop of stops) stop(); };
+		}
+
+		let gestureOverlayLatch = false;
+		let panelSwipeConsumed = false;
+
+		/** @param {object} view */
+		function installGestureOverlayBlock(view) {
+			const win = view.window;
+			const capture = { capture: true, passive: true };
+			const onDown = (event) => {
+				panelSwipeConsumed = false;
+				gestureOverlayLatch = gestureOverlayActive(view.document, event.target);
+			};
+			const clear = () => {
+				gestureOverlayLatch = false;
+				panelSwipeConsumed = false;
+			};
+			const stops = [
+				listen(win, "pointerdown", onDown, capture),
+				listen(win, "touchstart", onDown, capture),
+				listen(win, "pointerup", clear, capture),
+				listen(win, "touchend", clear, capture),
+				listen(win, "touchcancel", clear, capture),
+			];
+			return () => {
+				gestureOverlayLatch = false;
+				for (const stop of stops) stop();
+			};
+		}
+
+		/**
+		 * Overlay Back (§5.1–5.2): one history stub per open overlay at the
+		 * current navigation place. Returns hooks for {@link installBackInApp}.
+		 *
+		 * @param {object} ctx
+		 * @param {object} view
+		 * @param {{ placeRef: { current: object }, pushOverlay: Function, restoring: () => boolean }} hooks
+		 */
+		function installOverlayBack(ctx, view, hooks) {
+			const doc = view.document;
+			const win = view.window;
+			const root = doc?.documentElement;
+			const history = view.history;
+			const noop = {
+				tryConsumePop: () => false,
+				isSwallowing: () => false,
+				deferNavPush: () => {},
+				noteSeq: () => {},
+				stop: () => {},
+			};
+			if (root == null || typeof win?.MutationObserver !== "function") return noop;
+			let overlayMarks = 0;
+			let swallow = 0;
+			let swallowStarted = 0;
+			let swallowTimer = null;
+			/** @type {object | null} */
+			let pendingNavPush = null;
+			/** @type {Array<{ seenAt: number, node: object }>} */
+			const pendingOverlays = [];
+			const tracked = new Set();
+			let lastDomCount = 0;
+			let expectSeq = Number(history?.state?.seq ?? 0);
+			let rafPending = 0;
+			let escapePasses = 0;
+			let stubUsedReplace = false;
+			let popHandledOverlayClose = 0;
+			let dockedShellNavPeel = false;
+			let dockedPeelArm = 0;
+			const preExistingOverlays = new Set();
+			const isDockedPickerShell = (node) => {
+				if (node == null) return false;
+				const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
+				const modal = typeof node.getAttribute === "function" ? node.getAttribute("aria-modal") : null;
+				if (role !== "dialog" || modal === "true") return false;
+				return typeof node.querySelector === "function" && node.querySelector('[role="listbox"]') != null;
+			};
+			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-trigger-menu", "data-shortcut-modal"];
+			const domNodes = () => topLevelGestureOverlays(doc);
+			const domCount = () => domNodes().length;
+			const activatedAt = () => Number(hooks.getActivatedAt?.() ?? 0);
+			const mayRecordOverlay = (seenAt) => {
+				if (activationOf(view) === false) return false;
+				return seenAt - activatedAt() <= 1500;
+			};
+			const clearSwallowTimer = () => {
+				if (swallowTimer != null) {
+					clearInterval(swallowTimer);
+					swallowTimer = null;
+				}
+			};
+			const scheduleSwallowDecay = () => {
+				if (swallow <= 0) {
+					clearSwallowTimer();
+					return;
+				}
+				if (swallowTimer != null) return;
+				swallowTimer = setInterval(() => {
+					if (swallow <= 0) {
+						clearSwallowTimer();
+						flushAfterSwallow();
+						return;
+					}
+					// Swallow cannot outlive real overlay dismissal: after 5s we drop the
+					// guard so a stuck history entry cannot block navigation forever.
+					if (Date.now() - swallowStarted >= 5000) {
+						swallow = 0;
+						clearSwallowTimer();
+						pendingOverlays.length = 0;
+						flushAfterSwallow({ skipOverlays: true });
+						return;
+					}
+					swallow -= 1;
+					if (swallow <= 0) {
+						clearSwallowTimer();
+						flushAfterSwallow();
+					}
+				}, 1000);
+			};
+			const bumpSwallow = (by = 1) => {
+				swallow += by;
+				if (swallowStarted === 0) swallowStarted = Date.now();
+				scheduleSwallowDecay();
+			};
+			const isSwallowing = () => swallow > 0;
+			const isMenuOverlay = (node) => {
+				if (node == null) return false;
+				if (typeof node.getAttribute === "function" && node.getAttribute("data-menu-popup") != null) return true;
+				return typeof node.getAttribute === "function" && node.getAttribute("data-model-menu") != null;
+			};
+			const pushStub = (seenAt, depth, node) => {
+				stubUsedReplace = false;
+				hooks.pushOverlayStub?.(depth ?? overlayMarks + 1, seenAt);
+				overlayMarks += 1;
+			};
+			const flushAfterSwallow = (opts) => {
+				swallowStarted = 0;
+				if (hooks.restoring?.() === true) return;
+				if (pendingNavPush != null) {
+					const next = pendingNavPush;
+					pendingNavPush = null;
+					hooks.pushNav?.(next);
+				}
+				if (opts?.skipOverlays === true) {
+					return;
+				}
+				const queue = pendingOverlays.slice();
+				pendingOverlays.length = 0;
+				for (const item of queue) {
+					if (!item.node?.isConnected) continue;
+					if (!tracked.has(item.node)) tracked.add(item.node);
+					pushStub(item.seenAt, overlayMarks + 1, item.node);
+				}
+			};
+			const queueOverlayOpen = (node, seenAt) => {
+				if (tracked.has(node)) return;
+				if (!mayRecordOverlay(seenAt)) return;
+				tracked.add(node);
+				if (isSwallowing() || hooks.restoring?.() === true) {
+					pendingOverlays.push({ seenAt, node });
+					return;
+				}
+				pushStub(seenAt, overlayMarks + 1, node);
+			};
+			const onOverlayClosed = (closed) => {
+				const k = Math.max(1, Number(closed) || 1);
+				setTimeout(() => {
+					if (hooks.restoring?.() === true) return;
+					if (popHandledOverlayClose > 0) {
+						popHandledOverlayClose = Math.max(0, popHandledOverlayClose - k);
+						overlayMarks = Math.max(0, overlayMarks - k);
+						return;
+					}
+					const nowPlace = hooks.readPlace?.();
+					const stubPlace = hooks.placeRef?.current;
+					if (stubUsedReplace) {
+						stubUsedReplace = false;
+						if (nowPlace != null) hooks.replaceTopNav?.(nowPlace);
+						overlayMarks = Math.max(0, overlayMarks - k);
+						return;
+					}
+					if (nowPlace != null && stubPlace != null && typeof hooks.samePlace === "function"
+						&& !hooks.samePlace(stubPlace, nowPlace)) {
+						hooks.replaceTopNav?.(nowPlace);
+						overlayMarks = Math.max(0, overlayMarks - k);
+						return;
+					}
+					bumpSwallow(1);
+					if (typeof history?.go === "function") {
+						try {
+							history.go(-k);
+						} catch {
+							// The host may not implement go.
+						}
+					}
+					overlayMarks = Math.max(0, overlayMarks - k);
+				}, 0);
+			};
+			const closeOverlayEscape = () => {
+				const nodes = domNodes();
+				const top = nodes.length > 0 ? nodes[nodes.length - 1] : null;
+				let target = doc?.activeElement ?? null;
+				if (top != null && target != null) {
+					let inside = false;
+					for (let node = target; node != null; node = parentOf(node)) {
+						if (node === top) {
+							inside = true;
+							break;
+						}
+					}
+					if (!inside) target = top;
+				} else if (top != null) {
+					target = top;
+				}
+				const ViewEvent = doc.defaultView?.KeyboardEvent ?? globalThis.KeyboardEvent;
+				const before = domCount();
+				for (let i = 0; i < 3 && domCount() >= before && domCount() > 0; i += 1) {
+					const event = typeof ViewEvent === "function"
+						? new ViewEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+						: { type: "keydown", key: "Escape", isTrusted: false, bubbles: true };
+					if (target != null && typeof target.dispatchEvent === "function") target.dispatchEvent(event);
+					else if (typeof doc.dispatchEvent === "function") doc.dispatchEvent(event);
+					escapePasses += 1;
+					if (domCount() < before) break;
+				}
+				if (typeof win.requestAnimationFrame === "function") {
+					win.requestAnimationFrame(() => {
+						const after = domCount();
+						if (after < lastDomCount) onOverlayClosed(lastDomCount - after);
+						else {
+							const nodes = domNodes();
+							if (nodes.length > 0 && nodes.every(isDockedPickerShell)) {
+								dockedShellNavPeel = true;
+							}
+						}
+						lastDomCount = after;
+					});
+				}
+			};
+			const reconcile = () => {
+				const nodes = domNodes();
+				const count = nodes.length;
+				const seenAt = Date.now();
+				if (count > lastDomCount) {
+					for (const node of nodes) {
+						if (preExistingOverlays.has(node) && !tracked.has(node)) continue;
+						queueOverlayOpen(node, seenAt);
+					}
+				} else if (count < lastDomCount) {
+					for (const node of [...tracked]) {
+						if (!node.isConnected) tracked.delete(node);
+					}
+					onOverlayClosed(lastDomCount - count);
+				}
+				if (count === 0) {
+					dockedShellNavPeel = false;
+					dockedPeelArm += 1;
+				}
+				lastDomCount = count;
+			};
+			const scheduleReconcile = () => {
+				if (typeof win.requestAnimationFrame !== "function") {
+					reconcile();
+					return;
+				}
+				if (rafPending) return;
+				rafPending = 1;
+				win.requestAnimationFrame(() => {
+					rafPending = 0;
+					reconcile();
+				});
+			};
+			const observer = new win.MutationObserver((records) => {
+				let relevant = records.length === 0;
+				for (const record of records) {
+					if (record.type === "childList") {
+						relevant = true;
+						break;
+					}
+					if (record.type === "attributes" && OVERLAY_ATTRS.includes(record.attributeName)) {
+						relevant = true;
+						break;
+					}
+				}
+				if (relevant) scheduleReconcile();
+			});
+			try {
+				observer.observe(root, {
+					childList: true,
+					subtree: true,
+					attributes: true,
+					attributeFilter: OVERLAY_ATTRS,
+				});
+			} catch {
+				return noop;
+			}
+			for (const node of domNodes()) {
+				if (isDockedPickerShell(node)) preExistingOverlays.add(node);
+			}
+			scheduleReconcile();
+			const capture = { capture: true, passive: false };
+			const swallowKeys = (event) => {
+				if (!isSwallowing()) return;
+				const key = event?.key;
+				// Browser shortcuts (Ctrl/Meta) must stay swallowed so Back does not
+				// reach the page while history and overlay state are inconsistent.
+				if (key != null && key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+				if (typeof event.stopImmediatePropagation === "function") event.stopImmediatePropagation();
+				if (typeof event.preventDefault === "function") event.preventDefault();
+			};
+			const stopKeys = listen(win, "keydown", swallowKeys, capture);
+			const tryConsumePop = (arrived, meta) => {
+				const forward = meta?.forward === true;
+				if (arrived?.ma === "overlay" && forward) {
+					bumpSwallow(1);
+					try {
+						history?.back?.();
+					} catch {
+						// ignore
+					}
+					return true;
+				}
+				if (swallow > 0) {
+					if (arrived?.place != null) {
+						hooks.setPlace?.(arrived.place);
+						hooks.placeRef.current = arrived.place;
+					}
+					swallow = Math.max(0, swallow - 1);
+					if (swallow <= 0) {
+						clearSwallowTimer();
+						flushAfterSwallow();
+					}
+					return true;
+				}
+				const hasOpenOverlay = domCount() > 0 || overlayMarks > 0;
+				if (arrived?.ma === "overlay") {
+					if (overlayMarks > 0) overlayMarks -= 1;
+					popHandledOverlayClose += 1;
+					closeOverlayEscape();
+					return true;
+				}
+				if (!forward && hasOpenOverlay) {
+					if (overlayMarks > 0) {
+						overlayMarks -= 1;
+						popHandledOverlayClose += 1;
+						closeOverlayEscape();
+						bumpSwallow(1);
+						return true;
+					}
+					closeOverlayEscape();
+					const remain = domNodes();
+					const dockedOnly = remain.length > 0 && remain.every(isDockedPickerShell);
+					if (dockedOnly) {
+						if (dockedShellNavPeel) {
+							dockedShellNavPeel = false;
+							return false;
+						}
+						const peelArm = ++dockedPeelArm;
+						const queue = typeof queueMicrotask === "function" ? queueMicrotask : (fn) => setTimeout(fn, 0);
+						queue(() => {
+							queue(() => {
+								if (peelArm !== dockedPeelArm) return;
+								if (domCount() > 0) dockedShellNavPeel = true;
+							});
+						});
+						popHandledOverlayClose += 1;
+						bumpSwallow(1);
+						try {
+							history?.forward?.();
+						} catch {
+							// The host may not implement forward.
+						}
+						return true;
+					}
+					popHandledOverlayClose += 1;
+					bumpSwallow(1);
+					try {
+						history?.forward?.();
+					} catch {
+						// ignore
+					}
+					return true;
+				}
+				return false;
+			};
+			return {
+				tryConsumePop,
+				isSwallowing,
+				deferNavPush: (place) => { pendingNavPush = place; },
+				noteSeq: (seq) => { expectSeq = Number(seq) || expectSeq; },
+				overlayMarks: () => overlayMarks,
+				escapePasses: () => escapePasses,
+				stop: () => {
+					observer.disconnect();
+					stopKeys();
+					clearSwallowTimer();
+					overlayMarks = 0;
+					swallow = 0;
+					dockedShellNavPeel = false;
+					dockedPeelArm += 1;
+					pendingOverlays.length = 0;
+					tracked.clear();
+				},
+			};
+		}
+
 		/** @param {object | null | undefined} ctx @param {string} name */
 		function serviceOf(ctx, name) {
 			if (typeof ctx?.get !== "function") return undefined;
@@ -2074,6 +2720,293 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			} catch {
 				return undefined;
 			}
+		}
+
+		/** @param {object | null | undefined} ctx */
+		function sidebarRightOf(ctx) {
+			const service = serviceOf(ctx, "sidebarRight");
+			return service === undefined ? null : service;
+		}
+
+		/**
+		 * Right panel and active tab for navigation place. `"none"` while the
+		 * service is missing or no session is on screen.
+		 *
+		 * @param {object | null | undefined} ctx
+		 */
+		function readRightbarInPlace(ctx) {
+			const service = sidebarRightOf(ctx);
+			if (service == null) return { rightbar: "none", rightbarTab: null };
+			let mounted;
+			try {
+				mounted = service.mounted?.getSnapshot?.();
+			} catch {
+				return { rightbar: "none", rightbarTab: null };
+			}
+			if (mounted === undefined) return { rightbar: "none", rightbarTab: null };
+			let expanded = false;
+			try {
+				expanded = service.isExpanded() === true;
+			} catch {
+				return { rightbar: "none", rightbarTab: null };
+			}
+			const rightbar = expanded ? "open" : "shut";
+			let rightbarTab = null;
+			if (expanded) {
+				try {
+					const tab = service.active?.();
+					if (tab != null && typeof tab === "object" && tab.id != null) {
+						rightbarTab = { id: tab.id, kind: tab.kind ?? null };
+					}
+				} catch {
+					// The face threw. The panel state is still known.
+				}
+			}
+			return { rightbar, rightbarTab };
+		}
+
+		/** @param {object | null | undefined} ctx @param {object | null | undefined} doc */
+		function readPanelGestureState(ctx, doc) {
+			const narrow = isNarrowDrawer(doc);
+			const shut = sidebarShut(doc);
+			const L = shut === true ? "shut" : shut === false ? "open" : "unknown";
+			const session = readMainSession(ctx) != null;
+			let R = "none";
+			if (session && sidebarRightOf(ctx) != null) {
+				const expanded = readRightbarInPlace(ctx).rightbar;
+				R = expanded === "open" ? "open" : expanded === "shut" ? "shut" : "none";
+			}
+			return { narrow, L, R, session };
+		}
+
+		/**
+		 * Table §3.1 without edge strips or overlay vetoes.
+		 *
+		 * @param {boolean} narrow
+		 * @param {"open" | "shut" | "unknown"} L
+		 * @param {"open" | "shut" | "none"} R
+		 * @param {boolean} session
+		 * @param {"left" | "right"} direction
+		 * @returns {"openL" | "closeL" | "openR" | "closeR" | null}
+		 */
+		function corePanelAction(narrow, L, R, session, direction) {
+			const Lopen = L === "open";
+			const Lshut = L === "shut";
+			const Ropen = R === "open";
+			const Rshut = R === "shut";
+			if (Lopen && Ropen) {
+				if (direction === "left") return "closeL";
+				if (direction === "right") return narrow ? null : "closeR";
+				return null;
+			}
+			if (Ropen && Lshut) {
+				if (direction === "right") return "closeR";
+				return null;
+			}
+			if (!narrow && session && (Rshut || R === "none")) {
+				if (direction === "left") return "openR";
+				if (direction === "right" && Lshut) return "openL";
+				return null;
+			}
+			if (!narrow && Ropen) {
+				if (direction === "right") return "closeR";
+				if (direction === "left" && Lopen) return "closeL";
+				return null;
+			}
+			if (Lopen && !Ropen) {
+				if (direction === "left") return "closeL";
+				return null;
+			}
+			if (narrow && !session) {
+				if (direction === "right" && Lshut) return "openL";
+				return null;
+			}
+			if (session && Lshut && (Rshut || R === "none")) {
+				if (direction === "left" && Rshut) return "openR";
+				if (direction === "right") return "openL";
+				return null;
+			}
+			if (!narrow && Lshut && direction === "right") return "openL";
+			return null;
+		}
+
+		/** @param {Document | object | null | undefined} doc @param {object | null | undefined} target @param {number} clientX */
+		function inGuaranteedCloseStrip(doc, target, clientX) {
+			if (doc == null || typeof doc.querySelector !== "function") return false;
+			const session = doc.querySelector("[data-sidebar-right-session]");
+			if (session == null) return false;
+			for (let node = target; node != null; node = parentOf(node)) {
+				if (node === session) break;
+				if (typeof node.getAttribute === "function" && node.getAttribute("data-dockkit-strip") != null) return false;
+			}
+			let inset = 0;
+			if (typeof session.getBoundingClientRect === "function") {
+				inset = Number(session.getBoundingClientRect().left ?? 0);
+			} else if (typeof session.layoutLeft === "number") {
+				inset = session.layoutLeft;
+			}
+			const x = Number(clientX);
+			return x >= inset && x < inset + RIGHT_PANEL_EDGE_PX;
+		}
+
+		/** @param {object | null | undefined} node */
+		function isNestedGestureOverlay(node) {
+			for (let current = parentOf(node); current != null; current = parentOf(current)) {
+				if (isGestureOverlayNode(current)) return true;
+			}
+			return false;
+		}
+
+		/** Top-level overlays only (§5.1 О5 — not nested under another overlay). */
+		function topLevelGestureOverlays(doc) {
+			if (doc == null || typeof doc.querySelectorAll !== "function") return [];
+			const found = [];
+			for (const node of doc.querySelectorAll(OVERLAY_SELECTOR)) {
+				if (node?.isConnected === false) continue;
+				if (!isGestureOverlayNode(node)) continue;
+				if (isNestedGestureOverlay(node)) continue;
+				found.push(node);
+			}
+			return found;
+		}
+
+		/** @param {Document | object | null | undefined} doc */
+		function countGestureOverlays(doc) {
+			return topLevelGestureOverlays(doc).length;
+		}
+
+		/**
+		 * Edge constraints from §3.3 applied after {@link corePanelAction}.
+		 *
+		 * @param {"openL" | "closeL" | "openR" | "closeR" | null} action
+		 * @param {object} state
+		 * @param {object} edge
+		 */
+		function constrainEdgePanelAction(action, state, edge) {
+			const { narrow, L, R, session } = state;
+			const { direction, fromLeftEdge, fromRightEdge, fromMiddle, edgeSwipeOff, facts, startX, width } = edge;
+			if (L === "open" && R === "open" && direction === "left" && fromMiddle && !narrow) {
+				return "closeL";
+			}
+			if (action == null) {
+				if (L === "shut" && direction === "right" && fromLeftEdge && edgeSwipeOff !== true) return "openL";
+				if (session && (R === "shut" || R === "none") && direction === "left" && fromRightEdge
+					&& !leaveToSystemForward(facts, startX, width)) return "openR";
+				if (R === "open" && direction === "right") return "closeR";
+				if (L === "open" && direction === "left") return "closeL";
+				return null;
+			}
+			if (action === "openL" && !(L === "shut" && direction === "right" && fromLeftEdge && edgeSwipeOff !== true)) {
+				if (session && (R === "shut" || R === "none") && direction === "left" && fromRightEdge
+					&& !leaveToSystemForward(facts, startX, width)) return "openR";
+				return null;
+			}
+			if (action === "openR" && !(session && direction === "left" && fromRightEdge && !leaveToSystemForward(facts, startX, width))) {
+				return null;
+			}
+			if (action === "closeR" && R === "open" && direction === "right") return "closeR";
+			if (action === "closeL" && direction === "left") return "closeL";
+			if (action === "closeR" && direction !== "right") return null;
+			return action;
+		}
+
+		/** @param {"openL" | "closeL" | "openR" | "closeR" | null} action @param {object} state @param {object} input */
+		function constrainAnywherePanelAction(action, state, input) {
+			const { direction, fromRightEdge, facts, startX, width, fromEdge, edgeSwipeOff } = input;
+			if (leaveToSystemForward(facts, startX, width)) return null;
+			if (fromEdge === true && direction === "right" && edgeSwipeOff === true) return null;
+			if (direction === "right" && fromRightEdge && leaveToSystemForward(facts, startX, width)) return null;
+			return action;
+		}
+
+		/**
+		 * Which panel a horizontal gesture should move. `null` means the swipe
+		 * is ignored.
+		 *
+		 * @param {object} state - {@link readPanelGestureState}.
+		 * @param {object} input
+		 * @returns {"openL" | "closeL" | "openR" | "closeR" | null}
+		 */
+		function panelSwipeAction(state, input) {
+			const direction = input?.direction;
+			if (direction !== "left" && direction !== "right") return null;
+			const startX = Number(input?.startX ?? 0);
+			const width = Number(input?.width ?? 0);
+			const mode = String(input?.mode ?? "anywhere");
+			const facts = input?.envFacts;
+			const fromLeftEdge = facts != null ? fromAppLeftDrawerEdge(facts, startX) : startX <= DRAWER_EDGE_PX;
+			const fromRightEdge = fromAppRightPanelEdge(facts, startX, width);
+			const fromMiddle = !fromLeftEdge && !fromRightEdge;
+			if (input?.guaranteedStrip === true) {
+				if (state.narrow && state.R === "open" && direction === "right") return "closeR";
+				return null;
+			}
+			let action = corePanelAction(state.narrow, state.L, state.R, state.session, direction);
+			if (mode === "edge") {
+				action = constrainEdgePanelAction(action, state, {
+					direction,
+					fromLeftEdge,
+					fromRightEdge,
+					fromMiddle,
+					edgeSwipeOff: input?.edgeSwipeOff === true,
+					facts: input?.envFacts,
+					startX,
+					width,
+				});
+			} else {
+				action = constrainAnywherePanelAction(action, state, {
+					direction,
+					fromRightEdge,
+					fromLeftEdge,
+					facts: input?.envFacts,
+					startX,
+					width,
+					fromEdge: input?.fromEdge === true,
+					edgeSwipeOff: input?.edgeSwipeOff === true,
+				});
+			}
+			return action;
+		}
+
+		/** @param {object | null | undefined} ctx */
+		function toggleRightExpanded(ctx) {
+			const service = sidebarRightOf(ctx);
+			if (service == null || typeof service.toggleExpanded !== "function") return false;
+			try {
+				service.toggleExpanded();
+				return true;
+			} catch {
+				return false;
+			}
+		}
+
+		/**
+		 * @param {object} ctx
+		 * @param {Document | object} doc
+		 * @param {"openL" | "closeL" | "openR" | "closeR" | null} action
+		 */
+		function executePanelAction(ctx, doc, action) {
+			if (action == null) return false;
+			if (action === "openL" || action === "closeL") {
+				const shut = sidebarShut(doc);
+				if (action === "openL" && shut !== true) return false;
+				if (action === "closeL" && shut !== false) return false;
+				return toggleSidebar(ctx);
+			}
+			if (action === "openR" || action === "closeR") {
+				const rb = readRightbarInPlace(ctx);
+				if (action === "openR" && rb.rightbar !== "shut") return false;
+				if (action === "closeR" && rb.rightbar !== "open") return false;
+				return toggleRightExpanded(ctx);
+			}
+			return false;
+		}
+
+		/** @param {object | null | undefined} left @param {object | null | undefined} right */
+		function sameRightbarTab(left, right) {
+			if (left == null && right == null) return true;
+			if (left == null || right == null) return false;
+			return left.id === right.id && left.kind === right.kind;
 		}
 
 		/**
@@ -2163,6 +3096,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				session: readMainSession(ctx),
 				panelId: readPanelId(ctx, doc),
 				settings: readSettingsId(ctx, doc),
+				...readRightbarInPlace(ctx),
 			};
 		}
 
@@ -2172,7 +3106,41 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return left.panel === right.panel
 				&& left.session === right.session
 				&& left.panelId === right.panelId
-				&& left.settings === right.settings;
+				&& left.settings === right.settings
+				&& left.rightbar === right.rightbar
+				&& sameRightbarTab(left.rightbarTab, right.rightbarTab);
+		}
+
+		/** @param {object | null | undefined} ctx @param {object | null | undefined} target */
+		function applyRightbarPlace(ctx, target) {
+			if (target == null) return;
+			const service = sidebarRightOf(ctx);
+			if (service == null) return;
+			let expanded = false;
+			try {
+				expanded = service.isExpanded() === true;
+			} catch {
+				return;
+			}
+			const wantOpen = target.rightbar === "open";
+			if (wantOpen !== expanded && typeof service.toggleExpanded === "function") {
+				try {
+					service.toggleExpanded();
+				} catch {
+					// The shell refused. The rest of the step still applies.
+				}
+			}
+			const tab = target.rightbarTab;
+			if (wantOpen && tab != null) {
+				try {
+					if (typeof service.focus === "function" && tab.id != null) service.focus(tab.id);
+					if (typeof service.openTab === "function" && tab.kind === "guide") {
+						service.openTab("guide");
+					}
+				} catch {
+					// Unknown tab id.
+				}
+			}
 		}
 
 		/**
@@ -2236,8 +3204,27 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * @param {object | null | undefined} view
 		 * @param {object | null | undefined} target
 		 */
-		function applyNavigationPlace(ctx, view, target) {
+		function applyNavigationPlace(ctx, view, target, opts) {
 			if (target == null || typeof target !== "object") return;
+			const sidebarRightSnap = sidebarRightOf(ctx);
+			const gen = opts?.restoreGen;
+			const after = typeof opts?.after === "function" ? opts.after : null;
+			const runFinish = () => {
+				if (gen != null && gen !== opts?.generation) return;
+				if (typeof after !== "function") return;
+				const fresh = readNavigationPlace(ctx, view);
+				let merged = fresh;
+				const missingRight = sidebarRightSnap == null;
+				if (missingRight && target.rightbar != null && target.rightbar !== "none") {
+					merged = {
+						...fresh,
+						rightbar: target.rightbar,
+						rightbarTab: target.rightbarTab ?? fresh.rightbarTab ?? null,
+					};
+				}
+				after(merged);
+				if (typeof opts?.onRestoreEnd === "function") opts.onRestoreEnd();
+			};
 			const now = readNavigationPlace(ctx, view);
 			if (now.session !== target.session) showSession(ctx, target.session ?? null);
 			if (now.panelId !== target.panelId) {
@@ -2261,6 +3248,59 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (now.settings !== target.settings) {
 				if (target.settings == null) closeSettings(view?.document);
 				else activateSettingsSection(ctx, view?.document, target.settings);
+			}
+			if (now.rightbar !== target.rightbar || !sameRightbarTab(now.rightbarTab, target.rightbarTab)) {
+				const missingRight = sidebarRightSnap == null;
+				if (!(missingRight && target.rightbar === "none")) applyRightbarPlace(ctx, target);
+				let rightRetry = 0;
+				const retryRight = () => {
+					if (rightRetry >= 4) return;
+					rightRetry += 1;
+					if (sidebarRightOf(ctx) == null) {
+						setTimeout(retryRight, 250);
+						return;
+					}
+					const screenNow = readNavigationPlace(ctx, view);
+					if (screenNow.rightbar === target.rightbar && sameRightbarTab(screenNow.rightbarTab, target.rightbarTab)) return;
+					applyRightbarPlace(ctx, target);
+				};
+				if (missingRight && target.rightbar != null && target.rightbar !== "none") {
+					setTimeout(retryRight, 250);
+				}
+			}
+			const mounted = sidebarRightSnap?.mounted;
+			const onMountedWait = typeof opts?.onMountedWait === "function" ? opts.onMountedWait : null;
+			if (mounted != null && typeof mounted.subscribe === "function" && target.rightbar !== "none") {
+				let seen = false;
+				let mountWaitTimer = null;
+				try {
+					let unsubscribe = () => {};
+					unsubscribe = mounted.subscribe(() => {
+						if (seen) return;
+						seen = true;
+						if (mountWaitTimer != null) {
+							clearTimeout(mountWaitTimer);
+							mountWaitTimer = null;
+						}
+						unsubscribe();
+						if (onMountedWait != null) onMountedWait(null);
+						queueMicrotask(runFinish);
+					});
+					if (seen) unsubscribe();
+					else if (onMountedWait != null) onMountedWait(unsubscribe);
+					mountWaitTimer = setTimeout(() => {
+						mountWaitTimer = null;
+						if (seen) return;
+						seen = true;
+						unsubscribe();
+						if (onMountedWait != null) onMountedWait(null);
+						queueMicrotask(runFinish);
+					}, 1000);
+				} catch {
+					queueMicrotask(runFinish);
+				}
+			} else {
+				queueMicrotask(runFinish);
 			}
 		}
 
@@ -2314,26 +3354,144 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			let place = readNavigationPlace(ctx, view);
 			let restoring = false;
 			let activatedAt = 0;
-			const remember = (next, method) => {
+			const installedAt = Date.now();
+			let sidebarProbeLogged = false;
+			let sidebarPollTimer = null;
+			let sidebarPollStopped = false;
+			const logSidebarProbe = (service) => {
+				if (sidebarProbeLogged) return;
+				sidebarProbeLogged = true;
+				const appearedAfterMs = Date.now() - installedAt;
+				let expanded = false;
+				try {
+					expanded = service.isExpanded() === true;
+				} catch {
+					expanded = false;
+				}
+				console.info("[mobile-access] sidebarRight", {
+					appearedAfterMs,
+					isExpanded: typeof service.isExpanded === "function",
+					toggleExpanded: typeof service.toggleExpanded === "function",
+					active: typeof service.active === "function",
+					focus: typeof service.focus === "function",
+					mounted: typeof service.mounted?.getSnapshot === "function",
+					isExpandedNow: expanded,
+				});
+			};
+			const syncPlaceAfterSidebar = () => {
+				if (disposed || restoring) return;
+				const service = sidebarRightOf(ctx);
+				if (service == null) return;
+				const histPlace = history?.state?.ma === "nav" ? history.state.place : null;
+				const snap = histPlace ?? placeRef.current;
+				const screen = readNavigationPlace(ctx, view);
+				if (snap != null && snap.rightbar === "open" && screen.rightbar !== "open") {
+					applyRightbarPlace(ctx, snap);
+				}
+				const next = readNavigationPlace(ctx, view);
+				remember(next, "replaceState", "nav", { preserveSeq: true });
+				logSidebarProbe(service);
+			};
+			const SIDEBAR_POLL_MS = 250;
+			const SIDEBAR_POLL_MAX_MS = 15000;
+			const pollSidebar = () => {
+				if (disposed || sidebarPollStopped) return;
+				if (sidebarRightOf(ctx) != null) {
+					syncPlaceAfterSidebar();
+					sidebarPollStopped = true;
+					if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
+					return;
+				}
+				if (Date.now() - installedAt >= SIDEBAR_POLL_MAX_MS) {
+					sidebarPollStopped = true;
+					if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
+					if (!sidebarProbeLogged) {
+						sidebarProbeLogged = true;
+						console.info("[mobile-access] sidebarRight: none after 15000 ms");
+					}
+				}
+			};
+			sidebarPollTimer = setInterval(pollSidebar, SIDEBAR_POLL_MS);
+			const placeRef = { current: place };
+			let histSeq = Number(history?.state?.seq ?? 0);
+			let curSeq = histSeq;
+			let historyIndex = Number(history?.index ?? 0);
+			const remember = (next, method, ma = "nav", extra = {}) => {
 				const fn = history?.[method];
 				if (typeof fn !== "function") return;
+				const preserveSeq = extra.preserveSeq === true;
+				if (!preserveSeq) histSeq += 1;
+				const payloadPlace = ma === "nav" ? next : placeRef.current;
+				const payload = { ma, place: payloadPlace, seq: histSeq };
+				if (ma === "overlay") payload.depth = extra.depth ?? 1;
 				try {
-					fn.call(history, { ma: "nav", place: next }, "", view.location?.href ?? "");
-					place = next;
+					fn.call(history, payload, "", view.location?.href ?? "");
+					if (ma === "nav") {
+						place = next;
+						placeRef.current = next;
+					}
+					overlayBack.noteSeq(histSeq);
+					curSeq = Number(history?.state?.seq ?? histSeq);
+					if (method === "pushState") historyIndex += 1;
+					else if (typeof history?.index === "number") historyIndex = history.index;
 				} catch {
 					// The browser refused the entry. The screen stays, and the
 					// next Back is the browser's.
 				}
 			};
+			const pushNavIfAllowed = (next, method = "pushState") => {
+				if (overlayBack.isSwallowing()) {
+					overlayBack.deferNavPush(next);
+					return;
+				}
+				remember(next, method);
+			};
+			const overlayBack = installOverlayBack(ctx, view, {
+				placeRef,
+				restoring: () => restoring,
+				getActivatedAt: () => activatedAt,
+				readPlace: () => readNavigationPlace(ctx, view),
+				samePlace: sameNavigationPlace,
+				setPlace: (next) => { place = next; placeRef.current = next; },
+				pushNav: (next) => remember(next, "pushState"),
+				pushOverlayStub: (depth) => remember(placeRef.current, "pushState", "overlay", { depth }),
+				replaceOverlayStub: (depth) => remember(placeRef.current, "replaceState", "overlay", { depth }),
+				replaceTopNav: (next) => remember(next, "replaceState"),
+			});
 			const stored = history?.state;
 			if (!(stored?.ma === "nav" && sameNavigationPlace(stored.place, place))) remember(place, "replaceState");
+			let restoreGen = 0;
+			let pendingRestoreMountStop = null;
+			const dropPendingRestoreMount = () => {
+				if (typeof pendingRestoreMountStop !== "function") return;
+				const stop = pendingRestoreMountStop;
+				pendingRestoreMountStop = null;
+				try {
+					stop();
+				} catch {
+					// The service may refuse to unsubscribe.
+				}
+			};
+			let disposed = false;
+			const timers = [];
 			const commit = (event) => {
 				if (restoring) return;
 				if (!shouldArm({ env, flagOn: true, event, activationActive: activationOf(view) })) return;
 				activatedAt = Date.now();
-				const next = readNavigationPlace(ctx, view);
-				if (sameNavigationPlace(next, place)) return;
-				remember(next, "pushState");
+				const read = () => {
+					if (disposed || restoring) return;
+					if (!(Date.now() - activatedAt <= 1500)) return;
+					const next = readNavigationPlace(ctx, view);
+					if (sameNavigationPlace(next, place)) return;
+					pushNavIfAllowed(next);
+				};
+				if (event?.type === "click") {
+					read();
+					queueMicrotask(read);
+					timers.push(setTimeout(read, 0));
+					return;
+				}
+				read();
 			};
 			const note = (event) => {
 				if (event?.isTrusted !== true) return;
@@ -2347,10 +3505,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (!(Date.now() - activatedAt <= 1500)) return;
 				const next = readNavigationPlace(ctx, view);
 				if (sameNavigationPlace(next, place)) return;
-				remember(next, "pushState");
+				pushNavIfAllowed(next);
 			};
-			let disposed = false;
-			const timers = [];
 			const onGesture = (event) => {
 				if (disposed || restoring) return;
 				// Trust the wheel or touch that fired the gesture. userActivation
@@ -2364,7 +3520,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (!(Date.now() - activatedAt <= 1500)) return;
 					const next = readNavigationPlace(ctx, view);
 					if (sameNavigationPlace(next, place)) return;
-					remember(next, "pushState");
+					pushNavIfAllowed(next);
 				};
 				// The shell's own click applies at once in tests. React paints
 				// data-sidebar-collapsed and aria-current after this handler:
@@ -2376,21 +3532,69 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			onUserGesture = onGesture;
 			const onPop = (event) => {
 				const arrived = event?.state ?? history?.state;
+				const hasBrowserIndex = typeof history?.index === "number";
+				const indexNow = hasBrowserIndex ? Number(history.index) : historyIndex;
+				const forward = hasBrowserIndex
+					? indexNow > historyIndex
+					: (typeof arrived?.seq === "number" && arrived.seq > curSeq);
+				if (hasBrowserIndex) historyIndex = indexNow;
+				else if (forward) historyIndex += 1;
+				else historyIndex = Math.max(0, historyIndex - 1);
+				if (overlayBack.tryConsumePop(arrived, { forward })) {
+					if (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);
+					return;
+				}
 				if (arrived?.ma !== "nav" || arrived.place == null) return;
+				dropPendingRestoreMount();
+				const gen = restoreGen + 1;
+				restoreGen = gen;
 				restoring = true;
 				// The tap that led here is over. A store notification that
 				// arrives after this, still inside that tap's moment, would
 				// push whatever place it saw and cut off Forward.
 				activatedAt = 0;
 				try {
-					applyNavigationPlace(ctx, view, arrived.place);
+					applyNavigationPlace(ctx, view, arrived.place, {
+						restoreGen: gen,
+						generation: gen,
+						onMountedWait: (stop) => {
+							pendingRestoreMountStop = stop;
+						},
+						onRestoreEnd: () => {
+							restoring = false;
+						},
+						after: (fresh) => {
+							if (gen !== restoreGen || disposed) return;
+							place = fresh;
+							remember(fresh, "replaceState");
+						},
+					});
 					place = arrived.place;
-				} finally {
+					// Snap placeRef before mounted restore; after() → remember() keeps place === placeRef.current.
+					placeRef.current = arrived.place;
+					if (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);
+				} catch {
 					restoring = false;
 				}
 			};
 			const win = view.window;
 			const capture = { capture: true, passive: true };
+			const onTabChip = (event) => {
+				const target = event?.target;
+				if (target == null || typeof target.closest !== "function") return;
+				if (target.closest('[role="tab"][data-dockkit-tab]') == null) return;
+				if (event?.isTrusted !== true) return;
+				activatedAt = Date.now();
+				const read = () => {
+					if (disposed || restoring) return;
+					if (!(Date.now() - activatedAt <= 1500)) return;
+					const next = readNavigationPlace(ctx, view);
+					if (sameNavigationPlace(next, place)) return;
+					pushNavIfAllowed(next);
+				};
+				queueMicrotask(read);
+				timers.push(setTimeout(read, 0));
+			};
 			const stops = [
 				listen(win, "pointerdown", note, capture),
 				listen(win, "mousedown", note, capture),
@@ -2399,9 +3603,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				listen(win, "keydown", commit),
 				listen(win, "keyup", commit),
 				listen(win, "click", commit),
+				listen(win, "click", onTabChip, capture),
 				listen(win, "pointerup", commit),
 				listen(win, "touchend", commit),
 				listen(win, "popstate", onPop),
+				overlayBack.stop,
 			];
 			const watch = (source) => {
 				if (typeof source?.subscribe !== "function") return;
@@ -2416,6 +3622,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			watch(serviceOf(ctx, "layout")?.panelInfo);
 			return () => {
 				disposed = true;
+				dropPendingRestoreMount();
+				sidebarPollStopped = true;
+				if (sidebarPollTimer != null) clearInterval(sidebarPollTimer);
 				if (onUserGesture === onGesture) onUserGesture = null;
 				for (const timer of timers) clearTimeout(timer);
 				for (const stop of stops) stop();
@@ -2447,9 +3656,13 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				for (const stop of stops) stop();
 				stops = [];
 				setOverscroll(view, false);
+				const panelGestures = current.edgeSwipe === true || current.swipeAnywhere === true || current.trackpadSwipe === true;
+				if (panelGestures) {
+					stops.push(installGestureOverlayBlock(view));
+					stops.push(installGuaranteedCloseStrip(ctx, view));
+				}
 				if (current.edgeSwipe === true && current.swipeAnywhere !== true) {
-					const edge = installDrawerSwipe(ctx);
-					if (typeof edge === "function") stops.push(edge);
+					stops.push(installPanelEdgeSwipe(ctx, view));
 				} else if (current.swipeAnywhere === true) {
 					stops.push(installMenuTouch(ctx, view, current.edgeSwipe === true));
 				}
