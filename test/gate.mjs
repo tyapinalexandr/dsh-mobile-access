@@ -2291,15 +2291,22 @@ async function pickerScenarios () {
   }
   let counter = 100
   const from = (id, locale) => ({ id, language_code: locale })
-  const message = (text, options = {}) => ({
-    update_id: (counter += 1),
-    message: {
-      message_id: counter,
-      chat: { id: options.chatId ?? CHAT, type: options.chatType ?? 'private' },
-      from: from(options.userId ?? CHAT, options.locale ?? 'ru'),
-      text,
-    },
-  })
+  const message = (text, options = {}) => {
+    const update = {
+      update_id: (counter += 1),
+      message: {
+        message_id: counter,
+        chat: { id: options.chatId ?? CHAT, type: options.chatType ?? 'private' },
+        from: from(options.userId ?? CHAT, options.locale ?? 'ru'),
+        text,
+      },
+    }
+    if (options.edited === true) {
+      update.edited_message = update.message
+      delete update.message
+    }
+    return update
+  }
 
   const sentTexts = () => outbound.filter((call) => call.method === 'sendMessage').map((call) => call.body.text)
 
@@ -2388,18 +2395,37 @@ async function pickerScenarios () {
     )
 
     // The allowlist is applied per delivery, not once at mount: another account
-    // gets a refusal and starts nothing, and a group is refused as a room.
+    // is answered with nothing and starts nothing, and a group stays silent too.
     outbound.length = 0
     await deliver(message('привет', { userId: 43 }))
     await settle()
     assert.equal(controller.prompts.length, 1, 'a stranger starts no turn')
-    assert.match(sentTexts().join('\n'), /только владельцу/)
+    assert.deepEqual(outbound, [], 'a stranger makes no Bot API call')
 
     outbound.length = 0
     await deliver(message('привет', { chatId: -100500, chatType: 'group' }))
     await settle()
     assert.equal(controller.prompts.length, 1, 'a group chat starts no turn')
-    assert.match(sentTexts().join('\n'), /в личном чате/)
+    assert.deepEqual(outbound, [], 'a group makes no Bot API call')
+
+    outbound.length = 0
+    await deliver(message('правка', { userId: 43, edited: true }))
+    await settle()
+    assert.equal(controller.prompts.length, 1, 'an edited stranger starts no turn')
+    assert.deepEqual(outbound, [], 'an edited stranger makes no Bot API call')
+
+    outbound.length = 0
+    await deliver(message('правка', { chatId: -100500, chatType: 'group', edited: true }))
+    await settle()
+    assert.equal(controller.prompts.length, 1, 'an edited group message starts no turn')
+    assert.deepEqual(outbound, [], 'an edited group message makes no Bot API call')
+
+    const promptsBeforeEdit = controller.prompts.length
+    outbound.length = 0
+    await deliver(message('правка', { edited: true }))
+    await settle()
+    assert.equal(controller.prompts.length, promptsBeforeEdit, 'an edited message from the owner starts no turn')
+    assert.deepEqual(outbound, [], 'an edited message from the owner makes no Bot API call')
 
     // The archive is wired through `ctx.get('workspaceRegistry')`, which only the
     // outer context can answer: an injected context names three services and this

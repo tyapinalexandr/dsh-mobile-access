@@ -473,6 +473,10 @@ export class TelegramBot {
   async onMessage (update) {
     const chatId = update.chatId
     if (chatId === '') return
+    // Rooms, strangers and an unreadable allowlist stop here, before a locale
+    // is stored: writing that record would already be work for a chat the bot
+    // must not touch.
+    if (!(await this.admit(update))) return
     // `/help` is this table's `help` string, so the restart line is added here
     // and only here: a callback does not print the command list.
     const messages = botMessages(update.locale, {
@@ -484,16 +488,6 @@ export class TelegramBot {
     // Written once per chat, not on every message: a language rarely changes, and
     // the mirror needs it after a restart, before any update has arrived.
     if (known !== update.locale) void this.rememberChats()
-    if (update.chatType !== 'private') {
-      // A group chat would show the workspace to everybody in it, and the
-      // allowlist names people, not rooms.
-      await this.say(chatId, messages.privateOnly)
-      return
-    }
-    if (!(await this.allowed(update.userId))) {
-      await this.say(chatId, messages.denied)
-      return
-    }
     // An edited message would otherwise run the same prompt twice: Telegram
     // resends the whole message, and the turn it started still stands.
     if (update.edited === true) return
@@ -1408,19 +1402,19 @@ export class TelegramBot {
    * Handle one pressed inline button.
    *
    * Every branch answers the callback query, because the platform keeps the
-   * button spinning until it does.
+   * button spinning until it does. A press the gate refuses is answered with
+   * an empty payload, so the spinner stops and no text is shown.
    *
    * @param update - `readUpdate` callback branch.
    */
   async onCallback (update) {
+    // Same gate as a message. The empty callback answer is what stops the
+    // spinner; the toast text is how a room would learn it had reached the bot.
+    if (!(await this.admit(update))) return
     const messages = botMessages(update.locale, {
       restart: this.restartOffered(),
       access: this.accessOffered(),
     })
-    if (!(await this.allowed(update.userId))) {
-      await this.answerCall(update.callbackId, messages.denied)
-      return
-    }
     const [kind, id, ...rest] = String(update.data ?? '').split(':')
     if (kind === 'y') {
       await this.pickApproval(update.callbackId, id, rest[0], messages)
@@ -3605,12 +3599,73 @@ export class TelegramBot {
    * @returns false for everybody when the list cannot be read.
    */
   async allowed (userId) {
+    return (await this.accessDecision(userId)) === 'allow'
+  }
+
+  /**
+   * How the allowlist treats one account.
+   *
+   * `unreadable` stays apart from `denied` so the log can name a broken record.
+   * Both still admit nobody, and neither is a reason to send a sentence.
+   *
+   * @param userId - `from.id` of the update.
+   * @returns `allow`, `denied` or `unreadable`.
+   */
+  async accessDecision (userId) {
     try {
-      return isAllowedUser(userId, await this.readUsers())
+      return isAllowedUser(userId, await this.readUsers()) ? 'allow' : 'denied'
     } catch (cause) {
-      this.warn(`could not read the allowed Telegram accounts: ${firstLine(cause)}`)
+      this.warn(`allowlist unreadable: could not read the allowed Telegram accounts: ${firstLine(cause)}`)
+      return 'unreadable'
+    }
+  }
+
+  /**
+   * Whether this update may run.
+   *
+   * A group, supergroup or channel would show the workspace to everyone in the
+   * room, and the allowlist names people, not rooms. An account the list does
+   * not name, and a list that cannot be read, are the same: nothing is sent
+   * and nothing runs. A pressed button is acknowledged with an empty answer so
+   * Telegram stops the spinner; that answer carries no text.
+   *
+   * @param update - classified message or callback.
+   * @returns true only for an allowlisted account in a private chat.
+   */
+  async admit (update) {
+    if (update.chatType !== 'private') {
+      // A group chat would show the workspace to everybody in it, and the
+      // allowlist names people, not rooms. The refusal is logged, not sent.
+      this.warn('private only')
+      await this.quietCallback(update)
       return false
     }
+    const decision = await this.accessDecision(update.userId)
+    if (decision === 'unreadable') {
+      // accessDecision already logged the reason. Nothing is sent and nothing runs.
+      await this.quietCallback(update)
+      return false
+    }
+    if (decision === 'denied') {
+      this.warn('denied')
+      await this.quietCallback(update)
+      return false
+    }
+    return true
+  }
+
+  /**
+   * Acknowledge a refused button press without a toast.
+   *
+   * Telegram spins the button until `answerCallbackQuery` arrives. An empty
+   * answer stops the spinner and shows no text, which is the whole reply a
+   * room or a stranger is allowed to get. A message has nothing to acknowledge.
+   *
+   * @param update - classified update.
+   */
+  async quietCallback (update) {
+    if (update.kind !== 'callback' || update.callbackId === '') return
+    await this.answerCall(update.callbackId, undefined)
   }
 
   /**
