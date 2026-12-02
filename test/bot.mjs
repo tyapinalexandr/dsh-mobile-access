@@ -329,13 +329,29 @@ function press (chatId, fromId, data, messageId = 55) {
   }
 }
 
-/** The selection screen was deleted, or edited down to a line matching `pattern`. */
-function assertDismissed (api, messageId, pattern) {
+/**
+ * The selection screen ended the way this scenario requires.
+ *
+ * `deleted` — Telegram was asked to delete that message, and the result line
+ * was not edited onto it. `edited` — the result line was written onto it.
+ *
+ * @param outcome - `deleted` or `edited`.
+ */
+function assertDismissed (api, messageId, pattern, outcome) {
   const removed = api.some((call) => call.method === 'deleteMessage' && call.params.message_id === messageId)
   const edited = api.some((call) => call.method === 'editMessageText'
     && call.params.message_id === messageId
     && pattern.test(String(call.params.text ?? '')))
-  assert.ok(removed || edited, `message ${String(messageId)} was neither deleted nor collapsed`)
+  if (outcome === 'deleted') {
+    assert.equal(removed, true, `message ${String(messageId)} should be deleted`)
+    assert.equal(edited, false, `message ${String(messageId)} should not be rewritten`)
+    return
+  }
+  if (outcome === 'edited') {
+    assert.equal(edited, true, `message ${String(messageId)} should be edited to the result`)
+    return
+  }
+  throw new Error(`unknown dismiss outcome ${String(outcome)}`)
 }
 
 /**
@@ -813,7 +829,11 @@ scenario('/chats lists real Sessions only, and a press switches the chat', async
   const data = rows[0][0].callback_data
   await world.bot.handle(readUpdate(press('42', '42', data)))
   assert.equal(world.bot.bindings.get('42'), 's1')
-  assertDismissed(world.api, 55, /Now working in: Alpha chat/)
+  assertDismissed(world.api, 55, /Now working in: Alpha chat/, 'deleted')
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    'Now working in: Alpha chat',
+  )
 })
 
 scenario('/chats hides the archived Sessions, and /archive opens them', async () => {
@@ -842,7 +862,11 @@ scenario('/chats hides the archived Sessions, and /archive opens them', async ()
   await world.bot.handle(readUpdate(press('42', '42', rows[0][0].callback_data)))
   assert.deepEqual(world.archive.restores, ['old-1'])
   assert.equal(world.bot.bindings.get('42'), 'old-1')
-  assertDismissed(world.api, 55, /Restored and chosen: Old chat/)
+  assertDismissed(world.api, 55, /Restored and chosen: Old chat/, 'deleted')
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    'Restored and chosen: Old chat',
+  )
 
   // And it is a live chat again, so the next prompt reaches the controller.
   await world.bot.handle(readUpdate(message('42', '42', 'hello')))
@@ -1084,7 +1108,7 @@ scenario('a long chat list turns pages in the same message', async () => {
   assert.equal(picked.callback_data, `c:${menuId}:10`)
   await world.bot.handle(readUpdate(press('42', '42', picked.callback_data)))
   assert.equal(world.bot.bindings.get('42'), 'extra-9')
-  assertDismissed(world.api, 55, /Now working in: Chat 9/)
+  assertDismissed(world.api, 55, /Now working in: Chat 9/, 'deleted')
 
   // A page named in the command opens there, and a number past either end
   // lands on the nearest real page. Anything that is not a number is page 1.
@@ -1158,7 +1182,7 @@ scenario('/archive pages the same way as /chats', async () => {
   await world.bot.handle(readUpdate(press('42', '42', row.callback_data)))
   assert.deepEqual(world.archive.restores, ['old-10'], 'the chat on that page is the one restored')
   assert.equal(world.bot.bindings.get('42'), 'old-10')
-  assertDismissed(world.api, 55, /Restored and chosen: Old 10/)
+  assertDismissed(world.api, 55, /Restored and chosen: Old 10/, 'deleted')
 })
 
 scenario('a page button on a stale, foreign or disallowed menu does not change the list', async () => {
@@ -1428,11 +1452,14 @@ scenario('after model and effort, fast mode can be turned on through provider se
   })
   assert.equal(mutateCalls[0].ops[0].value['deepseek-pro'], undefined)
   assert.deepEqual(readUserModelOptions()['deepseek-flash'].context, '256k')
-  assertDismissed(world.api, 55, /Fast mode on for: Flash$/)
-  const leaked = world.api.filter((call) => call.method === 'editMessageText' || call.method === 'sendMessage')
-    .map((call) => String(call.params.text ?? ''))
-    .filter((text) => /Fast mode on for: Flash$/.test(text))
-  for (const text of leaked) assert.doesNotMatch(text, /256k|apiKey|must-not-appear/)
+  assertDismissed(world.api, 55, /Fast mode on for: Flash$/, 'deleted')
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    'Fast mode on for: Flash',
+  )
+  const surfaced = JSON.stringify(world.api.map((call) => call.params)) + world.warnings.join('\n')
+  assert.equal(surfaced.includes('apiKey'), false, 'apiKey does not leave the provider settings')
+  assert.equal(surfaced.includes('must-not-appear'), false, 'the stored secret does not leave the provider settings')
 })
 
 scenario('fast mode mutate carries only the user-layer modelOptions, not base-only models', async () => {
@@ -1529,7 +1556,7 @@ scenario('fast success reply follows the merged value after mutate, not only the
   await openFastMenuForFlash(world)
   const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
   await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
-  assertDismissed(world.api, 55, /Fast mode off for: Flash$/)
+  assertDismissed(world.api, 55, /Fast mode off for: Flash$/, 'deleted')
 })
 
 scenario('fast replies with unchanged when merged value does not match the request', async () => {
@@ -1669,7 +1696,7 @@ scenario('a model without fast skips the extra step', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/model')))
   await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[1][0].callback_data)))
   assert.equal(mutateCalls.length, 0)
-  assertDismissed(world.api, 55, /Model set: Pro$/)
+  assertDismissed(world.api, 55, /Model set: Pro$/, 'deleted')
   const modelLine = world.api.filter((call) => call.method === 'editMessageText')
     .map((call) => String(call.params.text ?? ''))
     .find((text) => /Model set: Pro$/.test(text))
@@ -3171,7 +3198,7 @@ scenario('full access needs confirmation; cancel writes nothing', async () => {
   const cancel = confirm.find((entry) => entry.callback_data.endsWith(':1'))
   await world.bot.handle(readUpdate(press('42', '42', cancel.callback_data)))
   assert.equal(presets.calls.length, 0, 'cancel does not write')
-  assertDismissed(world.api, 55, /^Cancelled\. Permission mode: Workspace write$/)
+  assertDismissed(world.api, 55, /^Cancelled\. Permission mode: Workspace write$/, 'deleted')
   await world.bot.handle(readUpdate(message('42', '42', '/access')))
   full = accessPresetButton(world.api, 2)
   await world.bot.handle(readUpdate(press('42', '42', full.callback_data)))
@@ -3534,7 +3561,7 @@ scenario('choosing the current workspace again does not call create', async () =
   const pick = lastPickButton(world.api)
   await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
   assert.equal(world.controller.createCalls.length, 0)
-  assertDismissed(world.api, 55, /Already in this workspace/)
+  assertDismissed(world.api, 55, /Already in this workspace/, 'deleted')
   assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
 })
 
@@ -3871,7 +3898,6 @@ scenario('/settings mirrors facts and opens context tiers', async () => {
     '⚙️ Chat settings',
     '',
     'Chat',
-    'area: unknown',
     'Flash · 200k · Low',
     'Standard mode',
     'Agent teamwork: off',
@@ -4825,7 +4851,7 @@ scenario('context-default-unreliable-ack', async () => {
     .replace('{model}', 'deepseek-flash')
     .replace('{tier}', messages.contextDefaultPlain)
   assert.ok(text.startsWith(plainDefault), `expected plain default ack, got: ${text.slice(0, 140)}`)
-  assert.doesNotMatch(text.slice(0, plainDefault.length + 40), /500k|⚠️/)
+  assert.doesNotMatch(text.split('\n')[0], /500k|⚠️/)
 })
 
 scenario('stale-k-nav-foreign-kind', async () => {
@@ -5328,10 +5354,29 @@ scenario('settings text is compact', () => {
     '⚙️ Настройки чата',
     '',
     'Чат',
-    'область: неизвестно',
     'grok',
   ].join('\n'))
   assert.doesNotMatch(ruView.text, /Чат:|Модель|Доступ:|Рабочая область|Режим агента|Окно и Быстрый/)
+  const off = renderSettings({
+    facts: {
+      session: { title: 'Alpha' },
+      modelName: 'Grok 4.7',
+      model: { model: 'grok-4.7' },
+      reasoning: { offered: true, off: true, effort: 'off', effortName: 'off' },
+      fast: { offered: true, on: false },
+      access: ru.headerUnknown,
+      agentPreset: '',
+    },
+    menuId: 'm',
+    messages: ru,
+    offered: {},
+  })
+  assert.equal(off.text, [
+    '⚙️ Настройки чата',
+    '',
+    'Alpha',
+    'Grok 4.7',
+  ].join('\n'))
   const keys = enView.markup.inline_keyboard.flat().map((row) => row.callback_data)
   assert.deepEqual(keys, ['s:m:m', 'k:c:nav', 's:m:e', 's:m:a', 't:m:0', 's:m:r'])
 })
@@ -5376,6 +5421,10 @@ scenario('a chosen chat removes the list', async () => {
   assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false)
   await world.bot.handle(readUpdate(press('42', '42', page[0][0].callback_data)))
   assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    'Now working in: Alpha chat',
+  )
 })
 
 scenario('an archived chat pick removes the list', async () => {
@@ -5430,6 +5479,13 @@ scenario('fast mode removes the model list', async () => {
   const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
   await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
   assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    'Fast mode on for: Flash',
+  )
+  const surfaced = JSON.stringify(world.api.map((call) => call.params)) + world.warnings.join('\n')
+  assert.equal(surfaced.includes('apiKey'), false)
+  assert.equal(surfaced.includes('must-not-appear'), false)
 })
 
 scenario('an access choice removes the list', async () => {
@@ -5477,6 +5533,34 @@ scenario('a context choice updates settings in place', async () => {
   assert.match(String(edited.params.text), /Window for deepseek-flash/)
 })
 
+scenario('a chosen workspace names itself in the toast', async () => {
+  const world = makeWorld({ workspaces: workspaceRows(1) })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('w:'))
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    'New chat in: Area 0 — ~/projects/ws-0',
+  )
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('turning a chat page does not delete the list', async () => {
+  const world = makeWorld()
+  addChats(world, 11)
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const next = lastKeyboard(world.api).at(-1).find((key) => key.callback_data.startsWith('g:'))
+  const mark = world.api.length
+  await world.bot.handle(readUpdate(press('42', '42', next.callback_data)))
+  const during = world.api.slice(mark)
+  assert.equal(during.some((call) => call.method === 'deleteMessage'), false, 'a page turn keeps the list')
+  assert.equal(during.filter((call) => call.method === 'editMessageText').length, 1)
+})
+
 scenario('a selection screen older than 48 hours collapses', async () => {
   const world = makeWorld()
   world.bot.start()
@@ -5490,11 +5574,14 @@ scenario('a selection screen older than 48 hours collapses', async () => {
   assert.equal(edited.params.message_id, 55)
   assert.equal(edited.params.text, 'Now working in: Alpha chat')
   assert.deepEqual(edited.params.reply_markup, { inline_keyboard: [] })
+  const during = world.api.slice(world.api.findIndex((call) => call.method === 'deleteMessage'))
+  assert.equal(during.filter((call) => call.method === 'sendMessage').length, 0, 'a refused delete sends nothing new')
   const popup = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
-  assert.equal(popup.params.text, 'Now working in')
+  assert.equal(popup.params.text, 'Now working in: Alpha chat')
   const later = world.warnings.slice(warned)
   assert.equal(later.length, 0)
-  assert.equal(world.api.some((call) => /could not delete|message to delete|48/.test(String(call.params.text ?? ''))), false)
+  const visible = during.map((call) => JSON.stringify(call.params ?? {})).join('\n') + later.join('\n')
+  assert.equal(/could not delete|message to delete|не удалось удалить/.test(visible), false, 'a refused delete shows no error text')
 })
 
 const planOnly = process.env.PLAN_ONLY === '1'

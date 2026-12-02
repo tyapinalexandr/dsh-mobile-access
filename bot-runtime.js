@@ -2224,8 +2224,9 @@ export class TelegramBot {
     }
     await this.bind(update.chatId, picked.sessionId)
     const note = menu.archived === true ? messages.archiveRestored : messages.chosen
-    await this.answerCall(callbackId, note)
-    await this.dismiss(update.chatId, update.messageId, `${note}: ${shortTitle(picked.title, messages)}`)
+    const line = `${note}: ${shortTitle(picked.title, messages)}`
+    await this.answerCall(callbackId, line)
+    await this.dismiss(update.chatId, update.messageId, line)
   }
 
   /** Start a new chat in one workspace and bind this Telegram chat to it. */
@@ -2252,11 +2253,10 @@ export class TelegramBot {
       const title = workspaceLabel(entry, home)
       const path = shortPath(typeof entry.path === 'string' ? entry.path : '', home)
       const line = `${messages.workspaceAlreadyHere}: ${title} — ${path}`
-      await this.answerCall(callbackId, messages.workspaceAlreadyHere)
+      await this.answerCall(callbackId, line)
       await this.dismiss(update.chatId, update.messageId, line)
       return
     }
-    await this.answerCall(callbackId, messages.newCreating)
     try {
       const created = await this.ctx.sessionController.create({ workspaceId: entry.id })
       this.workspaces.set(chatId, entry.id)
@@ -2264,19 +2264,21 @@ export class TelegramBot {
       const title = workspaceLabel(entry, home)
       const path = shortPath(typeof entry.path === 'string' ? entry.path : '', home)
       const line = `${messages.workspaceChosen}: ${title} — ${path}`
+      await this.answerCall(callbackId, line)
       await this.dismiss(update.chatId, update.messageId, line)
     } catch (cause) {
       const code = typeof cause?.code === 'string' ? cause.code : ''
-      // The callback was already answered with "creating". Deleting the menu
-      // would drop the only copy of the failure, so the list is edited down
-      // to that sentence and left in the chat.
+      // One answer, after the outcome is known. Deleting the menu would drop
+      // the only copy of a failure, so the list is edited down to that sentence.
       if (code === 'session/workspace-attach-failed') {
+        await this.answerCall(callbackId, messages.workspaceAttachFailed)
         await this.editPlain(update.chatId, update.messageId, messages.workspaceAttachFailed, null)
         return
       }
       const reason = code === 'workspace/not-found'
         ? messages.workspaceNotFound
         : `${messages.workspaceCreateFailed}: ${firstLine(cause)}`
+      await this.answerCall(callbackId, reason)
       await this.editPlain(update.chatId, update.messageId, reason, null)
     }
   }
@@ -2862,10 +2864,14 @@ export class TelegramBot {
     }
     const requestedOn = index === '1'
     const outcome = await this.setFast(menu.selection, requestedOn, messages, menu.entry.model.name)
-    await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
-    if (!outcome.ok) return
+    if (!outcome.ok) {
+      await this.answerCall(callbackId, outcome.text)
+      return
+    }
     const label = outcome.on === true ? messages.fastSetOn : messages.fastSetOff
-    await this.dismiss(update.chatId, update.messageId, `${label}: ${menu.entry.model.name}`)
+    const line = `${label}: ${menu.entry.model.name}`
+    await this.answerCall(callbackId, line)
+    await this.dismiss(update.chatId, update.messageId, line)
   }
 
   /**
@@ -3917,11 +3923,6 @@ export class TelegramBot {
     if (!answer.ok && !isUnchanged(answer)) {
       this.warn(`could not replace a bot message: ${answer.description}`)
     }
-  }
-
-  /** Replace the message a button was pressed on, without its keyboard. */
-  async replace (update, text) {
-    await this.editPlain(update.chatId, update.messageId, text, null)
   }
 
   /**

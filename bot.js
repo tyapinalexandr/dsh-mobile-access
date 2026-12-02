@@ -269,8 +269,6 @@ const EN = {
   settingsTitle: '⚙️ Chat settings',
   settingsArea: 'area',
   settingsFastMark: 'fast',
-  settingsScopeNote:
-    'The context window and Fast mode apply to this model in every chat. Fast mode is changed in /model.',
   settingsRefresh: '🔄 Refresh',
   settingsBusy: 'The previous tap is still being handled.',
   settingsServicesLoading: 'Services are still loading. Try again in a few seconds.',
@@ -477,8 +475,6 @@ const RU = {
   settingsTitle: '⚙️ Настройки чата',
   settingsArea: 'область',
   settingsFastMark: 'fast',
-  settingsScopeNote:
-    'Окно и Быстрый — общие для этой модели во всех чатах. Быстрый меняется в /model.',
   settingsRefresh: '🔄 Обновить',
   settingsBusy: 'Предыдущее нажатие ещё выполняется.',
   settingsServicesLoading: 'Сервисы ещё загружаются. Повторите через несколько секунд.',
@@ -1598,18 +1594,17 @@ function settingsModelLine (facts, messages) {
  * @returns `{ text, markup }`.
  */
 export function renderSettings ({ facts, menuId, messages, offered = {}, contextMenuId }) {
-  const directory = typeof facts?.workspace === 'string' && facts.workspace !== ''
-    ? facts.workspace
-    : messages.headerUnknown
   const lines = [
     messages.settingsTitle,
     '',
     shortTitle(facts?.session?.title, messages),
-    `${messages.settingsArea}: ${directory}`,
-    settingsModelLine(facts, messages),
   ]
-  if (typeof facts?.access === 'string' && facts.access !== '') lines.push(facts.access)
-  if (typeof facts?.agentPreset === 'string' && facts.agentPreset !== '') lines.push(facts.agentPreset)
+  const known = (value) => typeof value === 'string' && value !== '' && value !== messages.headerUnknown
+  if (known(facts?.workspace)) lines.push(`${messages.settingsArea}: ${facts.workspace}`)
+  const modelLine = settingsModelLine(facts, messages)
+  if (modelLine !== '') lines.push(modelLine)
+  if (known(facts?.access)) lines.push(facts.access)
+  if (known(facts?.agentPreset)) lines.push(facts.agentPreset)
   if (facts?.agentTeam !== undefined) {
     lines.push(`${messages.teamLabel}: ${facts.agentTeam === true ? messages.headerOn : messages.headerOff}`)
   }

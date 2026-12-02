@@ -40,10 +40,12 @@ const botMutations = [
     messages.settingsTitle,
     '',
     shortTitle(facts?.session?.title, messages),
-    \`\${messages.settingsArea}: \${directory}\`,
-    settingsModelLine(facts, messages),
-  ]`,
-    `  const lines = [messages.settingsTitle, '', ...renderStatusFacts({ facts, messages }), '', messages.settingsScopeNote]`,
+  ]
+  const known = (value) => typeof value === 'string' && value !== '' && value !== messages.headerUnknown
+  if (known(facts?.workspace)) lines.push(\`\${messages.settingsArea}: \${facts.workspace}\`)`,
+    `  const lines = [messages.settingsTitle, '', ...renderStatusFacts({ facts, messages })]
+  const known = (value) => typeof value === 'string' && value !== '' && value !== messages.headerUnknown
+  if (false) lines.push(\`\${messages.settingsArea}: \${facts.workspace}\`)`,
   ),
   botMutation(
     'bot-runtime.js',
@@ -63,28 +65,30 @@ const botMutations = [
     'bot-runtime.js',
     'chat list stays after a choice',
     'a chosen chat removes the list',
-    '    await this.dismiss(update.chatId, update.messageId, `${note}: ${shortTitle(picked.title, messages)}`)',
-    '    await this.replace(update, `${note}: ${shortTitle(picked.title, messages)}`)',
+    '    const line = `${note}: ${shortTitle(picked.title, messages)}`\n    await this.answerCall(callbackId, line)\n    await this.dismiss(update.chatId, update.messageId, line)',
+    '    const line = `${note}: ${shortTitle(picked.title, messages)}`\n    await this.answerCall(callbackId, line)\n    await this.editPlain(update.chatId, update.messageId, line, null)',
   ),
   botMutation(
     'bot-runtime.js',
     'workspace list stays after a choice',
     'a chosen workspace removes the list',
     `      const line = \`\${messages.workspaceChosen}: \${title} — \${path}\`
+      await this.answerCall(callbackId, line)
       await this.dismiss(update.chatId, update.messageId, line)`,
     `      const line = \`\${messages.workspaceChosen}: \${title} — \${path}\`
-      await this.replace(update, line)`,
+      await this.answerCall(callbackId, line)
+      await this.editPlain(update.chatId, update.messageId, line, null)`,
   ),
   botMutation(
     'bot-runtime.js',
     'current workspace list stays',
     'choosing the current workspace again does not call create',
     `      const line = \`\${messages.workspaceAlreadyHere}: \${title} — \${path}\`
-      await this.answerCall(callbackId, messages.workspaceAlreadyHere)
+      await this.answerCall(callbackId, line)
       await this.dismiss(update.chatId, update.messageId, line)`,
     `      const line = \`\${messages.workspaceAlreadyHere}: \${title} — \${path}\`
       await this.answerCall(callbackId, messages.workspaceAlreadyHere)
-      await this.replace(update, line)`,
+      await this.editPlain(update.chatId, update.messageId, line, null)`,
   ),
   botMutation(
     'bot-runtime.js',
@@ -105,21 +109,21 @@ const botMutations = [
     'model list stays after a choice',
     'a model choice removes the list',
     '    await this.dismiss(update.chatId, update.messageId, okLine)',
-    '    await this.replace(update, okLine)',
+    '    await this.editPlain(update.chatId, update.messageId, okLine, null)',
   ),
   botMutation(
     'bot-runtime.js',
     'fast list stays after a choice',
     'fast mode removes the model list',
-    '    await this.dismiss(update.chatId, update.messageId, `${label}: ${menu.entry.model.name}`)',
-    '    await this.replace(update, `${label}: ${menu.entry.model.name}`)',
+    '    const line = `${label}: ${menu.entry.model.name}`\n    await this.answerCall(callbackId, line)\n    await this.dismiss(update.chatId, update.messageId, line)',
+    '    const line = `${label}: ${menu.entry.model.name}`\n    await this.answerCall(callbackId, line)\n    await this.editPlain(update.chatId, update.messageId, line, null)',
   ),
   botMutation(
     'bot-runtime.js',
     'access list stays after a choice',
     'an access choice removes the list',
     '      await this.dismiss(update.chatId, update.messageId, outcome.text)',
-    '      await this.replace(update, outcome.text)',
+    '      await this.editPlain(update.chatId, update.messageId, outcome.text, null)',
   ),
   botMutation(
     'bot-runtime.js',
@@ -158,6 +162,73 @@ const botMutations = [
     `    const answer = await deleteMessage({ token, chatId, messageId })
     if (!answer.ok) this.warn(\`could not delete \${String(messageId)}: \${answer.description}\`)
     return answer.ok === true`,
+  ),
+  botMutation(
+    'bot-runtime.js',
+    'S5',
+    'a selection screen older than 48 hours collapses',
+    `  async dismiss (chatId, messageId, text) {
+    if (await this.removeMessage(chatId, messageId)) return
+    await this.editPlain(chatId, messageId, text, null)
+  }`,
+    `  async dismiss (chatId, messageId, text) {
+    if (await this.removeMessage(chatId, messageId)) return
+    await this.say(chatId, text)
+    await this.editPlain(chatId, messageId, text, null)
+  }`,
+  ),
+  botMutation(
+    'bot-runtime.js',
+    'S12',
+    'a selection screen older than 48 hours collapses',
+    '    await this.editPlain(chatId, messageId, text, null)',
+    '    await this.editPlain(chatId, messageId, `could not delete\\n${text}`, null)',
+  ),
+  botMutation(
+    'bot-runtime.js',
+    'S14',
+    'turning a chat page does not delete the list',
+    `    await this.answerCall(update.callbackId, undefined)
+    await this.deliver(update.chatId, view.text, view.markup, update.messageId)
+  }
+
+  /**
+   * Draw another page of a workspace list into the message that held the button.`,
+    `    await this.answerCall(update.callbackId, undefined)
+    await this.removeMessage(update.chatId, update.messageId)
+    await this.deliver(update.chatId, view.text, view.markup, update.messageId)
+  }
+
+  /**
+   * Draw another page of a workspace list into the message that held the button.`,
+  ),
+  botMutation(
+    'bot-runtime.js',
+    'chat toast drops the name',
+    'a chosen chat removes the list',
+    '    const line = `${note}: ${shortTitle(picked.title, messages)}`\n    await this.answerCall(callbackId, line)',
+    '    const line = `${note}: ${shortTitle(picked.title, messages)}`\n    await this.answerCall(callbackId, note)',
+  ),
+  botMutation(
+    'bot-runtime.js',
+    'fast toast is empty',
+    'fast mode removes the model list',
+    '    const line = `${label}: ${menu.entry.model.name}`\n    await this.answerCall(callbackId, line)',
+    '    const line = `${label}: ${menu.entry.model.name}`\n    await this.answerCall(callbackId, undefined)',
+  ),
+  botMutation(
+    'bot-runtime.js',
+    'workspace toast drops the name',
+    'a chosen workspace names itself in the toast',
+    '      const line = `${messages.workspaceChosen}: ${title} — ${path}`\n      await this.answerCall(callbackId, line)',
+    '      const line = `${messages.workspaceChosen}: ${title} — ${path}`\n      await this.answerCall(callbackId, messages.workspaceChosen)',
+  ),
+  botMutation(
+    'bot-runtime.js',
+    'fast toast leaks apiKey',
+    'fast mode removes the model list',
+    '    const line = `${label}: ${menu.entry.model.name}`',
+    '    const line = `${label}: ${menu.entry.model.name} apiKey`',
   ),
 ]
 

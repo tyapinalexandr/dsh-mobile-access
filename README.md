@@ -665,10 +665,13 @@ The buttons under the card are unchanged.
 
 Choosing from a list removes that list: chats (including another page), the
 archive, workspaces, models, a thinking level, fast mode, access and its
-confirmation, and agent modes. The bot deletes the message. When Telegram will
-not delete it — the message is older than 48 hours, or the call fails for any
-other reason — the bot edits it down to one short line and does not tell the
-chat, or the log, that the delete failed. Context tiers open by replacing the
+confirmation, and agent modes. The bot deletes the message. The button toast
+names what was chosen: "Now working in" plus the chat title, the same for a
+restored archive chat, "New chat in" plus the workspace name, and fast mode on
+or off plus the model name. When Telegram will not delete the list — the
+message is older than 48 hours, or the call fails for any other reason — the
+bot edits it down to one short line and does not tell the chat, or the log,
+that the delete failed. Turning a page leaves the list where it is. Context tiers open by replacing the
 `/settings` text; the choice writes `/settings` back into that same message.
 Changing the agent mode edits the `/settings` message that opened the list and
 deletes the list. It does not turn the list into a second settings card. A
