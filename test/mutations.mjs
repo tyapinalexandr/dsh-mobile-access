@@ -438,6 +438,19 @@ const mutations = [
     scenarioOnly: '29',
   },
   {
+    id: 'PRE',
+    name: 'pre-existing docked shells ignore first Back',
+    apply (src) {
+      return src.replace(
+        `const peelArm = ++dockedPeelArm;`,
+        `if (remain.every((node) => preExistingOverlays.has(node))) return false;
+						const peelArm = ++dockedPeelArm;`,
+      )
+    },
+    testHint: '29 pre-install docked picker: Back keeps screen on B',
+    scenarioOnly: '29',
+  },
+  {
     id: 'K13',
     name: 'overlay observer not disconnected on stop',
     apply (src) {

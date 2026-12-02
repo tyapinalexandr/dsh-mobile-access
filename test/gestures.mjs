@@ -4247,6 +4247,24 @@ async function test28_command_listbox_overlay_back () {
   )
 }
 async function test29_listbox_not_overlay_static_and_picker () {
+  function mkDockedPicker (host, mode) {
+    const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false', 'aria-label': 'Time' }, host.document, { escapesToClose: 999 })
+    popover.querySelector = (sel) => (sel === '[role="listbox"]' && popover.isConnected ? {} : null)
+    const orig = popover.dispatchEvent.bind(popover)
+    popover.dispatchEvent = (e) => {
+      orig(e)
+      if (e?.key === 'Escape') {
+        const close = () => {
+          popover.disconnect()
+          host.mutate(host.document.documentElement, [{ type: 'childList' }])
+        }
+        if (mode === 'sync') close()
+        else if (mode === 'micro') queueMicrotask(close)
+      }
+      return true
+    }
+    return popover
+  }
   {
     const { host, ctx, world } = navigationHost({ realisticPopstate: true })
     enableRealisticPopstate(host)
@@ -4314,6 +4332,30 @@ async function test29_listbox_not_overlay_static_and_picker () {
     host.history.back()
     await new Promise((resolve) => setTimeout(resolve, 1300))
     assert.equal(world.session, 'A', 'test 29 picker next Back lands on A')
+    handle.stop()
+  }
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const pre = mkDockedPicker(host, 'micro')
+    host.document.querySelectorAll = overlayList([pre])
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    host.history.back()
+    await settle()
+    await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(pre.isConnected, false, 'test 29 pre-install docked picker: Back closes microtask Escape shell')
+    assert.equal(world.session, 'B', 'test 29 pre-install docked picker: Back keeps screen on B')
+    assert.equal(host.history.state?.place?.session, 'B', 'test 29 pre-install docked picker: history top B')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.equal(world.session, 'A', 'test 29 pre-install docked picker: next Back lands on A')
     handle.stop()
   }
   async function pickerAsyncEscapeBack (withStub) {
@@ -4460,48 +4502,6 @@ async function test29_listbox_not_overlay_static_and_picker () {
     host.history.back()
     await new Promise((resolve) => setTimeout(resolve, 1300))
     assert.equal(world.session, 'A', 'test 29 static non-modal dialog with listbox: peel Back lands on A')
-    handle.stop()
-  }
-  {
-    function mkDockedPicker (host, mode) {
-      const popover = fakeOverlay({ role: 'dialog', 'aria-modal': 'false', 'aria-label': 'Time' }, host.document, { escapesToClose: 999 })
-      popover.querySelector = (sel) => (sel === '[role="listbox"]' && popover.isConnected ? {} : null)
-      const orig = popover.dispatchEvent.bind(popover)
-      popover.dispatchEvent = (e) => {
-        orig(e)
-        if (e?.key === 'Escape') {
-          const close = () => {
-            popover.disconnect()
-            host.mutate(host.document.documentElement, [{ type: 'childList' }])
-          }
-          if (mode === 'sync') close()
-          else if (mode === 'micro') queueMicrotask(close)
-        }
-        return true
-      }
-      return popover
-    }
-    const ua = { isActive: true }
-    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
-    enableRealisticPopstate(host)
-    bind(host)
-    const pre = mkDockedPicker(host, 'micro')
-    host.document.querySelectorAll = overlayList([pre])
-    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
-    act(host, () => { world.session = 'A' })
-    await settle()
-    act(host, () => { world.session = 'B' })
-    await settle()
-    host.history.back()
-    await settle()
-    await new Promise((resolve) => queueMicrotask(() => queueMicrotask(resolve)))
-    await new Promise((resolve) => setTimeout(resolve, 1300))
-    assert.equal(pre.isConnected, false, 'test 29 pre-install docked picker: Back closes microtask Escape shell')
-    assert.equal(world.session, 'B', 'test 29 pre-install docked picker: Back keeps screen on B')
-    assert.equal(host.history.state?.place?.session, 'B', 'test 29 pre-install docked picker: history top B')
-    host.history.back()
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    assert.equal(world.session, 'A', 'test 29 pre-install docked picker: next Back lands on A')
     handle.stop()
   }
   assert.ok(
