@@ -366,10 +366,9 @@ function withSeq (state, seq) {
 }
 
 function createHistory (initial, options = {}) {
-  const stack = [{ state: withSeq(initial ?? null, 0) }]
+  const stack = [{ state: initial ?? null }]
   let index = 0
   let pendingIndex = null
-  let seq = 0
   const applyPendingIndex = () => {
     if (pendingIndex == null) return
     index = pendingIndex
@@ -378,7 +377,7 @@ function createHistory (initial, options = {}) {
   const history = {
     get state () { return stack[index].state },
     get length () { return stack.length },
-    get index () { return index },
+    get _index () { return index },
     pushes: 0,
     replaces: 0,
     lastHref: undefined,
@@ -386,21 +385,14 @@ function createHistory (initial, options = {}) {
     pushState (state, _title, href) {
       history.pushes += 1
       history.lastHref = href
-      seq += 1
       index += 1
       stack.length = index + 1
-      stack[index] = { state: withSeq(state, seq) }
+      stack[index] = { state }
     },
     replaceState (state, _title, href) {
       history.replaces += 1
       history.lastHref = href
-      const incomingSeq = state != null && typeof state === 'object' && typeof state.seq === 'number' ? state.seq : null
-      if (incomingSeq != null && incomingSeq === seq) {
-        stack[index] = { state: withSeq(state, seq) }
-        return
-      }
-      seq += 1
-      stack[index] = { state: withSeq(state, seq) }
+      stack[index] = { state }
     },
     back () {
       history.backCalls.push(index)
@@ -444,7 +436,6 @@ function createHistory (initial, options = {}) {
       }))
     },
   }
-  Object.defineProperty(history, 'index', { get () { return index } })
   history.realisticPopstate = options.realisticPopstate === true
   return history
 }
@@ -457,9 +448,9 @@ function enableRealisticPopstate (host) {
   for (const m of ['go', 'back', 'forward']) {
     const orig = h[m].bind(h)
     h[m] = (...args) => {
-      const before = h.index
+      const before = h._index
       const r = orig(...args)
-      if (h.index !== before) {
+      if (h._index !== before) {
         setTimeout(() => {
           host.dispatch('popstate', { type: 'popstate', state: h.state })
         }, 0)
@@ -2722,6 +2713,7 @@ function nodeMatchesOverlaySelectorPart (node, part) {
   if (p === '[role="menu"]') return node.getAttribute('role') === 'menu'
   if (p === '[data-model-menu]') return node.getAttribute('data-model-menu') != null
   if (p === '[data-trigger-menu]') return node.getAttribute('data-trigger-menu') != null
+  if (p === '[data-menu-material]') return node.getAttribute('data-menu-material') != null
   return false
 }
 
@@ -3285,7 +3277,7 @@ async function test20_menu_pushState_stack () {
   assert.equal(menu.isConnected, false, 'test 20 Back closes menu without leaving app')
   assert.equal(host.history.state.ma, 'nav', 'test 20 after menu Back top is nav on B')
   assert.equal(host.history.state.place.session, 'B', 'test 20 Back after menu stays on session B')
-  assert.ok(host.history.index >= 1, 'test 20 second Back still has history in app')
+  assert.ok(host.history._index >= 1, 'test 20 second Back still has history in app')
   menu.disconnect()
   overlays.length = 0
   host.mutate(host.document.documentElement, [{ type: 'childList' }])
@@ -4153,8 +4145,8 @@ async function test27_nav_back_pause_and_forward () {
     frame.collapsed = false
     const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
     log.length = 0
-    host.dispatch('touchstart', touch(1190, 80))
-    host.dispatch('touchmove', touch(1270, 82))
+    host.dispatch('touchstart', touch(1144, 80))
+    host.dispatch('touchmove', touch(1200, 82))
     assert.deepEqual(log, [], 'test 27 N2 listener: swipe right from right strip does not open R when L is open')
     handle.stop()
   }
@@ -4176,7 +4168,29 @@ async function test28_command_listbox_overlay_back () {
     await settle()
     act(host, () => { world.setRight(true, 'dock-1') })
     await settle()
-    const listbox = fakeOverlay({ 'data-trigger-menu': '' }, host.document, { escapesToClose: 1 })
+    const card = {
+      getAttribute (n) { return n === 'data-composer-card' ? '' : null },
+      parent: null,
+      isConnected: true,
+    }
+    const editor = {
+      isContentEditable: true,
+      escapes: 0,
+      getAttribute (n) { return n === 'role' ? 'textbox' : null },
+      parent: card,
+      isConnected: true,
+      dispatchEvent (event) {
+        host.document.events.push(event)
+        if (event?.key === 'Escape') {
+          editor.escapes += 1
+          listbox.disconnect()
+          host.mutate(host.document.documentElement, [{ type: 'childList' }])
+        }
+        return true
+      },
+    }
+    const listbox = fakeOverlay({ 'data-trigger-menu': '', parent: card }, host.document, { escapesToClose: 99 })
+    host.document.activeElement = editor
     const overlays = [listbox]
     host.document.querySelectorAll = overlayList(overlays)
     host.dispatch('click', { type: 'click', isTrusted: true })
@@ -4187,7 +4201,8 @@ async function test28_command_listbox_overlay_back () {
     const rightBefore = ctx.get('sidebarRight').isExpanded()
     host.history.back()
     await new Promise((resolve) => setTimeout(resolve, 200))
-    assert.equal(listbox.isConnected, false, 'test 28 Back closes command menu overlay')
+    assert.equal(listbox.isConnected, false, 'test 28 Back closes command menu from the editor')
+    assert.ok(editor.escapes > 0, 'test 28 Escape is delivered to the editor, not the menu node')
     assert.equal(world.session, sessionBefore, 'test 28 Back over listbox does not change session')
     assert.equal(ctx.get('sidebarRight').isExpanded(), rightBefore, 'test 28 Back over listbox keeps R on screen')
     assert.equal(host.history.state.place.session, sessionBefore, 'test 28 Back over listbox keeps history session')
@@ -4516,6 +4531,77 @@ async function test29_listbox_not_overlay_static_and_picker () {
     }),
     'test 29 NM rule: non-modal dialog with listbox is gesture overlay',
   )
+  assert.ok(
+    isGestureOverlayNode({
+      getAttribute (n) {
+        if (n === 'role') return 'dialog'
+        if (n === 'aria-modal') return 'false'
+        return null
+      },
+      querySelector (sel) { return sel === '[role="grid"]' ? {} : null },
+      isConnected: true,
+    }),
+    'test 29 DatePicker grid inside a non-modal dialog is a gesture overlay',
+  )
+  assert.equal(
+    isGestureOverlayNode({
+      getAttribute (n) {
+        if (n === 'role') return 'dialog'
+        if (n === 'aria-modal') return 'false'
+        return null
+      },
+      querySelector () { return null },
+      isConnected: true,
+    }),
+    false,
+    'test 29 R6 non-modal dialog without listbox or grid is not a gesture overlay',
+  )
+  assert.ok(
+    isGestureOverlayNode({
+      getAttribute (n) { return n === 'data-menu-material' ? 'translucent' : null },
+      isConnected: true,
+    }),
+    'test 29 MenuSurface data-menu-material is a gesture overlay',
+  )
+}
+async function test30_forward_stub_after_restore () {
+  const clock = installFakeNow()
+  try {
+    const { host, ctx, world } = navigationHost({ realisticPopstate: true })
+    enableRealisticPopstate(host)
+    assert.equal(typeof host.history.index, 'undefined', 'test 30 history has no browser index')
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    const menu = fakeOverlay({ role: 'dialog', 'aria-modal': 'true' }, host.document, { escapesToClose: 1 })
+    host.document.querySelectorAll = overlayList([menu])
+    host.dispatch('click', { type: 'click', isTrusted: true })
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.equal(host.history.state.ma, 'overlay', 'test 30 menu stub is the current entry')
+    host.history.back()
+    await settle()
+    clock.advance(1200)
+    host.history.back()
+    await settle()
+    clock.advance(1200)
+    host.history.forward()
+    await settle()
+    clock.advance(200)
+    const backsBeforeForward = host.history.backCalls.length
+    host.history.forward()
+    await settle()
+    clock.advance(200)
+    assert.ok(host.history.backCalls.length > backsBeforeForward, 'test 30 forward onto overlay stub bounces')
+    assert.notEqual(host.history.state.ma, 'overlay', 'test 30 forward does not stay on the stub')
+    assert.equal(menu.isConnected, false, 'test 30 stub forward does not leave the menu open')
+    handle.stop()
+  } finally {
+    clock.restore()
+  }
 }
 async function runGestureTests () {
   const only = SCENARIO_ONLY
@@ -4543,6 +4629,7 @@ async function runGestureTests () {
       27: () => test27_nav_back_pause_and_forward(),
       28: () => test28_command_listbox_overlay_back(),
       29: () => test29_listbox_not_overlay_static_and_picker(),
+      30: () => test30_forward_stub_after_restore(),
     }
     const run = runners[only]
     assert.ok(typeof run === 'function', `unknown GESTURES_SCENARIO ${only}`)
@@ -4568,6 +4655,7 @@ async function runGestureTests () {
       ['27', () => test27_nav_back_pause_and_forward()],
       ['28', () => test28_command_listbox_overlay_back()],
       ['29', () => test29_listbox_not_overlay_static_and_picker()],
+      ['30', () => test30_forward_stub_after_restore()],
     ]
     const failures = []
     for (const [id, run] of slices) {
@@ -4603,7 +4691,9 @@ async function runGestureTests () {
   await test26_sidebarRight_lifecycle()
   await test27_nav_back_pause_and_forward()
   await test28_command_listbox_overlay_back()
+  await test07_xterm_gesture_veto()
   await test29_listbox_not_overlay_static_and_picker()
+  await test30_forward_stub_after_restore()
   await test_edge_close_R_middle_and_anywhere_both_open()
   await test25_overlayLifecycle()
   await test12_tabChip_capture()

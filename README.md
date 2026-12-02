@@ -390,7 +390,10 @@ saving the bot token or the account list cannot change them.
   overlay) before the main place changes. Each overlay adds a same-URL
   `ma: "overlay"` history stub with depth and `seq`; closing the layer removes
   matching stubs with `history.go` while a short swallow window keeps stray
-  `popstate` events from applying navigation. On a wide window, when both panels
+  `popstate` events from applying navigation. While that window is active (about a
+  second after Back on an overlay), non-printable keys — browser Back, Escape, Tab,
+  arrows, Backspace, Enter, and Ctrl/Cmd chords — do not reach the field. Letters
+  and digits still do. On a wide window, when both panels
   are open, a left swipe from the middle still closes the left column first
   (plan M1 — intentional). The right session panel's left 28px is the
   guaranteed close strip on narrow screens. If `sidebarRight` appears late

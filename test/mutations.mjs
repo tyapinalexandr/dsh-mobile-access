@@ -305,8 +305,12 @@ const mutations = [
     apply (src) {
       return src.replace(
         `if (role === "dialog" && modal !== "true") {
-				// ClockPicker and similar: one non-modal dialog hosts several listbox columns.
-				if (typeof node.querySelector === "function" && node.querySelector('[role="listbox"]') != null) return true;
+				// ClockPicker listboxes and the DatePicker grid sit in one non-modal dialog.
+				// A dialog with neither (ContextMeter, StatsPills) is not an overlay.
+				if (typeof node.querySelector === "function") {
+					if (node.querySelector('[role="listbox"]') != null) return true;
+					if (node.querySelector('[role="grid"]') != null) return true;
+				}
 			}
 			`,
         '',
@@ -314,6 +318,33 @@ const mutations = [
     },
     testHint: '29',
     scenarioOnly: '29',
+  },
+  {
+    id: 'R6',
+    name: 'any non-modal dialog is an overlay',
+    apply (src) {
+      return src.replace(
+        `if (typeof node.querySelector === "function") {
+					if (node.querySelector('[role="listbox"]') != null) return true;
+					if (node.querySelector('[role="grid"]') != null) return true;
+				}`,
+        'return true; /* R6 */',
+      )
+    },
+    testHint: '29',
+    scenarioOnly: '29',
+  },
+  {
+    id: 'K3d',
+    name: 'replaceState stamps a fresh seq',
+    apply (src) {
+      return src.replace(
+        'const keepExisting = method === "replaceState" && Number.isFinite(existingSeq);',
+        'const keepExisting = false; /* K3d */',
+      )
+    },
+    testHint: '30',
+    scenarioOnly: '30',
   },
   {
     id: 'DSEL',
@@ -786,6 +817,17 @@ function runGestures (scenarioOnly) {
     encoding: 'utf8',
     timeout: 120000,
   })
+}
+
+const baselineScenarios = [...new Set(mutations.map((mut) => mut.scenarioOnly).filter(Boolean))]
+for (const scenario of baselineScenarios) {
+  const result = runGestures(scenario)
+  if (result.status !== 0) {
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
+    console.error(`baseline scenario ${scenario} failed on the original client.js`)
+    console.error(output.slice(-2000))
+    process.exit(1)
+  }
 }
 
 const rows = []

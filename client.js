@@ -1552,7 +1552,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return x >= w - RIGHT_PANEL_EDGE_PX;
 		}
 
-		const OVERLAY_SELECTOR = '[role="dialog"], [data-menu-popup], [role="menu"], [data-model-menu], [data-trigger-menu]';
+		const OVERLAY_SELECTOR = '[role="dialog"], [data-menu-popup], [role="menu"], [data-model-menu], [data-trigger-menu], [data-menu-material]';
 
 		/** @param {object | null | undefined} node */
 		function isGestureOverlayNode(node) {
@@ -1573,8 +1573,16 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				return true;
 			}
 			if (role === "dialog" && modal !== "true") {
-				// ClockPicker and similar: one non-modal dialog hosts several listbox columns.
-				if (typeof node.querySelector === "function" && node.querySelector('[role="listbox"]') != null) return true;
+				// ClockPicker listboxes and the DatePicker grid sit in one non-modal dialog.
+				// A dialog with neither (ContextMeter, StatsPills) is not an overlay.
+				if (typeof node.querySelector === "function") {
+					if (node.querySelector('[role="listbox"]') != null) return true;
+					if (node.querySelector('[role="grid"]') != null) return true;
+				}
+			}
+			if (typeof node.getAttribute === "function" && node.getAttribute("data-menu-material") != null) {
+				// MenuSurface (PopupSelect and other menus) publishes no role of its own.
+				return true;
 			}
 			return false;
 		}
@@ -2381,9 +2389,12 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
 				const modal = typeof node.getAttribute === "function" ? node.getAttribute("aria-modal") : null;
 				if (role !== "dialog" || modal === "true") return false;
-				return typeof node.querySelector === "function" && node.querySelector('[role="listbox"]') != null;
+				return typeof node.querySelector === "function" && (
+					node.querySelector('[role="listbox"]') != null
+					|| node.querySelector('[role="grid"]') != null
+				);
 			};
-			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-trigger-menu", "data-shortcut-modal"];
+			const OVERLAY_ATTRS = ["role", "aria-modal", "data-menu-popup", "data-model-menu", "data-trigger-menu", "data-menu-material", "data-shortcut-modal"];
 			const domNodes = () => topLevelGestureOverlays(doc);
 			const domCount = () => domNodes().length;
 			const activatedAt = () => Number(hooks.getActivatedAt?.() ?? 0);
@@ -2504,6 +2515,22 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					overlayMarks = Math.max(0, overlayMarks - k);
 				}, 0);
 			};
+			const isEditableTarget = (node) => {
+				if (node == null || typeof node !== "object") return false;
+				if (node.isContentEditable === true || node.isContentEditable === "true") return true;
+				const tag = String(node.tagName ?? "").toLowerCase();
+				if (tag === "textarea" || tag === "input") return true;
+				return typeof node.getAttribute === "function" && node.getAttribute("role") === "textbox";
+			};
+			const nodeInsideMarker = (node, attr) => {
+				const seen = new Set();
+				for (let current = node; current != null; current = parentOf(current)) {
+					if (seen.has(current)) return false;
+					seen.add(current);
+					if (typeof current.getAttribute === "function" && current.getAttribute(attr) != null) return true;
+				}
+				return false;
+			};
 			const closeOverlayEscape = () => {
 				const nodes = domNodes();
 				const top = nodes.length > 0 ? nodes[nodes.length - 1] : null;
@@ -2519,6 +2546,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (!inside) target = top;
 				} else if (top != null) {
 					target = top;
+				}
+				if (top != null && nodeInsideMarker(top, "data-composer-card")) {
+					const active = doc?.activeElement ?? null;
+					if (isEditableTarget(active)) target = active;
 				}
 				const ViewEvent = doc.defaultView?.KeyboardEvent ?? globalThis.KeyboardEvent;
 				const before = domCount();
@@ -3419,10 +3450,12 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const remember = (next, method, ma = "nav", extra = {}) => {
 				const fn = history?.[method];
 				if (typeof fn !== "function") return;
-				const preserveSeq = extra.preserveSeq === true;
-				if (!preserveSeq) histSeq += 1;
+				const existingSeq = Number(history?.state?.seq);
+				const keepExisting = method === "replaceState" && Number.isFinite(existingSeq);
+				if (!keepExisting && extra.preserveSeq !== true) histSeq += 1;
+				const seq = keepExisting ? existingSeq : histSeq;
 				const payloadPlace = ma === "nav" ? next : placeRef.current;
-				const payload = { ma, place: payloadPlace, seq: histSeq };
+				const payload = { ma, place: payloadPlace, seq };
 				if (ma === "overlay") payload.depth = extra.depth ?? 1;
 				try {
 					fn.call(history, payload, "", view.location?.href ?? "");
@@ -3430,8 +3463,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						place = next;
 						placeRef.current = next;
 					}
-					overlayBack.noteSeq(histSeq);
-					curSeq = Number(history?.state?.seq ?? histSeq);
+					overlayBack.noteSeq(seq);
+					curSeq = Number(history?.state?.seq ?? seq);
 					if (method === "pushState") historyIndex += 1;
 					else if (typeof history?.index === "number") historyIndex = history.index;
 				} catch {
