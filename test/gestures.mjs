@@ -3900,35 +3900,6 @@ async function test25_overlayLifecycle () {
   {
     const clock = installFakeNow()
     try {
-      const { host: hostK10, ctx: ctxK10, world: worldK10 } = navigationHost()
-      bind(hostK10)
-      const handleK10 = installNavigationGestures(ctxK10, flagsWith('backInApp'), hostK10)
-      act(hostK10, () => { worldK10.session = 'A' })
-      await settle()
-      act(hostK10, () => { worldK10.session = 'B' })
-      await settle()
-      const expectSeqK10 = hostK10.history.state.seq
-      const staleNav = {
-        ma: 'nav',
-        place: { ...hostK10.history.state.place, session: 'A' },
-        seq: expectSeqK10 - 3,
-      }
-      hostK10.dispatch('popstate', { type: 'popstate', state: staleNav })
-      await settle()
-      const pushesAfterStale = hostK10.history.pushes
-      clock.advance(1000)
-      await settle()
-      act(hostK10, () => { worldK10.session = 'C' })
-      await settle()
-      assert.equal(hostK10.history.pushes, pushesAfterStale, 'test 25 K10 stale seq refills swallow at 1s so session C stays deferred')
-      handleK10.stop()
-    } finally {
-      clock.restore()
-    }
-  }
-  {
-    const clock = installFakeNow()
-    try {
       const hostLate = createHost()
       bind(hostLate)
       const handleLate = installNavigationGestures(layoutCtx([]), flagsWith('backInApp'), hostLate)
@@ -3986,6 +3957,127 @@ async function test25_overlayLifecycle () {
     }
   }
 }
+async function test27_nav_back_pause_and_forward () {
+  for (const gap of [1100, 1300, 1800]) {
+    const { host, ctx, world } = navigationHost({ realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    act(host, () => { world.session = 'A' })
+    await settle()
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, gap))
+    assert.equal(
+      world.session,
+      host.history.state.place.session,
+      `test 27 N1 Back pause ${gap}ms then stack: screen matches history after first Back`,
+    )
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(
+      world.session,
+      host.history.state.place.session,
+      `test 27 N1 Back pause ${gap}ms: second Back applies to screen`,
+    )
+    handle.stop()
+  }
+  {
+    const gap = 1300
+    const { host, ctx, world } = navigationHost({ realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    act(host, () => { world.session = 'A' })
+    await settle()
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, gap))
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, gap))
+    assert.equal(world.session, host.history.state.place.session, 'test 27 N1 Back Back pause: screen matches history before Forward')
+    host.history.forward()
+    await new Promise((resolve) => setTimeout(resolve, gap))
+    assert.equal(world.session, host.history.state.place.session, 'test 27 N1 first Forward applies to screen')
+    host.history.forward()
+    await new Promise((resolve) => setTimeout(resolve, gap))
+    assert.equal(world.session, host.history.state.place.session, 'test 27 N1 second Forward applies to screen')
+    handle.stop()
+  }
+  {
+    const clock = installFakeNow()
+    try {
+      const { host, ctx, world } = navigationHost()
+      bind(host)
+      const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+      act(host, () => { world.session = 'A' })
+      await settle()
+      act(host, () => { world.session = 'B' })
+      await settle()
+      const pushesBeforeStale = host.history.pushes
+      const staleNav = {
+        ma: 'nav',
+        place: { ...host.history.state.place, session: 'A' },
+        seq: (host.history.state.seq ?? 0) - 3,
+      }
+      host.dispatch('popstate', { type: 'popstate', state: staleNav })
+      await settle()
+      clock.advance(1000)
+      await settle()
+      act(host, () => { world.session = 'C' })
+      await settle()
+      assert.ok(
+        host.history.pushes > pushesBeforeStale,
+        'test 27 N1 stale seq pop does not spuriously swallow so session C records',
+      )
+      handle.stop()
+    } finally {
+      clock.restore()
+    }
+  }
+  assert.equal(
+    panelSwipeAction(
+      { narrow: false, L: 'open', R: 'shut', session: true },
+      { direction: 'right', startX: 1190, width: 1200, mode: 'anywhere' },
+    ),
+    null,
+    'test 27 N2 anywhere wide L open swipe right from right strip does not open R',
+  )
+  {
+    const frame = makeShell({ collapsed: false, drawer: false })
+    let rightOpen = false
+    const log = []
+    const host = createHost({ width: 1200, coarse: true, query: (sel) => frame.query(sel) })
+    const ctx = {
+      get (name) {
+        if (name === 'layout') return { toggleSidebar () { log.push('toggle') } }
+        if (name === 'sidebarRight') {
+          return {
+            isExpanded: () => rightOpen,
+            toggleExpanded () { log.push('toggleR'); rightOpen = !rightOpen },
+            mounted: { getSnapshot: () => true, subscribe: () => () => {} },
+          }
+        }
+        if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { A: { id: 'A', retainedBy: { mainView: 1 } } } }), subscribe: () => () => {} } }
+        return undefined
+      },
+    }
+    bind(host)
+    frame.collapsed = false
+    const handle = installNavigationGestures(ctx, flagsWith('swipeAnywhere'), host)
+    log.length = 0
+    host.dispatch('touchstart', touch(1190, 80))
+    host.dispatch('touchmove', touch(1270, 82))
+    assert.deepEqual(log, [], 'test 27 N2 listener: swipe right from right strip does not open R when L is open')
+    handle.stop()
+  }
+}
 async function runGestureTests () {
   const only = SCENARIO_ONLY
   if (only) {
@@ -4009,6 +4101,7 @@ async function runGestureTests () {
       24: () => test24_overlay_pop_and_guide_step(),
       25: () => test25_overlayLifecycle(),
       26: () => test26_sidebarRight_lifecycle(),
+      27: () => test27_nav_back_pause_and_forward(),
     }
     const run = runners[only]
     assert.ok(typeof run === 'function', `unknown GESTURES_SCENARIO ${only}`)
@@ -4031,6 +4124,7 @@ async function runGestureTests () {
       ['24', () => test24_overlay_pop_and_guide_step()],
       ['25', () => test25_overlayLifecycle()],
       ['26', () => test26_sidebarRight_lifecycle()],
+      ['27', () => test27_nav_back_pause_and_forward()],
     ]
     const failures = []
     for (const [id, run] of slices) {
@@ -4064,6 +4158,7 @@ async function runGestureTests () {
   await test22_forward_overlay_and_untrusted()
   await test24_overlay_pop_and_guide_step()
   await test26_sidebarRight_lifecycle()
+  await test27_nav_back_pause_and_forward()
   await test_edge_close_R_middle_and_anywhere_both_open()
   await test25_overlayLifecycle()
   await test12_tabChip_capture()

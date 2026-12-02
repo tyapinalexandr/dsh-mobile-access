@@ -25,7 +25,10 @@ function testLabelFromOutput (output, hint) {
 function hintMatches (label, hint) {
   const hints = String(hint ?? '').split('|').map((h) => h.trim()).filter(Boolean)
   if (hints.length === 0) return true
-  return hints.some((h) => label.includes(`test ${h}`))
+  return hints.some((h) => {
+    const escaped = h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`test ${escaped}(?:[^0-9]|$)`).test(label)
+  })
 }
 
 const clientPath = fileURLToPath(new URL('../client.js', import.meta.url))
@@ -190,23 +193,80 @@ const mutations = [
     scenarioOnly: '18',
   },
   {
-    id: 'K10',
-    name: 'late pop seq swallow disabled',
+    id: 'N1late',
+    name: 'late pop seq swallow refill (removed in r2)',
     apply (src) {
-      return src.replace(
-        `if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
+      let out = src.replace(
+        '\t\t\tconst tryConsumePop = (arrived, meta) => {',
+        '\t\t\tlet latePopTimer = null;\n\t\t\tconst tryConsumePop = (arrived, meta) => {',
+      )
+      out = out.replace(
+        `\t\t\t\t\ttry {
+\t\t\t\t\t\thistory?.forward?.();
+\t\t\t\t\t} catch {
+\t\t\t\t\t\t// ignore
+\t\t\t\t\t}
+\t\t\t\t\treturn true;
+\t\t\t\t}
+\t\t\t\treturn false;
+\t\t\t};`,
+        `\t\t\t\t\ttry {
+\t\t\t\t\t\thistory?.forward?.();
+\t\t\t\t\t} catch {
+\t\t\t\t\t\t// ignore
+\t\t\t\t\t}
+\t\t\t\t\treturn true;
+\t\t\t\t}
+\t\t\t\tif (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
 \t\t\t\t\tif (latePopTimer != null) clearTimeout(latePopTimer);
 \t\t\t\t\tconst expectAtPop = expectSeq;
 \t\t\t\t\tlatePopTimer = setTimeout(() => {
 \t\t\t\t\t\tif (Number(history?.state?.seq ?? 0) !== expectAtPop) bumpSwallow(1);
 \t\t\t\t\t\tlatePopTimer = null;
 \t\t\t\t\t}, 1000);
-\t\t\t\t}`,
-        '/* K10 late pop */',
+\t\t\t\t}
+\t\t\t\treturn false;
+\t\t\t};`,
+      )
+      out = out.replace(
+        `stop: () => {
+\t\t\t\t\tobserver.disconnect();
+\t\t\t\t\tstopKeys();
+\t\t\t\t\tclearSwallowTimer();
+\t\t\t\t\toverlayMarks = 0;`,
+        `stop: () => {
+\t\t\t\t\tobserver.disconnect();
+\t\t\t\t\tstopKeys();
+\t\t\t\t\tclearSwallowTimer();
+\t\t\t\t\tif (latePopTimer != null) clearTimeout(latePopTimer);
+\t\t\t\t\toverlayMarks = 0;`,
+      )
+      return out
+    },
+    testHint: '27',
+    scenarioOnly: '27',
+  },
+  {
+    id: 'N2anywhere',
+    name: 'anywhere right strip opens R on swipe right',
+    apply (src) {
+      return src.replace(
+        `if (direction === "right" && fromRightEdge && leaveToSystemForward(facts, startX, width)) return null;
+\t\t\treturn action;
+\t\t}`,
+        `if (direction === "right" && fromRightEdge && leaveToSystemForward(facts, startX, width)) return null;
+\t\t\tlet next = action;
+\t\t\tconst { session, R } = state;
+\t\t\tif (next == null && session && (R === "shut" || R === "none") && direction === "right" && fromRightEdge
+\t\t\t\t&& !leaveToSystemForward(facts, startX, width)) {
+\t\t\t\tnext = "openR";
+\t\t\t}
+\t\t\treturn next;
+\t\t}`,
       )
     },
-    testHint: '25',
-    scenarioOnly: '25',
+    testHint: '27',
+    scenarioOnly: '27',
   },
   {
     id: 'K13',
@@ -407,8 +467,12 @@ const mutations = [
     name: 'guide restore uses tab id not kind',
     apply (src) {
       return src.replace(
-        'if (tab.kind === "guide") service.openTab("guide");',
-        'if (tab.kind === "guide") service.openTab(tab.id); /* V4 */',
+        `if (typeof service.openTab === "function" && tab.kind === "guide") {
+\t\t\t\t\t\tservice.openTab("guide");
+\t\t\t\t\t}`,
+        `if (typeof service.openTab === "function" && tab.kind === "guide") {
+\t\t\t\t\t\tservice.openTab(tab.id); /* V4 */
+\t\t\t\t\t}`,
       )
     },
     testHint: '13',

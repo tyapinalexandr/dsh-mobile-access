@@ -665,6 +665,11 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   assert.match(gesture, /TOUCH_MIN_RUN_PX/, 'a flick shorter than a real swipe must not count')
   assert.match(gesture, /TOUCH_DIRECTION_RATIO/, 'and neither must a mostly vertical drag')
   assert.match(gesture, /touchcancel/, 'a gesture the browser cancels must be dropped')
+  assert.equal(
+    (gesture.match(/\blisten\(/g) ?? []).length,
+    (gesture.match(/removeEventListener/g) ?? []).length,
+    'every gesture listener is removed again',
+  )
   assert.match(client, /"mobile-access: drawer swipe"/, 'and the effect is mounted')
 }
 

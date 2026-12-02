@@ -2583,7 +2583,6 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (typeof event.preventDefault === "function") event.preventDefault();
 			};
 			const stopKeys = listen(win, "keydown", swallowKeys, capture);
-			let latePopTimer = null;
 			const tryConsumePop = (arrived, meta) => {
 				const forward = meta?.forward === true;
 				if (arrived?.ma === "overlay" && forward) {
@@ -2634,14 +2633,6 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					}
 					return true;
 				}
-				if (arrived?.ma === "nav" && typeof arrived.seq === "number" && arrived.seq !== expectSeq) {
-					if (latePopTimer != null) clearTimeout(latePopTimer);
-					const expectAtPop = expectSeq;
-					latePopTimer = setTimeout(() => {
-						if (Number(history?.state?.seq ?? 0) !== expectAtPop) bumpSwallow(1);
-						latePopTimer = null;
-					}, 1000);
-				}
 				return false;
 			};
 			return {
@@ -2655,7 +2646,6 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					observer.disconnect();
 					stopKeys();
 					clearSwallowTimer();
-					if (latePopTimer != null) clearTimeout(latePopTimer);
 					overlayMarks = 0;
 					swallow = 0;
 					pendingOverlays.length = 0;
@@ -2868,13 +2858,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (leaveToSystemForward(facts, startX, width)) return null;
 			if (fromEdge === true && direction === "right" && edgeSwipeOff === true) return null;
 			if (direction === "right" && fromRightEdge && leaveToSystemForward(facts, startX, width)) return null;
-			let next = action;
-			const { session, R } = state;
-			if (next == null && session && (R === "shut" || R === "none") && direction === "right" && fromRightEdge
-				&& !leaveToSystemForward(facts, startX, width)) {
-				next = "openR";
-			}
-			return next;
+			return action;
 		}
 
 		/**
@@ -3092,9 +3076,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			if (wantOpen && tab != null) {
 				try {
 					if (typeof service.focus === "function" && tab.id != null) service.focus(tab.id);
-					if (typeof service.openTab === "function") {
-						if (tab.kind === "guide") service.openTab("guide");
-						else if (tab.id != null) service.openTab(tab.id);
+					if (typeof service.openTab === "function" && tab.kind === "guide") {
+						service.openTab("guide");
 					}
 				} catch {
 					// Unknown tab id.
