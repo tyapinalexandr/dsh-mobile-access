@@ -445,7 +445,28 @@ function createHistory (initial, options = {}) {
     },
   }
   Object.defineProperty(history, 'index', { get () { return index } })
+  history.realisticPopstate = options.realisticPopstate === true
   return history
+}
+
+/** Each go/back/forward that moves the history index delivers popstate like a browser. */
+function enableRealisticPopstate (host) {
+  const h = host.history
+  if (h._realisticPopstate) return
+  h._realisticPopstate = true
+  for (const m of ['go', 'back', 'forward']) {
+    const orig = h[m].bind(h)
+    h[m] = (...args) => {
+      const before = h.index
+      const r = orig(...args)
+      if (h.index !== before) {
+        setTimeout(() => {
+          host.dispatch('popstate', { type: 'popstate', state: h.state })
+        }, 0)
+      }
+      return r
+    }
+  }
 }
 
 function createHost (options = {}) {
@@ -457,7 +478,10 @@ function createHost (options = {}) {
     const index = entries.findIndex((entry) => entry.type === type && entry.fn === fn && captureOf(entry.options) === capture)
     if (index !== -1) entries.splice(index, 1)
   }
-  const history = options.history ?? createHistory(options.initialState)
+  const history = options.history ?? createHistory(options.initialState, {
+    deferGoIndex: options.deferGoIndex === true,
+    realisticPopstate: options.realisticPopstate === true,
+  })
   if (options.popstateAsync === true) history.popstateAsync = true
   const mutationObservers = []
   class FakeMutationObserver {
@@ -560,6 +584,7 @@ function createHost (options = {}) {
       await new Promise((resolve) => queueMicrotask(resolve))
     }
   }
+  if (options.realisticPopstate === true) enableRealisticPopstate(host)
   return host
 }
 
@@ -1085,7 +1110,9 @@ function settingsLedgerHost (rows, activeIndex, buttonCount = rows.length) {
 // only from the first one. Closing the panel is a screen of its own.
 function goBack (host) {
   const step = host.history.back()
-  if (step.exited !== true) host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  if (step.exited !== true && !host.history._realisticPopstate) {
+    host.dispatch('popstate', { type: 'popstate', state: host.history.state })
+  }
   return step
 }
 
@@ -1105,6 +1132,7 @@ function navigationHost (options = {}) {
   }
   const host = createHost({
     history: options.history ?? createHistory(),
+    realisticPopstate: options.realisticPopstate === true,
     width: options.width ?? 390,
     coarse: options.coarse,
     displayMode: options.displayMode,
@@ -2000,10 +2028,21 @@ async function test05_trackpad_quiet_coast () {
     t += 16
   }
   assert.equal(log.filter((x) => x === 'toggleR').length, 1, 'test 5 simwheel ramp 10,25,40,45 opens R once')
-  log.length = 0
   const sessionRoot = { querySelector: (sel) => (sel === '[data-sidebar-right-session]' ? scroller : null) }
   const priorQ = host.document.querySelector
   host.document.querySelector = (sel) => sessionRoot.querySelector(sel) ?? priorQ(sel)
+  log.length = 0
+  let tK1 = 64
+  for (; tK1 <= 520; tK1 += 16) wheel({ deltaX: 20, time: tK1, target: scroller })
+  for (let i = 0; i < 10; i += 1) {
+    wheel({ deltaX: -10, time: tK1, target: null })
+    tK1 += 16
+  }
+  assert.equal(
+    log.filter((x) => x === 'toggleR').length,
+    0,
+    'test 5 K1 fed scroller ticks extend quiet; small reverse ticks do not close R',
+  )
   log.length = 0
   let coast = 45
   for (let i = 0; i < 14; i += 1) {
@@ -2990,28 +3029,54 @@ async function test18_m4_userActivation_false () {
 }
 async function test19_overlay_close_go_minus_one_swallow () {
   {
-    const { host, ctx, world } = navigationHost({ userActivation: { isActive: false } })
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
     bind(host)
     const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
     act(host, () => { world.session = 'A' })
     await settle()
-    const orphan = fakeOverlay({}, host.document)
-    const overlays = [orphan]
-    host.document.querySelectorAll = overlayList(overlays)
-    host.mutate(host.document.documentElement, [{ type: 'childList' }])
-    await settle()
-    const fwdBefore = host.history.forwardCalls.length
-    goBack(host)
-    host.dispatch('popstate', { type: 'popstate', state: host.history.state })
-    await settle()
-    assert.ok(host.history.forwardCalls.length > fwdBefore, 'test 19 V1 overlay open without stub calls history.forward on Back pop')
-    const pushesOrphan = host.history.pushes
     act(host, () => { world.session = 'B' })
     await settle()
-    assert.equal(host.history.pushes, pushesOrphan, 'test 19 V1 bumpSwallow(2) defers session B while orphan overlay swallow active')
-    act(host, () => { world.session = 'C' })
+    ua.isActive = false
+    const orphan = fakeOverlay({}, host.document, { escapesToClose: 1 })
+    host.document.querySelectorAll = overlayList([orphan])
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
     await settle()
-    assert.equal(host.history.pushes, pushesOrphan, 'test 19 V1 bumpSwallow(2) still defers session C until swallow ends')
+    assert.equal(host.history.state.ma, 'nav', 'test 19 P2 orphan overlay has no stub')
+    ua.isActive = true
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 1300))
+    assert.equal(orphan.isConnected, false, 'test 19 P2 orphan closed')
+    assert.equal(world.session, 'B', 'test 19 P2 screen stays B after orphan Back')
+    assert.equal(host.history.state.place.session, 'B', 'test 19 P2 history top matches screen B after orphan close')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(world.session, 'A', 'test 19 P2 next user Back lands on A')
+    handle.stop()
+  }
+  {
+    const ua = { isActive: true }
+    const { host, ctx, world } = navigationHost({ userActivation: ua, realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    ua.isActive = false
+    const orphan = fakeOverlay({}, host.document, { escapesToClose: 1 })
+    host.document.querySelectorAll = overlayList([orphan])
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    ua.isActive = true
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(host.history.state.place.session, 'B', 'test 19 P2b history top B after orphan close')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(world.session, 'A', 'test 19 P2b quick second Back (80ms) lands on A, not swallowed')
     handle.stop()
   }
   const { host, ctx, world } = navigationHost()
@@ -3084,6 +3149,35 @@ async function test19_overlay_close_go_minus_one_swallow () {
     assert.equal(h.history.pushes, before + 1, 'test 19 K8b swallow decremented on consumed pop so deferred C records')
     hd.stop()
   }
+  {
+    const { host, ctx, world } = navigationHost({ realisticPopstate: true })
+    enableRealisticPopstate(host)
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.session = 'B' })
+    await settle()
+    const list = []
+    for (let i = 0; i < 2; i += 1) {
+      list.push(fakeOverlay({}, host.document))
+      host.document.querySelectorAll = overlayList(list)
+      host.dispatch('click', { type: 'click', isTrusted: true })
+      host.mutate(host.document.documentElement, [{ type: 'childList' }])
+      await settle()
+    }
+    assert.equal(host.history.places().filter((row) => row.ma === 'overlay').length, 2, 'test 19 P6 two overlay stubs')
+    for (const d of list) d.disconnect()
+    list.length = 0
+    host.document.querySelectorAll = overlayList(list)
+    host.mutate(host.document.documentElement, [{ type: 'childList' }])
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(host.history.state.place.session, 'B', 'test 19 P6 back on nav B after closing two overlays')
+    host.history.back()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(world.session, 'A', 'test 19 P6 user Back ~100ms after two overlays closed together lands on A')
+    handle.stop()
+  }
 }
 async function test20_menu_pushState_stack () {
   const { host, ctx, world } = navigationHost()
@@ -3128,6 +3222,37 @@ async function test20_menu_pushState_stack () {
   await new Promise((resolve) => setTimeout(resolve, 1020))
   assert.equal(host.history.state.place.session, 'B', 'test 20 menu close does not peel extra nav step')
   assert.deepEqual(navSessions().filter((s) => s != null), ['A', 'B'], 'test 20 menu stack ends [A,B] nav sessions')
+  {
+    const { host: h2, ctx: c2, world: w2 } = navigationHost()
+    bind(h2)
+    const h2handle = installNavigationGestures(c2, flagsWith('backInApp'), h2)
+    act(h2, () => { w2.session = 'A' })
+    await settle()
+    act(h2, () => { w2.session = 'B' })
+    await settle()
+    const inner = fakeOverlay({ 'data-menu-popup': '' }, h2.document, { escapesToClose: 1 })
+    const outer = fakeOverlay({ 'data-menu-popup': '' }, h2.document, { escapesToClose: 1 })
+    const stack = [inner, outer]
+    h2.document.querySelectorAll = overlayList(stack)
+    h2.dispatch('click', { type: 'click', isTrusted: true })
+    h2.mutate(h2.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    h2.dispatch('click', { type: 'click', isTrusted: true })
+    h2.mutate(h2.document.documentElement, [{ type: 'childList' }])
+    await settle()
+    assert.equal(h2.history.places().filter((r) => r.ma === 'overlay').length, 2, 'test 20 B1o nested overlay stubs')
+    const goBefore = h2.history.goCalls.length
+    goBack(h2)
+    h2.dispatch('popstate', { type: 'popstate', state: h2.history.state })
+    await settle()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(h2.history.goCalls.length, goBefore, 'test 20 B1o overlay pop popHandledOverlayClose suppresses duplicate go after stub Back')
+    assert.equal(h2.history.state.ma, 'overlay', 'test 20 B1o Back from outer stub lands on inner stub')
+    assert.equal(h2.history.state.place.session, 'B', 'test 20 B1o inner stub keeps session B')
+    assert.equal(outer.isConnected, false, 'test 20 B1o outer menu closed')
+    assert.ok(inner.isConnected || h2.history.places().filter((r) => r.ma === 'overlay').length >= 1, 'test 20 B1o stack still has overlay depth after outer Back')
+    h2handle.stop()
+  }
   handle.stop()
 }
 async function test21_go_race_new_place () {
@@ -3273,7 +3398,7 @@ async function test26_sidebarRight_lifecycle () {
     const seqBefore = host.history.state?.seq ?? 0
     await new Promise((resolve) => setTimeout(resolve, 520))
     assert.ok(polls >= 3, 'test 26 late sidebarRight polling')
-    assert.ok(host.history.replaces >= 1, 'test 26 V3 retry syncs place after sidebarRight mounts')
+    assert.ok(host.history.replaces >= 1, 'test 26 late sidebarRight polling syncs place after service mounts')
     assert.equal(host.history.state?.seq, seqBefore, 'test 26 replaceState when sidebar appears preserves seq')
     handle.stop()
   }
@@ -3490,6 +3615,29 @@ async function test26_sidebarRight_lifecycle () {
     assert.ok(toggleCalls >= 1, 'test 26 applyNavigationPlace toggles R when service appears on Back')
     handle.stop()
   }
+  {
+    const { host, ctx, world } = navigationHostRight({ rightOpen: false })
+    let hidden = false
+    const prior = ctx.get.bind(ctx)
+    ctx.get = (name) => (name === 'sidebarRight' && hidden ? undefined : prior(name))
+    bind(host)
+    const handle = installNavigationGestures(ctx, flagsWith('backInApp'), host)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    act(host, () => { world.session = 'A' })
+    await settle()
+    act(host, () => { world.setRight(true, 'dock-1') })
+    await settle()
+    act(host, () => { world.setRight(false) })
+    await settle()
+    assert.equal(prior('sidebarRight').isExpanded(), false, 'test 26 P3 R shut before Back')
+    hidden = true
+    goBack(host)
+    await settle()
+    hidden = false
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    assert.equal(prior('sidebarRight').isExpanded(), true, 'test 26 P3 Back to R-open step reopens R when service returns')
+    handle.stop()
+  }
 }
 async function test_edge_close_R_middle_and_anywhere_both_open () {
   {
@@ -3633,7 +3781,7 @@ async function test25_overlayLifecycle () {
     const pushesAfter5s = host.history.pushes
     host.mutate(host.document.documentElement, [{ type: 'childList' }])
     await settle()
-    assert.equal(host.history.pushes, pushesAfter5s, 'test 25 V1 swallow 5s decay clears stuck swallow without overlay transition')
+    assert.equal(host.history.pushes, pushesAfter5s, 'test 25 stuck swallow safety after 5s without new overlay transition')
     handle.stop()
   } finally {
     clockSwallow.restore()

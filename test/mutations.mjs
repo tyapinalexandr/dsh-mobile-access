@@ -37,7 +37,7 @@ const mutations = [
     id: 'K1',
     name: 'feedQuiet returns immediately',
     apply (src) {
-      let out = src.replace(
+      return src.replace(
         `const feedQuiet = (event) => {
 \t\t\t\tif (wheelState?.quietUntil == null) return;
 \t\t\t\tconst time = sampleTime(event);
@@ -55,29 +55,6 @@ const mutations = [
 \t\t\t\treturn; /* K1 */
 \t\t\t};`,
       )
-      const start = out.indexOf('function installMenuWheel')
-      const end = out.indexOf('function installSettingsGestures', start)
-      if (start < 0 || end < 0) return src
-      let chunk = out.slice(start, end)
-      chunk = chunk.replace(
-        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
-\t\t\t\t\tfeedQuiet(event);
-\t\t\t\t\treturn;
-\t\t\t\t}`,
-        `if (hint !== undefined && scrollableAncestor(target, hint) != null) {
-\t\t\t\t\twheelState = null; /* K1 scroller */
-\t\t\t\t}`,
-      )
-      chunk = chunk.replace(
-        `if (scrollableAncestor(target, undefined) != null) {
-\t\t\t\t\tfeedQuiet(event);
-\t\t\t\t\treturn;
-\t\t\t\t}`,
-        `if (scrollableAncestor(target, undefined) != null) {
-\t\t\t\t\twheelState = null; /* K1 scroller */
-\t\t\t\t}`,
-      )
-      return out.slice(0, start) + chunk + out.slice(end)
     },
     testHint: '5',
   },
@@ -271,7 +248,23 @@ const mutations = [
   },
   {
     id: 'B1',
-    name: 'popHandledOverlayClose skipped on overlay pop',
+    name: 'popHandledOverlayClose skipped on no-stub overlay Back',
+    apply (src) {
+      return src.replace(
+        `\t\t\t\t\tpopHandledOverlayClose += 1;
+\t\t\t\t\tcloseOverlayEscape();
+\t\t\t\t\t// Overlay still in the DOM without a history stub`,
+        `\t\t\t\t\t/* B1 */
+\t\t\t\t\tcloseOverlayEscape();
+\t\t\t\t\t// Overlay still in the DOM without a history stub`,
+      )
+    },
+    testHint: '19',
+    scenarioOnly: '19',
+  },
+  {
+    id: 'B1o',
+    name: 'popHandledOverlayClose skipped on overlay stub pop',
     apply (src) {
       return src.replace(
         `if (arrived?.ma === "overlay") {
@@ -280,19 +273,72 @@ const mutations = [
 \t\t\t\t\tcloseOverlayEscape();`,
         `if (arrived?.ma === "overlay") {
 \t\t\t\t\tif (overlayMarks > 0) overlayMarks -= 1;
-\t\t\t\t\t/* B1 */
+\t\t\t\t\t/* B1o */
 \t\t\t\t\tcloseOverlayEscape();`,
-      ).replace(
-        `popHandledOverlayClose += 1;
-\t\t\t\t\t\tcloseOverlayEscape();
-\t\t\t\t\t\tbumpSwallow(1);`,
-        `/* B1 */
-\t\t\t\t\t\tcloseOverlayEscape();
-\t\t\t\t\t\tbumpSwallow(1);`,
       )
     },
     testHint: '20',
     scenarioOnly: '20',
+  },
+  {
+    id: 'V1bump2',
+    name: 'orphan overlay bumpSwallow(2)',
+    apply (src) {
+      return src.replace(
+        `\t\t\t\t\t// Overlay still in the DOM without a history stub: one swallow and
+\t\t\t\t\t// forward() realign the stack without peeling an extra nav entry.
+\t\t\t\t\tbumpSwallow(1);`,
+        `\t\t\t\t\t// Overlay still in the DOM without a history stub: one swallow and
+\t\t\t\t\t// forward() realign the stack without peeling an extra nav entry.
+\t\t\t\t\tbumpSwallow(2); /* V1bump2 */`,
+      )
+    },
+    testHint: '19',
+    scenarioOnly: '19',
+  },
+  {
+    id: 'V1goK',
+    name: 'bumpSwallow(k) when k overlays close',
+    apply (src) {
+      return src.replace(
+        `bumpSwallow(1);
+\t\t\t\t\tif (typeof history?.go === "function") {
+\t\t\t\t\t\ttry {
+\t\t\t\t\t\t\thistory.go(-k);`,
+        `bumpSwallow(k); /* V1goK */
+\t\t\t\t\tif (typeof history?.go === "function") {
+\t\t\t\t\t\ttry {
+\t\t\t\t\t\t\thistory.go(-k);`,
+      )
+    },
+    testHint: '19',
+    scenarioOnly: '19',
+  },
+  {
+    id: 'V3retry',
+    name: 'rightbar mount retries removed',
+    apply (src) {
+      return src.replace(
+        `let rightRetry = 0;
+\t\t\t\tconst retryRight = () => {
+\t\t\t\t\tif (rightRetry >= 4) return;
+\t\t\t\t\trightRetry += 1;
+\t\t\t\t\tif (sidebarRightOf(ctx) == null) {
+\t\t\t\t\t\tsetTimeout(retryRight, 250);
+\t\t\t\t\t\treturn;
+\t\t\t\t\t}
+\t\t\t\t\tconst screenNow = readNavigationPlace(ctx, view);
+\t\t\t\t\tif (screenNow.rightbar === target.rightbar && sameRightbarTab(screenNow.rightbarTab, target.rightbarTab)) return;
+\t\t\t\t\tapplyRightbarPlace(ctx, target);
+\t\t\t\t};
+\t\t\t\tif (missingRight && target.rightbar != null && target.rightbar !== "none") {
+\t\t\t\t\tsetTimeout(retryRight, 250);
+\t\t\t\t}`,
+        '/* V3retry */',
+      )
+    },
+    testHint: '26',
+    scenarioOnly: '26',
   },
   {
     id: 'V3restore',

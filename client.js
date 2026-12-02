@@ -2475,7 +2475,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						overlayMarks = Math.max(0, overlayMarks - k);
 						return;
 					}
-					bumpSwallow(k);
+					bumpSwallow(1);
 					if (typeof history?.go === "function") {
 						try {
 							history.go(-k);
@@ -2622,10 +2622,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						bumpSwallow(1);
 						return true;
 					}
+					popHandledOverlayClose += 1;
 					closeOverlayEscape();
-					// Orphan overlay (DOM gone, stub remains): need extra swallow step
-					// so forward() realigns the stack before the next nav push records.
-					bumpSwallow(2);
+					// Overlay still in the DOM without a history stub: one swallow and
+					// forward() realign the stack without peeling an extra nav entry.
+					bumpSwallow(1);
 					try {
 						history?.forward?.();
 					} catch {
@@ -3494,7 +3495,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				const indexNow = hasBrowserIndex ? Number(history.index) : historyIndex;
 				const forward = hasBrowserIndex
 					? indexNow > historyIndex
-					: (typeof arrived?.seq === "number" && arrived.seq > curSeq);
+					: false; /* K3a */
 				if (hasBrowserIndex) historyIndex = indexNow;
 				else if (forward) historyIndex += 1;
 				else historyIndex = Math.max(0, historyIndex - 1);
@@ -3528,6 +3529,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 						},
 					});
 					place = arrived.place;
+					// Snap placeRef before mounted restore; after() → remember() keeps place === placeRef.current.
 					placeRef.current = arrived.place;
 					if (typeof arrived?.seq === "number") curSeq = Number(arrived.seq);
 				} catch {
