@@ -404,6 +404,31 @@ export async function sendMessage ({ token, chatId, text, replyMarkup, disablePr
 }
 
 /**
+ * Delete one message this bot sent.
+ *
+ * A message older than 48 hours, or any other refusal, comes back as a tagged
+ * failure. The caller decides whether to leave a short line in its place.
+ *
+ * @param options.token - bot token.
+ * @param options.chatId - chat holding the message.
+ * @param options.messageId - message to delete.
+ * @param options.signal - caller cancellation.
+ * @param options.fetchImpl - fetch to use, for tests.
+ * @returns `{ ok: true }` or the tagged failure.
+ */
+export async function deleteMessage ({ token, chatId, messageId, signal, fetchImpl }) {
+  const answer = await callBotApi({
+    token,
+    method: 'deleteMessage',
+    params: { chat_id: chatId, message_id: messageId },
+    signal,
+    fetchImpl,
+  })
+  if (!answer.ok) return answer
+  return { ok: true }
+}
+
+/**
  * Replace the text of a message this bot sent.
  *
  * Telegram refuses an edit whose text did not change, so the caller compares

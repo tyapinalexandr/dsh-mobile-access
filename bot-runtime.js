@@ -74,6 +74,7 @@ import {
   MAX_MESSAGE_LENGTH,
   MAX_RICH_MESSAGE_LENGTH,
   answerCallbackQuery,
+  deleteMessage,
   downloadFile,
   editMessageText,
   getFile,
@@ -1687,6 +1688,7 @@ export class TelegramBot {
       session,
       workspace: workspace === '' ? undefined : workspace,
       model,
+      modelName: typeof known?.name === 'string' && known.name !== '' ? known.name : undefined,
       contextTierLabel,
       contextStatusLine,
       reasoning: reasoningOf(known?.reasoning, model),
@@ -1955,7 +1957,7 @@ export class TelegramBot {
         : await this.accessModeLine(sessionId, messages)
       const text = messages.accessCancelled.replace('{mode}', mode)
       await this.answerCall(update.callbackId, undefined)
-      await this.editPlain(update.chatId, update.messageId, text, null)
+      await this.dismiss(update.chatId, update.messageId, text)
       return
     }
     if (index !== '0' || typeof menu.preset !== 'string') {
@@ -1976,7 +1978,7 @@ export class TelegramBot {
   async reportAccessOutcome (update, outcome, messages) {
     if (outcome.ok) {
       await this.answerCall(update.callbackId, outcome.text)
-      await this.replace(update, outcome.text)
+      await this.dismiss(update.chatId, update.messageId, outcome.text)
       return
     }
     await this.answerCall(update.callbackId, accessPopupText(outcome.text, messages))
@@ -2223,7 +2225,7 @@ export class TelegramBot {
     await this.bind(update.chatId, picked.sessionId)
     const note = menu.archived === true ? messages.archiveRestored : messages.chosen
     await this.answerCall(callbackId, note)
-    await this.replace(update, `${note}: ${shortTitle(picked.title, messages)}`)
+    await this.dismiss(update.chatId, update.messageId, `${note}: ${shortTitle(picked.title, messages)}`)
   }
 
   /** Start a new chat in one workspace and bind this Telegram chat to it. */
@@ -2237,7 +2239,7 @@ export class TelegramBot {
     const home = typeof menu.home === 'string' ? menu.home : homedir()
     if (workspaceStatus(entry) === 'missing-dir') {
       await this.answerCall(callbackId, messages.workspaceMissingDir)
-      await this.replace(update, messages.workspaceMissingDir)
+      await this.dismiss(update.chatId, update.messageId, messages.workspaceMissingDir)
       return
     }
     const chatId = update.chatId
@@ -2251,7 +2253,7 @@ export class TelegramBot {
       const path = shortPath(typeof entry.path === 'string' ? entry.path : '', home)
       const line = `${messages.workspaceAlreadyHere}: ${title} — ${path}`
       await this.answerCall(callbackId, messages.workspaceAlreadyHere)
-      await this.replace(update, line)
+      await this.dismiss(update.chatId, update.messageId, line)
       return
     }
     await this.answerCall(callbackId, messages.newCreating)
@@ -2262,17 +2264,17 @@ export class TelegramBot {
       const title = workspaceLabel(entry, home)
       const path = shortPath(typeof entry.path === 'string' ? entry.path : '', home)
       const line = `${messages.workspaceChosen}: ${title} — ${path}`
-      await this.replace(update, line)
+      await this.dismiss(update.chatId, update.messageId, line)
     } catch (cause) {
       const code = typeof cause?.code === 'string' ? cause.code : ''
       if (code === 'session/workspace-attach-failed') {
-        await this.replace(update, messages.workspaceAttachFailed)
+        await this.dismiss(update.chatId, update.messageId, messages.workspaceAttachFailed)
         return
       }
       const reason = code === 'workspace/not-found'
         ? messages.workspaceNotFound
         : `${messages.workspaceCreateFailed}: ${firstLine(cause)}`
-      await this.replace(update, reason)
+      await this.dismiss(update.chatId, update.messageId, reason)
     }
   }
 
@@ -2370,7 +2372,7 @@ export class TelegramBot {
       return
     }
     if (action === 'e') {
-      await this.sendAgentPresets(update.chatId, messages)
+      await this.sendAgentPresets(update.chatId, messages, { settingsMessageId: update.messageId })
       return
     }
     if (action === 'r') {
@@ -2444,7 +2446,13 @@ export class TelegramBot {
     } catch {
       started = false
     }
-    const menuId = this.menus.put(chatId, { kind: 'agent-presets', sessionId, started, presets })
+    const menuId = this.menus.put(chatId, {
+      kind: 'agent-presets',
+      sessionId,
+      started,
+      presets,
+      settingsMessageId: options.settingsMessageId,
+    })
     const view = renderAgentPresetsMenu({ presets, current, menuId, messages, started })
     await this.deliver(chatId, view.text, view.markup, options.edit)
   }
@@ -2585,7 +2593,16 @@ export class TelegramBot {
       await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
       if (!outcome.ok) return
       const ack = outcome.text ?? messages.presetSetHere
-      await this.refreshSettings(update.chatId, messages, update.messageId, ack)
+      // The list is a new message. Writing settings onto it left the original
+      // card behind and looked like a second /settings. Edit the card that
+      // opened the list, and drop the list.
+      const homeId = menu.settingsMessageId
+      if (homeId !== undefined && homeId !== update.messageId) {
+        await this.refreshSettings(update.chatId, messages, homeId, ack)
+        await this.dismiss(update.chatId, update.messageId, ack)
+      } else {
+        await this.refreshSettings(update.chatId, messages, update.messageId, ack)
+      }
     } finally {
       this.settingsBusy.delete(busyKey)
     }
@@ -2845,7 +2862,7 @@ export class TelegramBot {
     await this.answerCall(callbackId, outcome.ok ? undefined : outcome.text)
     if (!outcome.ok) return
     const label = outcome.on === true ? messages.fastSetOn : messages.fastSetOff
-    await this.replace(update, `${label}: ${menu.entry.model.name}`)
+    await this.dismiss(update.chatId, update.messageId, `${label}: ${menu.entry.model.name}`)
   }
 
   /**
@@ -2882,7 +2899,7 @@ export class TelegramBot {
       return
     }
     await this.answerCall(callbackId, okLabel)
-    await this.replace(update, okLine)
+    await this.dismiss(update.chatId, update.messageId, okLine)
   }
 
   /**
@@ -3902,6 +3919,37 @@ export class TelegramBot {
   /** Replace the message a button was pressed on, without its keyboard. */
   async replace (update, text) {
     await this.editPlain(update.chatId, update.messageId, text, null)
+  }
+
+  /**
+   * Remove a selection screen after a choice.
+   *
+   * Delete is the outcome. A message Telegram will not delete — older than 48
+   * hours, or any other refusal — is edited down to `text` instead. Neither
+   * path tells the chat that the delete failed, and neither path is logged
+   * with an id or the message body.
+   *
+   * @param chatId - Telegram chat.
+   * @param messageId - the selection screen.
+   * @param text - the short result, used only when the delete is refused.
+   */
+  async dismiss (chatId, messageId, text) {
+    if (await this.removeMessage(chatId, messageId)) return
+    await this.editPlain(chatId, messageId, text, null)
+  }
+
+  /**
+   * Delete one message, or report that it is still there.
+   *
+   * @param chatId - Telegram chat.
+   * @param messageId - message to delete.
+   * @returns true when Telegram deleted it.
+   */
+  async removeMessage (chatId, messageId) {
+    const token = await this.token()
+    if (token === '' || messageId === undefined) return false
+    const answer = await deleteMessage({ token, chatId, messageId })
+    return answer.ok === true
   }
 
   /** Retire the spinner on a pressed button. */

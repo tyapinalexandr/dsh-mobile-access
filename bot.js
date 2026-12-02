@@ -267,6 +267,8 @@ const EN = {
   workspaceCreateFailed: 'Could not start a chat in this workspace',
   settingsCommand: '/settings — chat settings',
   settingsTitle: '⚙️ Chat settings',
+  settingsArea: 'area',
+  settingsFastMark: 'fast',
   settingsScopeNote:
     'The context window and Fast mode apply to this model in every chat. Fast mode is changed in /model.',
   settingsRefresh: '🔄 Refresh',
@@ -473,6 +475,8 @@ const RU = {
   workspaceCreateFailed: 'Не удалось начать чат в этой области',
   settingsCommand: '/settings — настройки чата',
   settingsTitle: '⚙️ Настройки чата',
+  settingsArea: 'область',
+  settingsFastMark: 'fast',
   settingsScopeNote:
     'Окно и Быстрый — общие для этой модели во всех чатах. Быстрый меняется в /model.',
   settingsRefresh: '🔄 Обновить',
@@ -1555,7 +1559,37 @@ export function renderSettingsKeyboard ({ menuId, messages, offered = {} }) {
 }
 
 /**
+ * One model line for `/settings`: name, then window, effort and fast when each is known.
+ *
+ * @param facts - collected values for the bound chat.
+ * @param messages - the sender's table.
+ * @returns the line, with no label in front of the name.
+ */
+function settingsModelLine (facts, messages) {
+  const named = typeof facts?.modelName === 'string' && facts.modelName !== ''
+    ? facts.modelName
+    : (typeof facts?.model?.model === 'string' && facts.model.model !== ''
+      ? facts.model.model
+      : messages.statusDefaultModel)
+  const parts = [named]
+  const window = typeof facts?.contextTierLabel === 'string' ? facts.contextTierLabel : ''
+  if (window !== '' && window !== messages.headerUnknown) parts.push(window)
+  const reasoning = facts?.reasoning
+  if (reasoning !== undefined && reasoning !== null && reasoning.offered !== false && reasoning.off !== true) {
+    const level = typeof reasoning.effortName === 'string' && reasoning.effortName !== ''
+      ? reasoning.effortName
+      : reasoning.effort
+    if (typeof level === 'string' && level !== '' && level !== 'off') parts.push(level)
+  }
+  if (facts?.fast?.offered === true && facts.fast.on === true) parts.push(messages.settingsFastMark)
+  return parts.join(' · ')
+}
+
+/**
  * The settings overview and the buttons into its submenus.
+ *
+ * The text is the short card. `/status` keeps the labelled lines from
+ * {@link renderStatusFacts}. The buttons and their order are the shortcuts.
  *
  * @param options.facts - collected values for the bound chat.
  * @param options.menuId - id of the menu being rendered.
@@ -1564,8 +1598,21 @@ export function renderSettingsKeyboard ({ menuId, messages, offered = {} }) {
  * @returns `{ text, markup }`.
  */
 export function renderSettings ({ facts, menuId, messages, offered = {}, contextMenuId }) {
-  const lines = [messages.settingsTitle, '', ...renderStatusFacts({ facts: { ...facts, session: facts?.session }, messages })]
-  lines.push('', messages.settingsScopeNote)
+  const directory = typeof facts?.workspace === 'string' && facts.workspace !== ''
+    ? facts.workspace
+    : messages.headerUnknown
+  const lines = [
+    messages.settingsTitle,
+    '',
+    shortTitle(facts?.session?.title, messages),
+    `${messages.settingsArea}: ${directory}`,
+    settingsModelLine(facts, messages),
+  ]
+  if (typeof facts?.access === 'string' && facts.access !== '') lines.push(facts.access)
+  if (typeof facts?.agentPreset === 'string' && facts.agentPreset !== '') lines.push(facts.agentPreset)
+  if (facts?.agentTeam !== undefined) {
+    lines.push(`${messages.teamLabel}: ${facts.agentTeam === true ? messages.headerOn : messages.headerOff}`)
+  }
   const rows = []
   rows.push(button(messages.settingsModelButton, `s:${menuId}:m`))
   if (offered.context === true && typeof contextMenuId === 'string' && contextMenuId !== '') {

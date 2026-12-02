@@ -316,17 +316,26 @@ function message (chatId, fromId, text, extra = {}) {
   }
 }
 
-/** One pressed inline button. */
-function press (chatId, fromId, data) {
+/** One pressed inline button. `messageId` is the message the button sits on. */
+function press (chatId, fromId, data, messageId = 55) {
   return {
     update_id: 2,
     callback_query: {
       id: `cb-${data}`,
       data,
       from: { id: Number(fromId), language_code: 'en' },
-      message: { message_id: 55, chat: { id: Number(chatId), type: 'private' } },
+      message: { message_id: messageId, chat: { id: Number(chatId), type: 'private' } },
     },
   }
+}
+
+/** The selection screen was deleted, or edited down to a line matching `pattern`. */
+function assertDismissed (api, messageId, pattern) {
+  const removed = api.some((call) => call.method === 'deleteMessage' && call.params.message_id === messageId)
+  const edited = api.some((call) => call.method === 'editMessageText'
+    && call.params.message_id === messageId
+    && pattern.test(String(call.params.text ?? '')))
+  assert.ok(removed || edited, `message ${String(messageId)} was neither deleted nor collapsed`)
 }
 
 /**
@@ -777,7 +786,7 @@ scenario('/chats lists real Sessions only, and a press switches the chat', async
   const data = rows[0][0].callback_data
   await world.bot.handle(readUpdate(press('42', '42', data)))
   assert.equal(world.bot.bindings.get('42'), 's1')
-  assert.match(sentTexts(world.api).at(-1), /Now working in: Alpha chat/)
+  assertDismissed(world.api, 55, /Now working in: Alpha chat/)
 })
 
 scenario('/chats hides the archived Sessions, and /archive opens them', async () => {
@@ -806,7 +815,7 @@ scenario('/chats hides the archived Sessions, and /archive opens them', async ()
   await world.bot.handle(readUpdate(press('42', '42', rows[0][0].callback_data)))
   assert.deepEqual(world.archive.restores, ['old-1'])
   assert.equal(world.bot.bindings.get('42'), 'old-1')
-  assert.match(sentTexts(world.api).at(-1), /Restored and chosen: Old chat/)
+  assertDismissed(world.api, 55, /Restored and chosen: Old chat/)
 
   // And it is a live chat again, so the next prompt reaches the controller.
   await world.bot.handle(readUpdate(message('42', '42', 'hello')))
@@ -1048,7 +1057,7 @@ scenario('a long chat list turns pages in the same message', async () => {
   assert.equal(picked.callback_data, `c:${menuId}:10`)
   await world.bot.handle(readUpdate(press('42', '42', picked.callback_data)))
   assert.equal(world.bot.bindings.get('42'), 'extra-9')
-  assert.match(sentTexts(world.api).at(-1), /Now working in: Chat 9/)
+  assertDismissed(world.api, 55, /Now working in: Chat 9/)
 
   // A page named in the command opens there, and a number past either end
   // lands on the nearest real page. Anything that is not a number is page 1.
@@ -1122,7 +1131,7 @@ scenario('/archive pages the same way as /chats', async () => {
   await world.bot.handle(readUpdate(press('42', '42', row.callback_data)))
   assert.deepEqual(world.archive.restores, ['old-10'], 'the chat on that page is the one restored')
   assert.equal(world.bot.bindings.get('42'), 'old-10')
-  assert.match(sentTexts(world.api).at(-1), /Restored and chosen: Old 10/)
+  assertDismissed(world.api, 55, /Restored and chosen: Old 10/)
 })
 
 scenario('a page button on a stale, foreign or disallowed menu does not change the list', async () => {
@@ -1393,9 +1402,11 @@ scenario('after model and effort, fast mode can be turned on through provider se
   })
   assert.equal(mutateCalls[0].ops[0].value['deepseek-pro'], undefined)
   assert.deepEqual(readUserModelOptions()['deepseek-flash'].context, '256k')
-  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
-  assert.match(edited, /Fast mode on for: Flash$/)
-  assert.doesNotMatch(edited, /256k|apiKey|must-not-appear/)
+  assertDismissed(world.api, 55, /Fast mode on for: Flash$/)
+  const leaked = world.api.filter((call) => call.method === 'editMessageText' || call.method === 'sendMessage')
+    .map((call) => String(call.params.text ?? ''))
+    .filter((text) => /Fast mode on for: Flash$/.test(text))
+  for (const text of leaked) assert.doesNotMatch(text, /256k|apiKey|must-not-appear/)
 })
 
 scenario('fast mode mutate carries only the user-layer modelOptions, not base-only models', async () => {
@@ -1492,8 +1503,7 @@ scenario('fast success reply follows the merged value after mutate, not only the
   await openFastMenuForFlash(world)
   const off = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':0'))
   await world.bot.handle(readUpdate(press('42', '42', off.callback_data)))
-  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
-  assert.match(edited, /Fast mode off for: Flash$/)
+  assertDismissed(world.api, 55, /Fast mode off for: Flash$/)
 })
 
 scenario('fast replies with unchanged when merged value does not match the request', async () => {
@@ -1633,9 +1643,11 @@ scenario('a model without fast skips the extra step', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/model')))
   await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[1][0].callback_data)))
   assert.equal(mutateCalls.length, 0)
-  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1).params.text
-  assert.match(edited, /Model set: Pro$/)
-  assert.doesNotMatch(edited, /Fast/)
+  assertDismissed(world.api, 55, /Model set: Pro$/)
+  const modelLine = world.api.filter((call) => call.method === 'editMessageText')
+    .map((call) => String(call.params.text ?? ''))
+    .find((text) => /Model set: Pro$/.test(text))
+  if (modelLine !== undefined) assert.doesNotMatch(modelLine, /Fast/)
 })
 
 scenario('a stale, foreign or disallowed fast menu does not call mutate', async () => {
@@ -3134,7 +3146,7 @@ scenario('full access needs confirmation; cancel writes nothing', async () => {
   const cancel = confirm.find((entry) => entry.callback_data.endsWith(':1'))
   await world.bot.handle(readUpdate(press('42', '42', cancel.callback_data)))
   assert.equal(presets.calls.length, 0, 'cancel does not write')
-  assert.match(lastEditedText(world.api), /^Cancelled\. Permission mode: Workspace write$/)
+  assertDismissed(world.api, 55, /^Cancelled\. Permission mode: Workspace write$/)
   await world.bot.handle(readUpdate(message('42', '42', '/access')))
   full = accessPresetButton(world.api, 2)
   await world.bot.handle(readUpdate(press('42', '42', full.callback_data)))
@@ -3497,7 +3509,8 @@ scenario('choosing the current workspace again does not call create', async () =
   const pick = lastPickButton(world.api)
   await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
   assert.equal(world.controller.createCalls.length, 0)
-  assert.match(lastEditedText(world.api), /Already in this workspace/)
+  assertDismissed(world.api, 55, /Already in this workspace/)
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
 })
 
 scenario('/new falls back to remembered workspace when the bound session is not listed', async () => {
@@ -3616,7 +3629,8 @@ scenario('workspace attach-failed leaves the binding unchanged', async () => {
   const pick = lastPickButton(world.api)
   await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
   assert.equal(world.bot.bindings.get('42'), 's1')
-  assert.match(lastEditedText(world.api), /still bound to the previous one/)
+  assertDismissed(world.api, 55, /still bound to the previous one/)
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
   assert.equal(world.records.get(CHAT_RECORD)?.payload?.chats?.['42'], 's1')
 })
 
@@ -3631,8 +3645,12 @@ scenario('picking a missing workspace answers with workspace not found', async (
   await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
   const pick = lastPickButton(world.api)
   await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
-  assert.match(lastEditedText(world.api), /This workspace was not found/)
-  assert.equal(/unavailable/i.test(lastEditedText(world.api)), false)
+  assertDismissed(world.api, 55, /This workspace was not found/)
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+  const notFound = world.api.filter((call) => call.method === 'editMessageText')
+    .map((call) => String(call.params.text ?? ''))
+    .find((text) => /This workspace was not found/.test(text))
+  if (notFound !== undefined) assert.equal(/unavailable/i.test(notFound), false)
 })
 
 scenario('/new with attach-failed on workspace create shows the attach message', async () => {
@@ -3669,7 +3687,8 @@ scenario('workspace create errors reach the chat text', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
   const pick = lastPickButton(world.api)
   await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
-  assert.match(lastEditedText(world.api), /Could not start a chat in this workspace: the Host refused/)
+  assertDismissed(world.api, 55, /Could not start a chat in this workspace: the Host refused/)
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
 })
 
 scenario('stale, foreign and denied workspace callbacks do not create', async () => {
@@ -3825,8 +3844,16 @@ scenario('/settings mirrors facts and opens context tiers', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/new')))
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
   const text = sentTexts(world.api).at(-1)
-  assert.match(text, /Chat settings/)
-  assert.match(text, /Fast mode is changed in \/model/)
+  assert.equal(text, [
+    '⚙️ Chat settings',
+    '',
+    'Chat',
+    'area: unknown',
+    'Flash · 200k · Low',
+    'Standard mode',
+    'Agent teamwork: off',
+  ].join('\n'))
+  assert.doesNotMatch(text, /Chat:|Model:|Workspace:|Access:|Agent mode:|Fast mode is changed/)
   const contextButton = settingsContextButton(world.api)
   assert.ok(contextButton !== undefined)
   await world.bot.handle(readUpdate(press('42', '42', contextButton.callback_data)))
@@ -4029,7 +4056,8 @@ scenario('context-redraw', async () => {
   await world.bot.handle(readUpdate(message('42', '42', '/status')))
   assert.match(sentTexts(world.api).at(-1), /1M → 200k|1m → 200k/i)
   await world.bot.handle(readUpdate(message('42', '42', '/settings')))
-  assert.match(sentTexts(world.api).at(-1), /from the next request|со следующего запроса/)
+  assert.match(sentTexts(world.api).at(-1), /Flash · 200k · Low/)
+  assert.doesNotMatch(sentTexts(world.api).at(-1), /from the next request|со следующего запроса/)
   await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
   const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).match(/^k:[^:]+:0$/))
   await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
@@ -4850,7 +4878,7 @@ scenario('context-unknown-no-guessed-tier', async () => {
   const text = sentTexts(world.api).at(-1)
   assert.doesNotMatch(text, /500k/)
   assert.doesNotMatch(text, /→|from the next request|со следующего запроса/)
-  assert.match(text, /Context window: 256k/)
+  assert.match(text, /Flash · 256k · Low/)
   const windowBtn = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':nav'))
   assert.match(String(windowBtn?.text ?? ''), /256k/)
   assert.doesNotMatch(String(windowBtn?.text ?? ''), /500k/)
@@ -5208,6 +5236,240 @@ scenario('renderWorkspaceList uses shortPath when title is missing', () => {
   assert.match(view.text, /1\. ~\/bare — ~\/bare/)
   assert.equal(workspaceStatus(entry), 'ok')
   assert.equal(workspaceLabel(entry, HOME), `~/bare`)
+})
+
+scenario('settings text is compact', () => {
+  const ru = botMessages('ru')
+  const offered = { context: true, agentPreset: true, access: true, team: true }
+  const full = {
+    session: { title: 'Alpha' },
+    workspace: '~/demo',
+    modelName: 'Grok 4.7',
+    model: { model: 'grok-4.7', reasoningEffort: 'high' },
+    contextTierLabel: '500k',
+    reasoning: { offered: true, effort: 'high', effortName: 'high' },
+    fast: { offered: true, on: true },
+    access: 'Авторевью',
+    agentPreset: 'Режим PTC',
+    agentTeam: true,
+    teamEnabled: true,
+  }
+  const ruView = renderSettings({ facts: full, menuId: 'm', messages: ru, offered, contextMenuId: 'c' })
+  assert.equal(ruView.text, [
+    '⚙️ Настройки чата',
+    '',
+    'Alpha',
+    'область: ~/demo',
+    'Grok 4.7 · 500k · high · fast',
+    'Авторевью',
+    'Режим PTC',
+    'Совместная работа агентов: включено',
+  ].join('\n'))
+  const en = botMessages('en')
+  const enView = renderSettings({
+    facts: {
+      ...full,
+      access: 'Auto review EXP',
+      agentPreset: 'PTC mode',
+    },
+    menuId: 'm',
+    messages: en,
+    offered,
+    contextMenuId: 'c',
+  })
+  assert.equal(enView.text, [
+    '⚙️ Chat settings',
+    '',
+    'Alpha',
+    'area: ~/demo',
+    'Grok 4.7 · 500k · high · fast',
+    'Auto review EXP',
+    'PTC mode',
+    'Agent teamwork: on',
+  ].join('\n'))
+  const sparse = renderSettings({
+    facts: {
+      session: { title: '' },
+      model: { model: 'grok' },
+      contextTierLabel: ru.headerUnknown,
+      reasoning: { offered: false },
+      fast: { offered: true, on: false },
+    },
+    menuId: 'm',
+    messages: ru,
+    offered: {},
+  })
+  assert.equal(sparse.text, [
+    '⚙️ Настройки чата',
+    '',
+    'Чат',
+    'область: неизвестно',
+    'grok',
+  ].join('\n'))
+  assert.doesNotMatch(ruView.text, /Чат:|Модель|Доступ:|Рабочая область|Режим агента|Окно и Быстрый/)
+  const keys = enView.markup.inline_keyboard.flat().map((row) => row.callback_data)
+  assert.deepEqual(keys, ['s:m:m', 'k:c:nav', 's:m:e', 's:m:a', 't:m:0', 's:m:r'])
+})
+
+scenario('agent mode change edits the open settings message', async () => {
+  const { world } = settingsContextWorld({
+    agentPresetReturn: (request) => ({ sessionId: 's1', agentPreset: request.agentPreset }),
+  })
+  world.controller.sessions[0].sessionId = 's1'
+  world.controller.sessions[0].blank = false
+  world.records.set(CHAT_RECORD, { kind: 'grant', payload: { version: 1, chats: { 42: 's1' }, locales: {}, workspaces: {} } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  const settingsId = 55
+  const modeButton = settingsPresetShortcut(world.api)
+  await world.bot.handle(readUpdate(press('42', '42', modeButton.callback_data, settingsId)))
+  const listId = 77
+  const mark = world.api.length
+  const cordis = lastKeyboard(world.api).flat().find((row) => /Cordis|Creator/i.test(String(row.text)))
+  await world.bot.handle(readUpdate(press('42', '42', cordis.callback_data, listId)))
+  const during = world.api.slice(mark)
+  assert.equal(during.filter((call) => call.method === 'sendMessage').length, 0, 'mode change produces no new sendMessage')
+  const settingsEdit = during.find((call) => call.method === 'editMessageText' && call.params.message_id === settingsId)
+  assert.ok(settingsEdit !== undefined, 'mode change edits the existing settings message')
+  assert.match(String(settingsEdit.params.text), /Agent mode: Creator mode/)
+  assert.match(String(settingsEdit.params.text), /⚙️ Chat settings/)
+  assert.ok(during.some((call) => call.method === 'deleteMessage' && call.params.message_id === listId), 'the mode list is deleted')
+  assert.equal(
+    during.some((call) => call.method === 'editMessageText' && call.params.message_id === listId && /Chat settings/.test(String(call.params.text ?? ''))),
+    false,
+    'the mode list is not rewritten into a settings card',
+  )
+})
+
+scenario('a chosen chat removes the list', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const page = lastKeyboard(world.api)
+  assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false)
+  await world.bot.handle(readUpdate(press('42', '42', page[0][0].callback_data)))
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('an archived chat pick removes the list', async () => {
+  const world = makeWorld({ archived: ['old-1'] })
+  world.controller.sessions.push({ sessionId: 'old-1', origin: 'main', projections: { values: { title: 'Old chat' } } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/archive')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('a chosen workspace removes the list', async () => {
+  const world = makeWorld({ workspaces: workspaceRows(1) })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const pick = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).startsWith('w:'))
+  await world.bot.handle(readUpdate(press('42', '42', pick.callback_data)))
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('a model choice removes the list', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  const pro = lastKeyboard(world.api)[1][0]
+  await world.bot.handle(readUpdate(press('42', '42', pro.callback_data)))
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('a thinking level removes the model list', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/model')))
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false, 'the effort list is still the same screen')
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[1][0].callback_data)))
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('fast mode removes the model list', async () => {
+  const { world } = fastProviderWorld()
+  world.bot.start()
+  await flush()
+  await openFastMenuForFlash(world)
+  assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false)
+  const on = lastKeyboard(world.api)[0].find((key) => key.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', on.callback_data)))
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('an access choice removes the list', async () => {
+  const presets = fakePermissionPresets({ catalog: CATALOG_FOUR })
+  const world = makeWorld({ services: { permissionPresets: presets } })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 0).callback_data)))
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('cancelling access removes the confirmation', async () => {
+  const presets = fakePermissionPresets()
+  const world = makeWorld({
+    services: { permissionPresets: presets },
+    projectionValues: { permissions: { currentValue: 'workspace-write' } },
+  })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/access')))
+  await world.bot.handle(readUpdate(press('42', '42', accessPresetButton(world.api, 2).callback_data)))
+  assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false, 'confirmation is still a selection screen')
+  const cancel = lastKeyboard(world.api).flat().find((entry) => entry.callback_data.endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', cancel.callback_data)))
+  assert.equal(presets.calls.length, 0)
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+})
+
+scenario('a context choice updates settings in place', async () => {
+  const { world } = settingsContextWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  await world.bot.handle(readUpdate(message('42', '42', '/settings')))
+  await world.bot.handle(readUpdate(press('42', '42', settingsContextButton(world.api).callback_data)))
+  const tier = lastKeyboard(world.api).flat().find((row) => String(row.callback_data).endsWith(':1'))
+  await world.bot.handle(readUpdate(press('42', '42', tier.callback_data)))
+  assert.equal(world.api.some((call) => call.method === 'deleteMessage'), false, 'the settings message stays')
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  assert.equal(edited.params.message_id, 55)
+  assert.match(String(edited.params.text), /⚙️ Chat settings/)
+  assert.match(String(edited.params.text), /Window for deepseek-flash/)
+})
+
+scenario('a selection screen older than 48 hours collapses', async () => {
+  const world = makeWorld()
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  world.api.refuse.add('deleteMessage')
+  const warned = world.warnings.length
+  await world.bot.handle(readUpdate(press('42', '42', lastKeyboard(world.api)[0][0].callback_data)))
+  assert.ok(world.api.some((call) => call.method === 'deleteMessage' && call.params.message_id === 55))
+  const edited = world.api.filter((call) => call.method === 'editMessageText').at(-1)
+  assert.equal(edited.params.message_id, 55)
+  assert.equal(edited.params.text, 'Now working in: Alpha chat')
+  assert.deepEqual(edited.params.reply_markup, { inline_keyboard: [] })
+  const popup = world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1)
+  assert.equal(popup.params.text, 'Now working in')
+  const later = world.warnings.slice(warned)
+  assert.equal(later.length, 0)
+  assert.equal(world.api.some((call) => /could not delete|message to delete|48/.test(String(call.params.text ?? ''))), false)
 })
 
 const planOnly = process.env.PLAN_ONLY === '1'
