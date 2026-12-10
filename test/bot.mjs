@@ -2268,6 +2268,26 @@ scenario('a message header is one ordinary line', () => {
   }, messages)
   assert.equal(quiet.plain, '🔵 запрос • demo • deepseek • a_b • 200k • выключено')
   assert.equal(quiet.markdown, '🔵 запрос • demo • deepseek • a\\_b • 200k • выключено')
+
+  // A model with no fast switch, and a switch nobody could read, are the same
+  // caption as an off one: the line names fast only while it is on. The status
+  // line is where "not offered" and "unknown" still differ.
+  const captionOf = (fast) => headerBlock({
+    kind: 'prompt',
+    workspace: '~/projects/demo',
+    model: { id: 'a_b', provider: 'deepseek' },
+    contextWindow: 200000,
+    reasoning: { offered: true, off: true, effort: 'off' },
+    fast,
+  }, messages).plain
+  assert.equal(captionOf({ offered: false }), quiet.plain, 'a model without fast adds no word')
+  assert.equal(captionOf(undefined), quiet.plain, 'an unreadable switch adds no word either')
+  assert.equal(captionOf(null), quiet.plain)
+  assert.equal(
+    captionOf({ offered: true, on: true }),
+    '🔵 запрос • demo • deepseek • a_b • 200k • выключено • fast',
+    'and the word is still there when fast mode is on',
+  )
 })
 
 scenario('a mirrored prompt and its answer share one ordinary caption', async () => {
@@ -2450,11 +2470,13 @@ scenario('a header says unknown rather than guessing, and follows the chat langu
 
   const rich = world.api.filter((call) => call.method === 'sendRichMessage').at(-1)
   const header = headerOf(rich.params.rich_message.markdown)
-  // No workspace, no measured window, and no provider registry for fast mode.
-  // The selection itself is still named, and the chosen level comes from it.
+  // No workspace and no measured window: those facts are missing and say so.
+  // Fast mode is the one fact that is left out instead, because a model that has
+  // no such switch must not be captioned with it — the same line the /status card
+  // uses still spells the state out.
   assert.equal(
     header,
-    '🟢 ответ • неизвестно • deepseek • deepseek-flash • неизвестно • Low • неизвестно',
+    '🟢 ответ • неизвестно • deepseek • deepseek-flash • неизвестно • Low',
   )
 })
 

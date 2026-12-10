@@ -853,7 +853,10 @@ name from the `workingDirectory` projection (the path itself stays on `/status`)
 the model from `modelSelection`, the window from the measured `contextPressure`,
 the thinking level from the model catalog, and fast mode from the provider's own
 settings. A value that is genuinely unknown is printed as `unknown` instead of
-being filled in with something plausible.
+being filled in with something plausible. Fast mode is the exception: its word
+appears only while the mode is on, so a model with no such switch, a switch that
+is off and one that cannot be read all leave the line as it is — `/status` names
+each of those states for what it is.
 
 A new chat has no context window until its first request: the Host has not
 measured one yet, and the header says so rather than inventing a number.

@@ -1459,19 +1459,21 @@ function headerReasoning (reasoning, messages) {
 }
 
 /**
- * `fast` when fast mode is on, a status word when it cannot be read, nothing when off.
+ * `fast` when fast mode is on, nothing otherwise.
  *
- * Off is the ordinary case, so the caption does not spend a word on it.
+ * The caption names fast mode only while it is on. Off is the ordinary case, and
+ * "not offered" or "unknown" is not a fact about the mirrored message: a model
+ * with no such switch would put a word in every header for something it cannot
+ * do, and an unreadable switch would caption every message with the reader's
+ * ignorance. The status line still spells each of those states out.
  *
  * @param fast - `{ offered, on }`, or undefined when unknown.
  * @param messages - the sender's table.
- * @returns the token, or undefined when fast mode is off.
+ * @returns the token, or undefined unless fast mode is on.
  */
 function headerFast (fast, messages) {
-  if (fast === undefined || fast === null) return messages.headerUnknown
-  if (fast.offered === false) return messages.headerNever
-  if (fast.on === true) return messages.settingsFastMark
-  return undefined
+  if (fast === undefined || fast === null || fast.on !== true) return undefined
+  return messages.settingsFastMark
 }
 
 /**
@@ -1498,7 +1500,8 @@ function escapeHeaderToken (value) {
  * text only through one highlight span and offers no way to pick the colour, so
  * the mark is an emoji: blue for what came in, green for what came out.
  * Anything not known is printed as unknown instead of being guessed. Fast mode
- * that is simply off is left out.
+ * is the exception: it is named only while it is on, because off, not offered
+ * and unreadable are all states a model may simply not have.
  *
  * Two renderings are returned because a fact may contain a character GFM would
  * format, and the plain-text fallback must not show that escape as a character.
