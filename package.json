@@ -1,0 +1,65 @@
+{
+  "name": "@local/dsh-mobile-access",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Publishes this DeepSeek Harness GUI to phones over the local network, the local tailnet through tailscale serve, and the internet through tailscale funnel, each with a tokenized link or QR code in Settings and a Google sign-in for the public one",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "access.js",
+    "google.js",
+    "lan.js",
+    "qr.js",
+    "telegram.js",
+    "webhook.js",
+    "miniapp.js",
+    "bot.js",
+    "bot-runtime.js",
+    "push.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "README.ru.md",
+    "README.zh.md",
+    "LICENSE",
+    "icon.svg"
+  ],
+  "icon": "./icon.svg",
+  "scripts": {
+    "test": "node test/run.mjs"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "tailscale",
+    "lan",
+    "local-network",
+    "mobile"
+  ],
+  "author": "tyapinalexandr",
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  }
+}

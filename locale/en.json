@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Mobile access",
+    "description": "Publishes this GUI to phones three ways: on the local network over plain HTTP, on the machine's tailnet through tailscale serve, and on the internet through tailscale funnel. Shows the tokenized entry links with QR codes in Settings, and the public link is a Google sign-in page. Opens a local-network listener on this machine's private IPv4 address, runs the local tailscale CLI, adds one trusted host per published authority and checks that Connection admits it; disabling it closes the listener, turns Funnel off and removes the serve handler again."
+  }
+}
