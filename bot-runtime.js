@@ -190,14 +190,28 @@ export class TelegramBot {
    *   Telegram is mirrored: the prompt, the typing indicator, the live draft and
    *   the final answer. A prompt this bot submitted is answered either way. Read
    *   on every turn, because the switch is flipped in Settings while this Host runs.
+   * @param options.readMuted - whether a Session's notifications are muted on the
+   *   Host, the same record the page and the phone read. A muted Session is not
+   *   mirrored, but a prompt this bot submitted is still answered: the operator
+   *   is waiting in that chat, and that answer is a reply, not a notification.
+   *   Read at the moment a message would leave, so a mute applies without a restart.
    * @param options.logger - host logger; every failure that costs a message is reported here.
    */
-  constructor ({ ctx, readToken, readUsers, readArchive = () => undefined, readEcho = async () => false, logger }) {
+  constructor ({
+    ctx,
+    readToken,
+    readUsers,
+    readArchive = () => undefined,
+    readEcho = async () => false,
+    readMuted = async () => false,
+    logger,
+  }) {
     this.ctx = ctx
     this.readToken = readToken
     this.readUsers = readUsers
     this.readArchive = readArchive
     this.readEcho = readEcho
+    this.readMuted = readMuted
     this.logger = logger
     this.bindings = new Map()
     this.chats = new Map()
@@ -3329,6 +3343,9 @@ export class TelegramBot {
    */
   async dispatchUnbound (session, event) {
     if (this.isSubagent(session)) return
+    // An unbound Session has no chat the operator is reading: its mirror is an
+    // announcement, which is exactly what a mute silences.
+    if (await this.muted(session.id)) return
     const owners = await this.ownerChatIds()
     if (owners === undefined || owners.length === 0) return
     // Wait for the send. The next event of this Session — the answer, usually —
@@ -3378,6 +3395,25 @@ export class TelegramBot {
   }
 
   /**
+   * Whether a Session's notifications are muted on the Host.
+   *
+   * Read when a message would leave rather than when the turn started: a mute
+   * pressed during a turn must silence the answer that turn is about to produce.
+   * A read that fails answers "audible" — the list is a courtesy, and a broken
+   * store must not silence a bot the operator is using.
+   *
+   * @param sessionId - Session the message belongs to.
+   * @returns whether the mirror must stay quiet about it.
+   */
+  async muted (sessionId) {
+    try {
+      return (await this.readMuted(sessionId)) === true
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * Mirror one message the user sent into DSH from this Host.
    *
    * The switch is off by default and the chat may have been unbound or its
@@ -3415,6 +3451,10 @@ export class TelegramBot {
       } catch {
         return
       }
+      // A muted chat is not copied anywhere: the same record silences the page
+      // and the phone, and a prompt typed on this machine is no different from an
+      // answer there.
+      if (await this.muted(sessionId)) return
       for (const chatId of chatIds) {
         const messages = this.messagesFor(chatId)
         const text = userEchoText(data, messages)
@@ -3437,7 +3477,13 @@ export class TelegramBot {
    *
    * @param state - the turn.
    */
-  armTurn (state) {
+  armTurn (state, source = 'mirror') {
+    // Why the turn is delivered matters under a mute: the mirror keeps quiet,
+    // while a prompt typed in Telegram is still answered. A turn armed by the
+    // mirror that a Telegram prompt then claims is upgraded, because the chat is
+    // waiting for that answer.
+    if (source === 'telegram') state.source = 'telegram'
+    else if (state.source === undefined) state.source = 'mirror'
     if (state.deliver === true) return
     state.deliver = true
     if (state.closed === true) return
@@ -3458,7 +3504,7 @@ export class TelegramBot {
   noteTelegramTurn (sessionId) {
     const state = this.turns.get(sessionId)
     if (state !== undefined) {
-      this.armTurn(state)
+      this.armTurn(state, 'telegram')
       return
     }
     const pending = this.telegramPending.get(sessionId) ?? 0
@@ -3499,6 +3545,10 @@ export class TelegramBot {
       // status and no draft until the mirror, or a Telegram prompt, says so.
       typing: [],
       deliver: undefined,
+      // Why the turn is delivered: the mirror or a prompt typed in this chat. A
+      // mute silences the first and keeps the second, so the difference outlives
+      // the decision that armed the turn.
+      source: undefined,
       decision: undefined,
       closed: false,
     }
@@ -3507,13 +3557,16 @@ export class TelegramBot {
     if (waiting > 0) {
       if (waiting === 1) this.telegramPending.delete(sessionId)
       else this.telegramPending.set(sessionId, waiting - 1)
-      this.armTurn(state)
+      this.armTurn(state, 'telegram')
     }
     state.decision = (async () => {
       if (state.deliver === true) return
       let on = false
       try {
         on = await this.readEcho()
+        // A muted chat is not mirrored: the page and the phone read the same
+        // record, so an answer nobody was told about must not arrive here either.
+        if (on) on = !(await this.muted(sessionId))
       } catch {
         // An unreadable switch is a switch that is off. A broken grant must not
         // turn a silent card into a chat that repeats every desktop turn.
@@ -3563,6 +3616,10 @@ export class TelegramBot {
       // the mirror, and a switch that is off — or that cannot be read — sends
       // nothing: no answer, no "no answer" line, no cancel note.
       if (state.deliver !== true) return
+      // A muted chat keeps the mirror quiet even if the mute was pressed after
+      // this turn began. The one exception is the chat's own prompt: the operator
+      // asked from Telegram and is waiting there for the answer.
+      if (state.source !== 'telegram' && await this.muted(sessionId)) return
       // An account may have been removed from the allowlist while the turn ran:
       // that chat is skipped rather than handed to a stranger who was once
       // allowed. Asked now, not when the turn started. One chat losing access
@@ -3630,6 +3687,8 @@ export class TelegramBot {
   async sendDraft (state) {
     // A draft scheduled just as the switch resolved to off must not leave.
     if (state.deliver !== true) return
+    // Nor does a thinking bubble of a chat that was muted while the turn ran.
+    if (state.source !== 'telegram' && await this.muted(state.sessionId)) return
     const token = await this.token()
     if (token === '') return
     const body = state.reasoning.length > DRAFT_TEXT_LIMIT

@@ -81,6 +81,7 @@ let statusRoute
 let oauthRoute
 let telegramRoute
 let pushRoute
+let notificationRoute
 let gesturesRoute
 let fileRoute
 let webhookRoute
@@ -219,6 +220,7 @@ const ctx = {
         else if (definition.path === '/api/mobile-access/google') oauthRoute = definition
         else if (definition.path === '/api/mobile-access/telegram') telegramRoute = definition
         else if (definition.path === '/api/mobile-access/push') pushRoute = definition
+        else if (definition.path === '/api/mobile-access/notifications') notificationRoute = definition
         else if (definition.path === '/api/mobile-access/gestures') gesturesRoute = definition
         else if (definition.path === '/api/mobile-access/file') fileRoute = definition
         else throw new Error(`unexpected route ${definition.path}`)
@@ -415,6 +417,13 @@ const pushRequest = (body) => new Request('http://dsh.invalid/api/mobile-access/
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   body: typeof body === 'string' ? body : JSON.stringify(body),
+})
+
+const notificationRequest = (method, body) => new Request('http://dsh.invalid/api/mobile-access/notifications', {
+  method,
+  ...body === undefined
+    ? {}
+    : { headers: { 'content-type': 'application/json' }, body: typeof body === 'string' ? body : JSON.stringify(body) },
 })
 
 const makeResponse = () => {
@@ -3124,7 +3133,192 @@ async function pushScenarios () {
   }
 }
 
+// The mute list is one record both halves read: the Host before it pushes, and
+// the page before it draws a banner. This block drives the route and then the
+// delivery paths against the same store, so "muted" is a fact of the fake Host
+// rather than of a sentence in the source.
+async function muteScenarios () {
+  const NOTIFICATION_RECORD = 'mobile-access/notifications'
+  const PUSH_RECORD = 'mobile-access/push'
+  assert.ok(notificationRoute !== undefined, 'the mute list has a route of its own')
+
+  const request = async (method, body) => {
+    const answer = await notificationRoute.fetch(notificationRequest(method, body))
+    return { status: answer.status, headers: answer.headers, body: await answer.json() }
+  }
+  const push = async (body) => {
+    const answer = await pushRoute.fetch(pushRequest(body))
+    return { status: answer.status, body: await answer.json() }
+  }
+
+  // A workspace and the chat it accounts for, plus a chat outside it: the two
+  // ways a chat can be silenced, in one registry.
+  const workspaces = [
+    { id: 'workspace-muted', title: 'Muted', sessionIds: ['session-workspace'] },
+    { id: 'workspace-open', title: 'Open', sessionIds: ['session-open'] },
+  ]
+  optionalServices.set('workspaceRegistry', {
+    list: () => workspaces,
+    get: (id) => workspaces.find((workspace) => workspace.id === id),
+  })
+  // The chat name a notification carries; without it the card could only show
+  // the id, and the assertion below would not tell a titled row from a blank one.
+  optionalServices.set('sessionController', {
+    async projections (target) {
+      return { kind: 'sequenced', values: { title: target.sessionId === 'session-muted' ? 'Alpha' : 'Beta' } }
+    },
+  })
+
+  const agent = createECDH('prime256v1')
+  agent.generateKeys()
+  const subscription = {
+    endpoint: 'https://push.example.invalid/send/muted',
+    keys: {
+      p256dh: agent.getPublicKey().toString('base64url'),
+      auth: Buffer.alloc(16, 9).toString('base64url'),
+    },
+  }
+
+  try {
+    // Before anything is muted the page reads an empty list and every workspace
+    // as audible, which is what makes the card's switches a fair picture.
+    const fresh = await request('GET')
+    assert.equal(fresh.status, 200, 'the mute list answers a read')
+    assert.equal(fresh.headers.get('cache-control'), 'no-store', 'a list that changes must not be cached')
+    assert.deepEqual(fresh.body.notifications.sessions, [], 'nothing is muted at first')
+    assert.deepEqual(fresh.body.notifications.workspaces, [])
+    assert.deepEqual(fresh.body.notifications.effective, [])
+    assert.deepEqual(fresh.body.notifications.workspaceList, [
+      { id: 'workspace-muted', title: 'Muted', muted: false },
+      { id: 'workspace-open', title: 'Open', muted: false },
+    ])
+    assert.equal(fresh.body.notifications.problem, undefined, 'a store that answers has no problem to report')
+
+    // A request this route does not own is refused whole: a half-written mute
+    // would silence a chat nobody asked about.
+    assert.equal((await request('POST', 'not json')).status, 400, 'a non-JSON body is refused')
+    assert.equal((await request('POST', {})).status, 400, 'an empty request is refused')
+    assert.equal((await request('POST', { action: 'read', kind: 'session', id: 's' })).status, 400, 'a read is not a mutation')
+    assert.equal((await request('POST', { action: 'mute', kind: 'chat', id: 's' })).status, 400, 'only the two kinds this plugin knows')
+    assert.equal((await request('POST', { action: 'mute', kind: 'session', id: '  ' })).status, 400, 'an empty id is refused')
+    assert.equal((await request('POST', { action: 'mute', kind: 'workspace', id: 'workspace-missing' })).status, 404, 'a workspace nobody registered cannot be muted')
+    assert.equal(records.get(NOTIFICATION_RECORD), undefined, 'nothing reached the store from a refused request')
+
+    // One chat muted on its own: the stored record, the reported list and the
+    // chat name all agree, and the chat is the only id affected.
+    const mutedChat = await request('POST', { action: 'mute', kind: 'session', id: 'session-muted' })
+    assert.equal(mutedChat.status, 200, 'muting a chat is accepted')
+    assert.deepEqual(mutedChat.body.notifications.sessions, ['session-muted'])
+    assert.deepEqual(mutedChat.body.notifications.effective, ['session-muted'])
+    assert.deepEqual(mutedChat.body.notifications.mutedChats, [{ id: 'session-muted', title: 'Alpha' }])
+    assert.deepEqual(records.get(NOTIFICATION_RECORD)?.payload, {
+      version: 1,
+      sessions: ['session-muted'],
+      workspaces: [],
+    }, 'the chat lives on its own record')
+    // The status route reports the same block, so the Settings card and the
+    // page's own background read cannot disagree.
+    const statusWithMute = await (await statusRoute({ method: 'GET' })).json()
+    assert.deepEqual(statusWithMute.notifications.sessions, ['session-muted'])
+    assert.deepEqual(statusWithMute.notifications.effective, ['session-muted'])
+
+    // A second chat for the prompt path, and a workspace: the workspace mute
+    // reaches the chat it accounts for without touching that chat's own list.
+    await request('POST', { action: 'mute', kind: 'session', id: 'session-prompt-muted' })
+    const mutedWorkspace = await request('POST', { action: 'mute', kind: 'workspace', id: 'workspace-muted' })
+    assert.equal(mutedWorkspace.status, 200, 'muting a workspace is accepted')
+    assert.equal(
+      mutedWorkspace.body.notifications.workspaceList.find((workspace) => workspace.id === 'workspace-muted').muted,
+      true,
+      'the card sees the workspace as muted',
+    )
+    assert.equal(
+      mutedWorkspace.body.notifications.workspaceList.find((workspace) => workspace.id === 'workspace-open').muted,
+      false,
+      'and its neighbour stays audible',
+    )
+    assert.equal(
+      mutedWorkspace.body.notifications.effective.includes('session-workspace'),
+      true,
+      'the chat the workspace accounts for is reported as muted',
+    )
+    assert.equal(
+      mutedWorkspace.body.notifications.sessions.includes('session-workspace'),
+      false,
+      'without claiming the chat itself was muted',
+    )
+
+    // The delivery paths: a muted chat's finished turn, a chat of a muted
+    // workspace, and a prompt in a muted chat all stay silent together. The wait
+    // covers both graces, so a delivery after either check would be counted.
+    const deliveries = []
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async (url) => {
+      deliveries.push(String(url))
+      return new Response(null, { status: 201 })
+    }
+    try {
+      await push({ action: 'subscribe', subscription })
+      const emit = (session, event) => { for (const listener of [...sessionListeners]) listener(session, event) }
+      const finishedTurn = (id) => {
+        const session = { id, header: { id, origin: 'user' } }
+        emit(session, { type: 'turn/start', data: {} })
+        emit(session, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Muted answer.' }] } } })
+        emit(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      }
+      finishedTurn('session-muted')
+      finishedTurn('session-workspace')
+      const promptSession = { id: 'session-prompt-muted', header: { id: 'session-prompt-muted', origin: 'user' } }
+      const held = drivePrompt(approvalListeners, {
+        agent: { session: promptSession },
+        toolName: 'shell',
+        reason: 'a muted chat must not wake the phone',
+      }, { hold: true })
+      // Both graces are 2.5 s; the extra second leaves the delivery that must not
+      // happen time to arrive on a loaded machine too.
+      await new Promise((resolve) => setTimeout(resolve, 4000))
+      assert.equal(deliveries.length, 0, 'a muted chat, a muted workspace and a prompt inside them wake nobody')
+      // The prompt still reaches whatever answers it: muting a notification must
+      // not swallow the request itself.
+      assert.equal(held.state.reached, true, 'the request still reaches everything below')
+      held.release()
+      await held.answer
+
+      // Unmuting is the point of the list: the next finished turn of that chat
+      // speaks again.
+      await request('POST', { action: 'unmute', kind: 'session', id: 'session-muted' })
+      finishedTurn('session-muted')
+      // Polled rather than slept: the grace is fixed, but encryption and the push
+      // service are work a loaded machine can stretch past a fixed margin.
+      for (let i = 0; i < 200 && deliveries.length < 1; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      assert.equal(deliveries.length, 1, 'an unmuted chat reaches the phone again')
+      assert.match(deliveries[0], /push\.example\.invalid/, 'at the subscription the browser registered')
+    } finally {
+      globalThis.fetch = realFetch
+      await push({ action: 'unsubscribe', endpoint: subscription.endpoint })
+    }
+
+    // A record this plugin cannot read is reported, and it reads as "nothing is
+    // muted": a phone that stays silent because a record got mangled would be
+    // the worse failure. The route keeps answering, so the card can say so.
+    records.set(NOTIFICATION_RECORD, { kind: 'other', payload: { sessions: ['session-muted'] } })
+    const broken = await request('GET')
+    assert.equal(broken.status, 200, 'a foreign record does not break the route')
+    assert.equal(typeof broken.body.notifications.problem, 'string', 'and is reported as a problem to fix')
+    assert.deepEqual(broken.body.notifications.sessions, [], 'while muting nobody')
+    assert.deepEqual(broken.body.notifications.effective, [], 'nobody')
+  } finally {
+    records.delete(NOTIFICATION_RECORD)
+    records.delete(PUSH_RECORD)
+    optionalServices.delete('workspaceRegistry')
+    optionalServices.delete('sessionController')
+  }
+}
+
 await pushScenarios()
+await muteScenarios()
 await pickerScenarios()
 
 // The fixture, not this machine's Tailscale, answered `status --json`. A

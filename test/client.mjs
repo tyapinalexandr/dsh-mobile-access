@@ -179,6 +179,10 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   const t = (key) => ({ notifyBody: 'Ответ готов', notifyUntitled: 'Чат' })[key]
   const opened = []
   const doc = { visibilityState: 'visible', hasFocus: () => false }
+  // The mute list is a prop of the component, exactly as the Host list reaches it;
+  // the set is mutable so a mute pressed mid-turn is one render away.
+  const mutedChats = new Set()
+  let muteRevision = 0
 
   // One component instance across renders: the refs it keeps are the state
   // under test, so they must survive exactly as React keeps them.
@@ -221,7 +225,13 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   const render = (list) => {
     effects.length = 0
     slot = 0
-    AnswerNotifier({ useSessions: () => list, openSession: (id) => opened.push(id), t })
+    AnswerNotifier({
+      useSessions: () => list,
+      openSession: (id) => opened.push(id),
+      t,
+      isMuted: (id) => mutedChats.has(id),
+      muteRevision,
+    })
     for (const fn of effects) fn()
   }
   // The report follows the banner, not the decision to show one: the page only
@@ -296,6 +306,39 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   assert.equal(timers.size, 0, 'a chat that started answering again drops the held turn')
   fireTimers()
   assert.equal(sent.length, 0, 'announcing a turn the user moved past would name the wrong one')
+
+  // A muted chat is silent here as well as on the phone: the same record gates
+  // both halves, so the window must not draw the banner its own Host skipped.
+  sent.length = 0
+  handled.length = 0
+  mutedChats.add('f')
+  render(withOutline(chat('f'), 'f'))
+  render(withOutline(chat('f', { running: true }), 'f'))
+  render(withOutline(chat('f'), 'f', { turn: 1, seq: 1, prompt: 'вопрос', response: 'Тихий ответ' }))
+  assert.equal(sent.length, 0, 'a muted chat does not announce its answer')
+  assert.equal(timers.size, 0, 'and holds no preview wait either')
+
+  // Muted while the preview is still missing: the held timer is dropped rather
+  // than firing a banner for a chat the operator just silenced.
+  render(withOutline(chat('g'), 'g'))
+  render(withOutline(chat('g', { running: true }), 'g'))
+  render(withOutline(chat('g'), 'g'))
+  assert.equal(timers.size, 1, 'the turn waits for its preview')
+  mutedChats.add('g')
+  muteRevision += 1
+  render(withOutline(chat('g'), 'g'))
+  assert.equal(timers.size, 0, 'a mute pressed during the wait drops the held announcement')
+  fireTimers()
+  assert.equal(sent.length, 0, 'and the banner never appears')
+
+  // Unmuting is the point of the list: the next finished turn speaks again.
+  mutedChats.delete('g')
+  muteRevision += 1
+  render(withOutline(chat('g'), 'g'))
+  render(withOutline(chat('g', { running: true }), 'g'))
+  render(withOutline(chat('g'), 'g', { turn: 2, seq: 2, prompt: '', response: 'Снова слышно' }))
+  assert.equal(sent.length, 1, 'an unmuted chat announces again')
+  assert.equal(sent[0].body, 'Снова слышно')
 }
 
 // Background delivery: the subscription this page makes on the phone's behalf.
@@ -647,7 +690,7 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
 // owning the layout, so the gesture must go through the `layout` service rather
 // than touching the panel itself, and it must not fire on a scroll.
 {
-  assert.match(client, /const inject = \["slots", "locale", "connection", "layout"\]/, 'the gesture needs the shell layout service declared')
+  assert.match(client, /const inject = \["slots", "locale", "connection", "layout", "contextMenus"\]/, 'the gesture needs the shell layout service declared, and the menus need theirs')
   const swipe = client.slice(
     client.indexOf('const DRAWER_EDGE_PX'),
     client.indexOf('/**\n\t\t * True inside the Desktop window'),
@@ -832,6 +875,260 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
       assert.equal((table.match(new RegExp(`\\b${key}:`, 'g')) ?? []).length, 1, `each dictionary names ${key} once`)
     }
   }
+}
+
+// Muting starts in the chat or workspace menu and is read by both halves. The
+// two sides are separate strings in separate files, so the shared route, the two
+// action names and every localized sentence are asserted rather than assumed.
+{
+  // The route is one string in two files: a card posting to a path the Host does
+  // not answer would show a menu row that always fails.
+  const hostRoute = host.match(/NOTIFICATION_ROUTE_PATH = '([^']+)'/)?.[1]
+  const clientRoute = client.match(/const MUTE_ROUTE = "([^"]+)"/)?.[1]
+  assert.equal(hostRoute, '/api/mobile-access/notifications', 'the Host answers a mute route of its own')
+  // The page spells routes relative to the document base, as every route here does.
+  assert.equal(clientRoute, hostRoute.replace(/^\//, ''), 'the page posts to the same route')
+  assert.match(host, /methods: \['GET', 'POST'\]/, 'the route reads the list as well as changing it')
+
+  // The two actions and the two kinds are the vocabulary both sides share. A
+  // third action would be a request the Host refuses; a missing one, a button
+  // that does nothing.
+  for (const action of ['mute', 'unmute']) {
+    assert.match(client, new RegExp(`action: .*?"${action}"|"${action}"`), `the page sends ${action}`)
+  }
+  assert.match(host, /readMuteRequest/) // validation is shared, not duplicated
+  for (const kind of ['session', 'workspace']) {
+    assert.match(client, new RegExp(`kind: "${kind}"`), `the page mutates a ${kind}`)
+  }
+
+  // The menus: structured contributions to the shipped Session and Workspace
+  // menus, with an icon the overlay can resolve, and the two actions in the order
+  // the row actions already use.
+  const menus = client.slice(
+    client.indexOf('function registerNotificationMenus('),
+    client.indexOf('/**\n\t\t * One publication as a card: state dot, link, copy and retry buttons, QR.'),
+  )
+  assert.notEqual(menus, '', 'the plugin should contribute one menu function')
+  assert.match(menus, /target: "session"/, 'the chat menu gets the mute row')
+  assert.match(menus, /target: "workspace"/, 'the workspace menu gets one too')
+  assert.match(menus, /order: 350/, 'the chat row sits with the row actions')
+  assert.match(menus, /order: 250/, 'the workspace row sits between reveal and delete')
+  assert.match(menus, /ctx\.contextMenus\.register|menus\.register/, 'the contribution goes through the menu service')
+  assert.match(menus, /failureLabel: t\("notifyMutedFailed"\)/, 'a failed press is reported, not swallowed')
+  // The Telegram mirror reads the same record, or a muted chat would keep
+  // copying its prompts and answers into the bound chat.
+  assert.match(host, /readMuted: \(sessionId\) => mutedNow\(sessionId\)/, 'the bot runtime is given the mute reader')
+  for (const key of ['mobile-access.bell-off', 'mobile-access.bell']) {
+    assert.match(client, new RegExp(`key: "${key.replace('.', '\\.')}"`), `the icon key ${key} is registered`)
+  }
+  assert.match(client, /ctx\.slots\.inject\("contextMenu\.icon"/, 'glyphs register in the menu icon seat')
+  // The client manifest must compose the package whose service it injects: a
+  // bundle declaring `contextMenus` without the package mounts against nothing.
+  const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-context-menu'), 'the menu package is declared')
+  assert.ok(manifest.files.includes('mute.js'), 'the published bundle carries the mute record module')
+
+  // The row marker: the trailing cell of a muted chat, drawn from the same list.
+  const marker = client.slice(
+    client.indexOf('function MutedChatMark('),
+    client.indexOf('/** Bell glyph: drawn twice'),
+  )
+  assert.match(marker, /if \(typeof isMuted !== "function" \|\| isMuted\(sessionId\) !== true\) return null/, 'an audible chat draws nothing at all')
+  assert.match(marker, /useMuteRevision\(\)/, 'and a mute change redraws the row')
+  assert.match(client, /ctx\.slots\.inject\("sidebar\.session\.row\.trailing"/, 'the mark lives in the trailing seat')
+  assert.match(client, /notifyMutedMark/, 'with a sentence a screen reader can read')
+
+  // The notifier consults the list before a banner, including one held for its
+  // preview, and the overlay injects the same reader the marker uses.
+  const notifier = client.slice(
+    client.indexOf('function AnswerNotifier('),
+    client.indexOf('/** The session list hook only exists'),
+  )
+  assert.match(notifier, /if \(muted\(row\.id\)\) continue;/, 'a finished turn of a muted chat is skipped')
+  assert.match(notifier, /if \(muted\(id\)\) \{[\s\S]{0,160}pending\.current\.delete\(id\)/, 'a mute arriving during the preview wait drops it')
+  assert.match(notifier, /if \(muted\(row\.id\)\) return;/, 'and the sender re-checks before it draws')
+  assert.match(client, /isMuted: \(sessionId\) => isMutedSession\(sessionId, workspaceSnapshotOf\(ctx\)\)/, 'the overlay injects the workspace-aware reader')
+
+  // The settings card: it draws only from a Host that reports the block, offers
+  // every workspace and every muted chat, and posts exactly one mutation.
+  assert.match(client, /applyMuteFacts\(body\.notifications\)/, 'the status route feeds the page copy')
+  assert.match(client, /body\?\.notifications !== undefined && body\?\.notifications !== null/, 'an older Host without the block draws no card')
+  const card = client.slice(
+    client.indexOf('function MutedCard('),
+    client.indexOf('/** Phone glyph for the settings navigation row'),
+  )
+  assert.notEqual(card, '', 'the card is one component')
+  assert.match(card, /facts\.workspaceList\.map/, 'every workspace gets a switch')
+  assert.match(card, /facts\.mutedChats\.map/, 'every muted chat gets a restore button')
+  assert.match(card, /postMute\(change\)/, 'one request per press')
+  assert.match(card, /notifyMutedProblem/, 'a record the Host cannot read is reported, not hidden')
+
+  // Every new sentence exists once in both dictionaries, and every key the code
+  // asks for is defined: a missing key renders as the key itself on a phone.
+  const en = client.slice(client.indexOf('const en = {'), client.indexOf('const ru = {'))
+  const ru = client.slice(client.indexOf('const ru = {'), client.indexOf('const css = `'))
+  const keys = [...new Set([...client.matchAll(/t\("(notify(?:Mute|Muted|Unmute)[A-Za-z]*)"\)/g)].map((match) => match[1]))]
+  assert.ok(keys.length >= 12, 'the feature names its sentences')
+  for (const key of keys) {
+    assert.equal((en.match(new RegExp(`\\b${key}:`, 'g')) ?? []).length, 1, `the English dictionary names ${key} once`)
+    assert.equal((ru.match(new RegExp(`\\b${key}:`, 'g')) ?? []).length, 1, `the Russian dictionary names ${key} once`)
+  }
+  // The two kinds of toast read differently on purpose: a chat and a workspace
+  // are different things to say.
+  assert.match(en, /notifyMuteChatDone: "This chat is muted"/)
+  assert.match(en, /notifyMuteWorkspaceDone: "This workspace is muted"/)
+}
+
+
+// The menu contributions, exercised rather than matched: the resolver is the
+// place a stale or misaddressed action would show, and the run callback is where
+// the wrong chat or workspace would be written.
+{
+  const source = client.slice(
+    client.indexOf('function registerNotificationMenus('),
+    client.indexOf('/**\n\t\t * One publication as a card'),
+  )
+  assert.notEqual(source, '', 'the menu registration should be one function')
+  const registrations = []
+  const notices = []
+  const posted = []
+  const workspaceSnapshot = { items: [{ workspaceId: 'w1', sessionIds: ['chat-1'] }] }
+  const ctx = {
+    effect: (run) => { run(); return () => {} },
+    contextMenus: {
+      register: (contribution) => { registrations.push(contribution); return () => {} },
+      notify: (text, success) => { notices.push({ text, success }) },
+    },
+    get: () => ({ list: { getSnapshot: () => workspaceSnapshot } }),
+  }
+  const t = (key) => key
+  // The mutable page copy and the two helpers the resolver reads, handed in the
+  // way the module closure holds them.
+  const facts = { sessions: [], workspaces: [], effective: [], workspaceList: [], mutedChats: [] }
+  const isMuted = (sessionId, snapshot) => {
+    if (facts.sessions.includes(sessionId)) return true
+    if (facts.workspaces.length === 0) return false
+    for (const workspace of snapshot?.items ?? []) {
+      if (facts.workspaces.includes(workspace.workspaceId) && workspace.sessionIds.includes(sessionId)) return true
+    }
+    return facts.effective.includes(sessionId)
+  }
+  const postMute = async (change) => { posted.push(change); return { ok: true } }
+  const register = new Function(
+    'ctx', 't', 'muteFacts', 'isMutedSession', 'workspaceSnapshotOf', 'postMute',
+    `${source}\nreturn registerNotificationMenus;`,
+  )(ctx, t, facts, isMuted, () => workspaceSnapshot, postMute)
+  register(ctx, t)
+
+  assert.equal(registrations.length, 2, 'one contribution for the chat menu, one for the workspace menu')
+  assert.deepEqual(registrations.map((entry) => entry.target), ['session', 'workspace'])
+  assert.equal(new Set(registrations.map((entry) => entry.id)).size, 1, 'one plugin, one contribution id per target')
+  for (const contribution of registrations) {
+    assert.equal(typeof contribution.resolve, 'function', 'a contribution resolves actions, it does not render')
+    assert.equal(typeof contribution.order, 'number', 'and is placed among the shipped rows')
+  }
+
+  const sessionMenu = registrations.find((entry) => entry.target === 'session')
+  const workspaceMenu = registrations.find((entry) => entry.target === 'workspace')
+  const [muteChat] = sessionMenu.resolve({ sessionId: 'chat-1', displayTitle: 'Alpha' })
+  assert.equal(muteChat.label, 'notifyMuteMenu', 'an audible chat offers the mute')
+  assert.equal(muteChat.icon.key, 'mobile-access.bell-off', 'with the crossed bell')
+  assert.equal(muteChat.failureLabel, 'notifyMutedFailed', 'a failed press has words of its own')
+  await muteChat.run()
+  assert.deepEqual(posted.pop(), { action: 'mute', kind: 'session', id: 'chat-1' })
+  assert.deepEqual(notices.pop(), { text: 'notifyMuteChatDone', success: true })
+  facts.sessions.push('chat-1')
+  const [unmuteChat] = sessionMenu.resolve({ sessionId: 'chat-1', displayTitle: 'Alpha' })
+  assert.equal(unmuteChat.label, 'notifyUnmuteMenu', 'a muted chat offers the way back')
+  assert.equal(unmuteChat.icon.key, 'mobile-access.bell', 'with the plain bell')
+  await unmuteChat.run()
+  assert.deepEqual(posted.pop(), { action: 'unmute', kind: 'session', id: 'chat-1' })
+  assert.deepEqual(notices.pop(), { text: 'notifyUnmuteChatDone', success: true })
+
+  // A workspace mute is its own row on the workspace target, not a chat mute for
+  // every chat it holds.
+  const [muteWorkspace] = workspaceMenu.resolve({ workspaceId: 'w1', path: '/w', displayTitle: 'W' })
+  assert.equal(muteWorkspace.label, 'notifyMuteMenu')
+  await muteWorkspace.run()
+  assert.deepEqual(posted.pop(), { action: 'mute', kind: 'workspace', id: 'w1' })
+  assert.deepEqual(notices.pop(), { text: 'notifyMuteWorkspaceDone', success: true })
+  facts.workspaces.push('w1')
+  const [unmuteWorkspace] = workspaceMenu.resolve({ workspaceId: 'w1', path: '/w', displayTitle: 'W' })
+  assert.equal(unmuteWorkspace.label, 'notifyUnmuteMenu')
+  // The chat of that workspace resolves as muted through the membership helper,
+  // which is what the row marker and the notifier use too.
+  const [mutedByWorkspace] = sessionMenu.resolve({ sessionId: 'chat-1', displayTitle: 'Alpha' })
+  assert.equal(mutedByWorkspace.label, 'notifyUnmuteMenu', 'a chat of a muted workspace is muted too')
+}
+
+// The card renders and posts: the two lists, the per-row buttons and the one
+// request each button makes. Hooks are stubbed, so this is the markup and the
+// callbacks, not the state machine React drives.
+{
+  const source = client.slice(
+    client.indexOf('function MutedCard('),
+    client.indexOf('/** Phone glyph for the settings navigation row'),
+  )
+  assert.notEqual(source, '', 'the card should be one component')
+  const posted = []
+  const notices = []
+  const React = {
+    useState: (initial) => [initial, () => {}],
+    useRef: (initial) => ({ current: initial }),
+    useEffect: () => {},
+  }
+  const h = (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() })
+  const facts = {
+    sessions: ['chat-muted'],
+    workspaces: ['w2'],
+    effective: ['chat-muted', 'chat-of-w2'],
+    workspaceList: [
+      { id: 'w1', title: 'Open', muted: false },
+      { id: 'w2', title: 'Silent', muted: true },
+    ],
+    mutedChats: [{ id: 'chat-muted', title: 'Alpha' }],
+    problem: undefined,
+  }
+  const t = (key) => key
+  const postMute = async (change) => {
+    posted.push(change)
+    return { ok: true, notifications: facts }
+  }
+  const MutedCard = new Function(
+    'React', 'h', 'muteFacts', 'postMute', 'useMuteRevision', 't',
+    `${source}\nreturn MutedCard;`,
+  )(React, h, facts, postMute, () => 0, t)
+  const tree = MutedCard({ t })
+  const texts = []
+  const buttons = []
+  const walk = (node) => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (typeof node !== 'object') { texts.push(String(node)); return }
+    if (node.type === 'button') buttons.push(node)
+    walk(node.children)
+  }
+  walk(tree)
+  for (const key of ['notifyMutedTitle', 'notifyMutedWorkspacesLabel', 'notifyMutedChatsLabel', 'notifyMutedHint', 'Open', 'Silent', 'Alpha']) {
+    assert.ok(texts.includes(key), `the card shows ${key}`)
+  }
+  assert.equal(buttons.length, 3, 'a button per workspace and one for the muted chat')
+  const byLabel = (label) => buttons.filter((button) => button.children.includes(label))
+  assert.equal(byLabel('notifyMutedMute').length, 1, 'the audible workspace offers to mute')
+  assert.equal(byLabel('notifyMutedUnmute').length, 2, 'the muted workspace and the muted chat offer to unmute')
+
+  byLabel('notifyMutedMute')[0].props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(posted[0], { action: 'mute', kind: 'workspace', id: 'w1' })
+  // The unmute buttons come in row order: the muted workspace first, then the
+  // muted-chats block, whose rows are chats.
+  const unmute = byLabel('notifyMutedUnmute')
+  unmute[0].props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(posted[1], { action: 'unmute', kind: 'workspace', id: 'w2' })
+  unmute[1].props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(posted[2], { action: 'unmute', kind: 'session', id: 'chat-muted' })
 }
 
 console.log(`client: ${states.length} host states, ${verdicts.length} check verdicts — OK`)

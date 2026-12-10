@@ -21,6 +21,8 @@ const cordisLike = fileURLToPath(new URL('./cordis-like.mjs', import.meta.url))
 const silentRefusals = fileURLToPath(new URL('./silent-refusals.mjs', import.meta.url))
 const refusalMutations = fileURLToPath(new URL('./refusal-mutations.mjs', import.meta.url))
 const settingsMutations = fileURLToPath(new URL('./settings-mutations.mjs', import.meta.url))
+const mute = fileURLToPath(new URL('./mute.mjs', import.meta.url))
+const clientMount = fileURLToPath(new URL('./client-mount.mjs', import.meta.url))
 
 /** One sign-in configuration per run; `null` leaves the variable unset, which is
  * the factory state a fresh install has. */
@@ -55,10 +57,12 @@ function run (label, file, env) {
 for (const mode of modes) run(mode.label, gate, mode.env)
 run('bot runtime', bot, {})
 run('settings card', client, {})
+run('settings card mount', clientMount, {})
 run('file download', fileDownload, {})
 run('gestures', gestures, {})
 run('mutations', mutations, {})
 run('push', push, {})
+run('mute record', mute, {})
 run('webhook callback chatType', webhookChatType, {})
 run('cordis-like proxy', cordisLike, {})
 run('silent refusals', silentRefusals, {})

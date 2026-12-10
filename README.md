@@ -478,6 +478,36 @@ on the plain Wi-Fi address (`http://192.168.…`) the browser refuses to registe
 one and the page keeps the direct path. **Send a test** states which of those
 happened instead of showing nothing.
 
+### Muted chats and workspaces
+
+The `…` menu of a chat has **Mute notifications**, and the same action is on the
+context menu of a workspace row for the whole workspace. A muted chat keeps both
+halves silent at once: the page draws no banner and the Host sends no push, so
+the phone stays quiet too. Approval requests and `ask_user_question` prompts are
+muted with the answers — the operator asked that this chat not wake them, and a
+confirmation is still that chat speaking. A small crossed bell marks the row while
+the mute is on, and the chat still shows as unread in the list.
+
+A workspace mute covers every chat the workspace accounts for, including one
+created after the mute. Unmuting brings back exactly those chats: a chat muted on
+its own stays muted, because the two lists are separate entries in the record.
+
+The list lives on the Host in the `mobile-access/notifications` record, so the
+phone, every browser and the Desktop window obey the same choice. **Settings →
+Mobile access → Muted chats and workspaces** shows a switch per workspace and a
+restore button per muted chat, and reports a record it cannot read; such a record
+reads as "nothing is muted", because a phone that hears nothing while the
+settings say it should is the worse failure. The page reads the list on load and
+whenever it returns to the foreground, and its menu rows report the state without
+a round trip, so a mute pressed there applies to the next finished turn.
+
+The Telegram mirror follows the same list. A muted chat or workspace is not
+copied into Telegram, including a session with no bound chat, whose prompt and
+answer would otherwise reach every account on the allowlist. A prompt written in
+Telegram is still answered: that is a reply to the operator waiting in that chat,
+not a notification. Approval requests and questions keep their buttons there too,
+because they are what the chat has to answer.
+
 ### Background delivery (Web Push)
 
 **Background delivery** in the notifications card makes the Host send the
@@ -760,7 +790,9 @@ answer of that turn, together with the typing indicator and the live draft. It
 is for the case where the work happens in the desktop window but you want to
 follow it from a phone. With the mirror off, a prompt written in Telegram is
 still answered in that chat; the window's prompt, indicator, draft and answer
-stay there.
+stay there. A chat whose notifications are muted is not mirrored, and neither is
+a chat of a muted workspace: the mute list is the same one that silences banners
+and push.
 
 The row is drawn the way the answer notifications are: a dot and the sentence
 **Mirroring is on** or **Mirroring is off**, and below them one button that names

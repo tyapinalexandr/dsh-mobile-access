@@ -109,6 +109,24 @@ window.__ModuleLoader__.load({
 			notifyPushNoKey: "The Host has not produced a key for push yet; reopen this page and try again.",
 			notifyPushFailed: "The subscription was not saved. Check the Host log and try again.",
 			notifySystemHint: "In the desktop app the system decides whether a banner appears: allow DeepSeek Harness under macOS System Settings → Notifications, or Windows Settings → System → Notifications.",
+			notifyMutedTitle: "Muted chats and workspaces",
+			notifyMutedIntro: "A muted chat or workspace stays silent here and on the phone: no banner, no background push and no Telegram mirror. The only exception is the answer to a prompt written in Telegram itself. Confirmations and questions stay silent here and in push; the chat still shows as unread in the list.",
+			notifyMutedWorkspacesLabel: "Workspaces",
+			notifyMutedChatsLabel: "Muted chats",
+			notifyMutedWorkspacesEmpty: "No workspace is registered on this Host yet.",
+			notifyMutedChatsEmpty: "No chat is muted.",
+			notifyMutedHint: "Mute a chat or a workspace from its own menu; here the sound comes back.",
+			notifyMutedMark: "Notifications are muted for this chat",
+			notifyMutedProblem: "The mute list could not be read: ",
+			notifyMutedFailed: "Could not change notifications",
+			notifyMutedMute: "Mute",
+			notifyMutedUnmute: "Unmute",
+			notifyMuteMenu: "Mute notifications",
+			notifyUnmuteMenu: "Unmute notifications",
+			notifyMuteChatDone: "This chat is muted",
+			notifyUnmuteChatDone: "This chat is unmuted",
+			notifyMuteWorkspaceDone: "This workspace is muted",
+			notifyUnmuteWorkspaceDone: "This workspace is unmuted",
 			googleTitle: "Google sign-in",
 			googleIntro: "The OAuth client that lets the internet link sign you in. Both values are stored on this machine, not in the plugin configuration.",
 			googleIdLabel: "Client ID",
@@ -265,6 +283,24 @@ window.__ModuleLoader__.load({
 			notifyPushNoKey: "Хост ещё не создал ключ для push; перезагрузите страницу и попробуйте снова.",
 			notifyPushFailed: "Подписку не удалось сохранить. Посмотрите журнал хоста и попробуйте ещё раз.",
 			notifySystemHint: "В приложении на компьютере показ баннера решает система: разрешите уведомления для DeepSeek Harness в «Системных настройках» → «Уведомления» на macOS или в «Параметрах» → «Система» → «Уведомления» на Windows.",
+			notifyMutedTitle: "Заглушённые чаты и области",
+			notifyMutedIntro: "Из заглушённого чата или рабочей области не приходит ни баннера здесь, ни push на телефон, ни зеркала в Telegram. Исключение одно — ответ на промпт, написанный в самом Telegram. Запросы подтверждения и вопросы молчат здесь и в push; в списке чат остаётся непрочитанным.",
+			notifyMutedWorkspacesLabel: "Рабочие области",
+			notifyMutedChatsLabel: "Заглушённые чаты",
+			notifyMutedWorkspacesEmpty: "На этом хосте ещё нет рабочих областей.",
+			notifyMutedChatsEmpty: "Ни один чат не заглушён.",
+			notifyMutedHint: "Заглушить чат или рабочую область можно в их меню; здесь уведомления возвращаются.",
+			notifyMutedMark: "Уведомления из этого чата отключены",
+			notifyMutedProblem: "Список заглушённых не читается: ",
+			notifyMutedFailed: "Не удалось изменить настройку уведомлений",
+			notifyMutedMute: "Отключить",
+			notifyMutedUnmute: "Включить",
+			notifyMuteMenu: "Отключить уведомления",
+			notifyUnmuteMenu: "Включить уведомления",
+			notifyMuteChatDone: "Уведомления из этого чата отключены",
+			notifyUnmuteChatDone: "Уведомления из этого чата снова включены",
+			notifyMuteWorkspaceDone: "Уведомления из этой рабочей области отключены",
+			notifyUnmuteWorkspaceDone: "Уведомления из этой рабочей области снова включены",
 			googleTitle: "Вход через Google",
 			googleIntro: "OAuth-клиент, с которым интернет-ссылка пускает в рабочее пространство. Оба значения хранятся на этом компьютере, а не в настройках плагина.",
 			googleIdLabel: "Client ID",
@@ -388,6 +424,14 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 .ma_download:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 @media (max-width:480px){.ma_download_label{display:none}}
 .ma_download_label{font-size:12px;line-height:16px}
+/* The muted mark sits in the row's own 16px trailing cell, so it must not take
+ * space from the title or the time; the muted name in the card is the only
+ * element there that may grow, and it truncates instead of wrapping a row. */
+.ma_muted_mark{display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-label-tertiary);line-height:0}
+.ma_muted_row{align-items:center;justify-content:space-between;gap:8px;display:flex;min-width:0}
+.ma_muted_row .ma_status{flex:1;min-width:0}
+.ma_muted_row .ma_button{flex:none}
+.ma_muted_name{color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 /*
  * Below 768px the shell opens the right session panel across the whole viewport
  * (inline width calc(100vw + 1px), no grid track). That fullscreen panel is what
@@ -649,6 +693,174 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 
 		/** Host route that stores and tests this browser's push subscription. */
 		const PUSH_ROUTE = "api/mobile-access/push";
+
+		/**
+		 * Host route that reads the muted chats and workspaces, and changes them.
+		 *
+		 * Apart from the status route because a status `GET` also republishes the
+		 * links: this page reads the mute list on load and every time it comes back
+		 * to the foreground, and a mute read must not cost a Tailscale call.
+		 */
+		const MUTE_ROUTE = "api/mobile-access/notifications";
+
+		/**
+		 * The mute list this page holds, and the subscribers that draw from it.
+		 *
+		 * One copy for the menus, the row markers, the notification card and the
+		 * notifier. A mute pressed in a menu has to reach the banner decision of the
+		 * next finished turn without a reload, and four copies would be three
+		 * chances to disagree.
+		 */
+		let muteFacts = null;
+		let muteRevision = 0;
+		const muteSubscribers = new Set();
+
+		/**
+		 * Clean one block of the Host's answer.
+		 *
+		 * Everything is copied into plain arrays and objects: the card renders from
+		 * this value, and a shape this plugin did not write must not reach React as a
+		 * truthy non-list or a missing field.
+		 *
+		 * @param value - the `notifications` block of a Host answer.
+		 * @returns the block in the shape this page renders, or undefined when absent.
+		 */
+		function normalizeMuteFacts(value) {
+			if (value === null || typeof value !== "object") return undefined;
+			const ids = (list) => Array.isArray(list)
+				? list.filter((id) => typeof id === "string" && id !== "")
+				: [];
+			const named = (list, withMuted) => Array.isArray(list)
+				? list.flatMap((entry) => entry !== null && typeof entry === "object" && typeof entry.id === "string" && entry.id !== ""
+					? [{
+						id: entry.id,
+						title: typeof entry.title === "string" ? entry.title : "",
+						...(withMuted ? { muted: entry.muted === true } : {}),
+					}]
+					: [])
+				: [];
+			return {
+				sessions: ids(value.sessions),
+				workspaces: ids(value.workspaces),
+				effective: ids(value.effective),
+				workspaceList: named(value.workspaceList, true),
+				mutedChats: named(value.mutedChats, false),
+				problem: typeof value.problem === "string" && value.problem !== "" ? value.problem : undefined,
+			};
+		}
+
+		/**
+		 * Replace the page's copy of the mute list and tell every reader.
+		 *
+		 * @param value - the `notifications` block, as the Host reported it.
+		 * @returns the stored block, or undefined when the value was not one.
+		 */
+		function applyMuteFacts(value) {
+			const facts = normalizeMuteFacts(value);
+			if (facts === undefined) return undefined;
+			muteFacts = facts;
+			muteRevision += 1;
+			for (const subscriber of [...muteSubscribers]) {
+				try {
+					subscriber();
+				} catch {
+					// One broken listener must not keep the others from the new list.
+				}
+			}
+			return facts;
+		}
+
+		/**
+		 * Listen for mute-list changes.
+		 * @param subscriber - called after every change.
+		 * @returns the unsubscribe.
+		 */
+		function subscribeMute(subscriber) {
+			muteSubscribers.add(subscriber);
+			return () => { muteSubscribers.delete(subscriber); };
+		}
+
+		/**
+		 * Re-render a component whenever the mute list changes.
+		 *
+		 * @returns the revision, so an effect can depend on it rather than on an
+		 * object whose identity changes between renders.
+		 */
+		function useMuteRevision() {
+			const [revision, setRevision] = React.useState(muteRevision);
+			React.useEffect(() => subscribeMute(() => setRevision(muteRevision)), []);
+			return revision;
+		}
+
+		/**
+		 * Read the mute list from the Host.
+		 *
+		 * @param signal - optional cancellation; a menu that closes while the answer
+		 * is still travelling must not update the page from a popup nobody sees.
+		 * @returns the block the Host reported.
+		 */
+		async function readMuteFacts(signal) {
+			const response = await fetch(new URL(MUTE_ROUTE, document.baseURI).href, {
+				method: "GET",
+				headers: { accept: "application/json" },
+				cache: "no-store",
+				signal,
+			});
+			if (!response.ok) throw new Error(`HTTP ${response.status}`);
+			const body = await response.json();
+			if (body === null || typeof body !== "object") throw new Error("malformed notifications");
+			const facts = normalizeMuteFacts(body.notifications);
+			if (facts === undefined) throw new Error("malformed notifications");
+			return facts;
+		}
+
+		/**
+		 * The page's workspace snapshot, where the workspace controller is composed.
+		 * @param ctx - browser plugin context.
+		 * @returns the snapshot, or undefined.
+		 */
+		function workspaceSnapshotOf(ctx) {
+			return serviceOf(ctx, "workspaces")?.list?.getSnapshot?.();
+		}
+
+		/**
+		 * Whether a chat's notifications are off right now.
+		 *
+		 * A chat is muted by its own id, by any workspace that accounts for it, or —
+		 * for a chat the page's snapshot does not know yet, such as one archived into
+		 * a muted workspace — by the `effective` list the Host computed.
+		 *
+		 * @param sessionId - the chat that is about to announce something.
+		 * @param workspaces - the page's workspace snapshot, when it has one.
+		 * @returns whether the notification must stay silent.
+		 */
+		function isMutedSession(sessionId, workspaces) {
+			const facts = muteFacts;
+			if (facts === null) return false;
+			if (facts.sessions.includes(sessionId)) return true;
+			if (facts.workspaces.length === 0) return false;
+			const items = Array.isArray(workspaces?.items) ? workspaces.items : [];
+			for (const workspace of items) {
+				if (!facts.workspaces.includes(workspace.workspaceId)) continue;
+				if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId)) return true;
+			}
+			return facts.effective.includes(sessionId);
+		}
+
+		/**
+		 * Ask the Host to mute or unmute one chat or workspace.
+		 *
+		 * The answer carries the whole list, which is applied before returning: the
+		 * marker, the card and the next banner decision all read this copy.
+		 *
+		 * @param change - `{ action, kind, id }`.
+		 * @returns the Host's answer.
+		 */
+		async function postMute(change) {
+			const answer = await postJson(MUTE_ROUTE, change);
+			if (answer.ok === true) applyMuteFacts(answer.notifications);
+			return answer;
+		}
 
 		/**
 		 * How long after load the page arms background delivery.
@@ -3414,14 +3626,24 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		/**
 		 * Headless overlay entry: the session list carries the live `running` flag,
 		 * so one true→false edge is exactly one finished answer.
+		 *
+		 * @param useSessions - the session list hook.
+		 * @param openSession - opens the chat a banner names.
+		 * @param t - translator bound to this namespace.
+		 * @param isMuted - whether a chat's notifications are off right now; the Host
+		 * reads the same list before it pushes, so both halves stay silent together.
+		 * @param muteRevision - changes with the mute list, so an effect already
+		 * holding a timer re-reads the mute state instead of waiting for the next list
+		 * frame.
 		 */
-		function AnswerNotifier({ useSessions, openSession, t }) {
+		function AnswerNotifier({ useSessions, openSession, t, isMuted, muteRevision }) {
 			const list = useSessions((snapshot) => snapshot);
 			const seen = React.useRef(new Map());
 			// A notification held back for its preview, keyed by chat, with the timer
 			// and the sender that will still announce it if the preview never lands.
 			const pending = React.useRef(new Map());
 			const latest = React.useRef(list);
+			const muted = typeof isMuted === "function" ? isMuted : () => false;
 
 			// A chat held for its preview keeps its timer across list frames (the
 			// effect below re-runs on every one), and unmounting drops it.
@@ -3445,6 +3667,14 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					if (row === undefined || row.running === true) {
 						// The chat is already answering the next question: announcing the
 						// turn the user moved past would arrive with the wrong words.
+						clearTimeout(entry.timer);
+						pending.current.delete(id);
+						continue;
+					}
+					// Muted while this chat was waiting for its preview: the answer is
+					// still arriving, but it is exactly what the mute was meant to keep
+					// quiet.
+					if (muted(id)) {
 						clearTimeout(entry.timer);
 						pending.current.delete(id);
 						continue;
@@ -3474,6 +3704,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				if (finished.length === 0) return;
 				for (const row of finished) {
 					if (isSideTurn(row)) continue;
+					// A muted chat is silent on this device too, not only on the phone:
+					// the mute list is the same record the Host consults before pushing.
+					if (muted(row.id)) continue;
 					// A chat the user is actually looking at needs no announcement.
 					const watching = document.visibilityState === "visible" && document.hasFocus() && (row.retainedBy?.mainView ?? 0) > 0;
 					if (watching) continue;
@@ -3481,6 +3714,9 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					// The chat name alone does not say what arrived; the opening words of
 					// the answer do, and the fallback covers a turn with no text at all.
 					const send = (preview) => {
+						// One last read before the banner: the mute can be pressed in the
+						// second between the finished flag and the preview landing.
+						if (muted(row.id)) return;
 						void showAnswerNotification({
 							title,
 							body: preview !== "" ? preview : t("notifyBody"),
@@ -3507,7 +3743,7 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					}, PREVIEW_GRACE_MS);
 					pending.current.set(row.id, { timer, send });
 				}
-			}, [list, openSession, t]);
+			}, [list, openSession, t, muted, muteRevision]);
 
 			return null;
 		}
@@ -3591,9 +3827,160 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			]);
 		}
 
-		/** The session list hook only exists where the session plugin is composed. */
+		/**
+		 * The session list hook only exists where the session plugin is composed.
+		 *
+		 * The mute subscription lives here rather than inside the notifier so the
+		 * notifier itself stays a plain function of its props — the page's test drives
+		 * it without a React runtime, and a mute pressed mid-turn has to reach an
+		 * effect that may already be holding a preview timer.
+		 */
 		function AnswerNotifierSeat(props) {
-			return typeof props.useSessions === "function" ? h(AnswerNotifier, props) : null;
+			const muteRevision = useMuteRevision();
+			return typeof props.useSessions === "function" ? h(AnswerNotifier, { ...props, muteRevision }) : null;
+		}
+
+		/**
+		 * The mark beside a chat whose notifications are off.
+		 *
+		 * A trailing icon rather than a leading one: the leading cell is the row's
+		 * state dot, and muting changes nothing about whether the chat is answering.
+		 * The row renders nothing at all while the chat is audible, so a list with no
+		 * mute looks exactly as it did.
+		 *
+		 * @param sessionId - the row's chat.
+		 * @param t - translator bound to this namespace.
+		 * @param isMuted - asks the mute list about one chat, through the Host list and
+		 * the page's own workspace snapshot.
+		 */
+		function MutedChatMark({ sessionId, t, isMuted }) {
+			useMuteRevision();
+			if (typeof isMuted !== "function" || isMuted(sessionId) !== true) return null;
+			const label = t("notifyMutedMark");
+			return h("span", {
+				className: "ma_muted_mark",
+				title: label,
+				"aria-label": label,
+				role: "img",
+			}, h(BellOffIcon));
+		}
+
+		/** Bell glyph: drawn twice because one action mutes and the other unmutes. */
+		function BellIcon({ slashed }) {
+			return h("svg", {
+				width: 16,
+				height: 16,
+				viewBox: "0 0 16 16",
+				fill: "none",
+				"aria-hidden": "true",
+				focusable: "false",
+			}, [
+				h("path", {
+					key: "body",
+					d: "M8 2.1a3.7 3.7 0 0 1 3.7 3.7v2.5l1.3 2.1H2.9l1.3-2.1V5.8A3.7 3.7 0 0 1 8 2.1Z",
+					stroke: "currentColor",
+					strokeWidth: 1.2,
+					strokeLinejoin: "round",
+				}),
+				h("path", {
+					key: "clapper",
+					d: "M6.5 12.6a1.6 1.6 0 0 0 3 0",
+					stroke: "currentColor",
+					strokeWidth: 1.2,
+					strokeLinecap: "round",
+				}),
+				...(slashed === true ? [h("path", {
+					key: "slash",
+					d: "M2.6 2.6l10.8 10.8",
+					stroke: "currentColor",
+					strokeWidth: 1.2,
+					strokeLinecap: "round",
+				})] : []),
+			]);
+		}
+
+		/** Bell with a slash: notifications are off for a chat or a workspace. */
+		function BellOffIcon() {
+			return h(BellIcon, { slashed: true });
+		}
+
+		/** Plain bell: the action offers to bring notifications back. */
+		function BellOnIcon() {
+			return h(BellIcon, {});
+		}
+
+		/**
+		 * The chat and workspace menu rows that mute notifications.
+		 *
+		 * Structured contributions rather than legacy Slot rows: the menu places them
+		 * with the shipped actions, keyboard-navigates and dismisses them the same
+		 * way, and the actions follow the plugin's lifetime instead of a component
+		 * tree.
+		 *
+		 * The muted state comes from the page's copy of the list, not from a Host
+		 * round trip while the menu opens: an answer that arrived after the menu's
+		 * short preparation budget would leave the row out of the menu entirely, and
+		 * the copy is refreshed on load, on every return to the foreground, and after
+		 * every press.
+		 *
+		 * @param ctx - browser plugin context.
+		 * @param t - translator bound to this namespace.
+		 */
+		function registerNotificationMenus(ctx, t) {
+			const menus = ctx.contextMenus;
+			if (menus === undefined || typeof menus.register !== "function") return;
+			const isMuted = (sessionId) => isMutedSession(sessionId, workspaceSnapshotOf(ctx));
+			const change = async (action, kind, id, done) => {
+				const answer = await postMute({ action, kind, id });
+				if (answer.ok !== true) {
+					throw new Error(typeof answer.message === "string" && answer.message !== "" ? answer.message : t("notifyMutedFailed"));
+				}
+				menus.notify(t(done), true);
+			};
+			ctx.effect(() => menus.register({
+				id: "mobile-access.notifications",
+				target: "session",
+				// After the shipped row actions and before Copy id: muting concerns what
+				// the chat tells you, so it belongs beside them, not beside Archive.
+				order: 350,
+				resolve: (target) => {
+					const muted = isMuted(target.sessionId);
+					return [{
+						id: muted ? "unmute" : "mute",
+						label: t(muted ? "notifyUnmuteMenu" : "notifyMuteMenu"),
+						icon: { key: muted ? "mobile-access.bell" : "mobile-access.bell-off" },
+						failureLabel: t("notifyMutedFailed"),
+						run: () => change(
+							muted ? "unmute" : "mute",
+							"session",
+							target.sessionId,
+							muted ? "notifyUnmuteChatDone" : "notifyMuteChatDone",
+						),
+					}];
+				},
+			}), "mobile-access: chat notification menu");
+			ctx.effect(() => menus.register({
+				id: "mobile-access.notifications",
+				target: "workspace",
+				// Between Reveal and Delete: the sound of a whole workspace is a property
+				// of the row, like where it lives, and deleting stays last.
+				order: 250,
+				resolve: (target) => {
+					const muted = muteFacts !== null && muteFacts.workspaces.includes(target.workspaceId);
+					return [{
+						id: muted ? "unmute" : "mute",
+						label: t(muted ? "notifyUnmuteMenu" : "notifyMuteMenu"),
+						icon: { key: muted ? "mobile-access.bell" : "mobile-access.bell-off" },
+						failureLabel: t("notifyMutedFailed"),
+						run: () => change(
+							muted ? "unmute" : "mute",
+							"workspace",
+							target.workspaceId,
+							muted ? "notifyUnmuteWorkspaceDone" : "notifyMuteWorkspaceDone",
+						),
+					}];
+				},
+			}), "mobile-access: workspace notification menu");
 		}
 
 		/**
@@ -4388,6 +4775,10 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				try {
 					const body = await readStatus(retry);
 					if (!alive.current) return;
+					// The card draws from the page's copy of the mute list, and the status
+					// route reports the same block: one write keeps the card, the row
+					// markers and the notifier on the same picture.
+					applyMuteFacts(body.notifications);
 					setStatus({ phase: "ready", body });
 				} catch (error) {
 					if (!alive.current) return;
@@ -4507,6 +4898,11 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 					onSaved: () => { void load(false); },
 				}),
 				h(NotificationCard, { t, key: "notifications", push: body?.push }),
+				// A Host that predates the mute list reports no block; drawing the card
+				// would offer switches nothing reads.
+				body?.notifications !== undefined && body?.notifications !== null
+					? h(MutedCard, { t, key: "muted" })
+					: null,
 			]);
 		}
 
@@ -4706,6 +5102,100 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			]);
 		}
 
+		/**
+		 * The muted chats and workspaces, with the buttons that bring them back.
+		 *
+		 * Muting starts where the chat or the workspace is — its own menu — because
+		 * that is where the idea occurs. This card exists so the list can be read and
+		 * undone without hunting for a chat that has gone quiet, and so a workspace
+		 * switch does not need a row menu on every platform.
+		 */
+		function MutedCard({ t }) {
+			useMuteRevision();
+			const [phase, setPhase] = React.useState(null);
+			const [notice, setNotice] = React.useState(null);
+			const alive = React.useRef(true);
+			React.useEffect(() => () => { alive.current = false; }, []);
+
+			const facts = muteFacts;
+			if (facts === null) return null;
+
+			const toggle = async (change, key) => {
+				setPhase(key);
+				setNotice(null);
+				try {
+					const answer = await postMute(change);
+					if (!alive.current) return;
+					if (answer.ok !== true) {
+						const message = typeof answer.message === "string" ? answer.message : "";
+						setNotice(message !== "" ? message : t("notifyMutedFailed"));
+					}
+				} catch (error) {
+					if (!alive.current) return;
+					setNotice(`${t("notifyMutedFailed")}: ${error instanceof Error ? error.message : String(error)}`);
+				}
+				if (alive.current) setPhase(null);
+			};
+
+			const button = (change, key, label) => h("button", {
+				type: "button",
+				className: "ma_button",
+				key: "action",
+				disabled: phase !== null,
+				onClick: () => { void toggle(change, key); },
+			}, label);
+
+			const rows = [];
+			rows.push(h("p", { className: "ma_label", key: "workspaces-label" }, t("notifyMutedWorkspacesLabel")));
+			if (facts.workspaceList.length === 0) {
+				rows.push(h("p", { className: "ma_hint", key: "workspaces-empty" }, t("notifyMutedWorkspacesEmpty")));
+			} else {
+				rows.push(h("div", { className: "ma_field", key: "workspaces" }, facts.workspaceList.map((workspace) => h("div", {
+					className: "ma_muted_row",
+					key: workspace.id,
+				}, [
+					h("div", { className: "ma_status", key: "state" }, [
+						h("span", { className: "ma_dot", "data-state": workspace.muted ? undefined : "serving", key: "dot" }),
+						h("span", { className: "ma_muted_name", key: "name" }, workspace.title !== "" ? workspace.title : t("notifyUntitled")),
+					]),
+					button({
+						action: workspace.muted ? "unmute" : "mute",
+						kind: "workspace",
+						id: workspace.id,
+					}, `workspace:${workspace.id}`, workspace.muted ? t("notifyMutedUnmute") : t("notifyMutedMute")),
+				]))));
+			}
+			rows.push(h("p", { className: "ma_label", key: "chats-label" }, t("notifyMutedChatsLabel")));
+			if (facts.mutedChats.length === 0) {
+				rows.push(h("p", { className: "ma_hint", key: "chats-empty" }, t("notifyMutedChatsEmpty")));
+			} else {
+				rows.push(h("div", { className: "ma_field", key: "chats" }, facts.mutedChats.map((chat) => h("div", {
+					className: "ma_muted_row",
+					key: chat.id,
+				}, [
+					h("span", { className: "ma_muted_name", key: "name" }, chat.title !== "" ? chat.title : t("notifyUntitled")),
+					button({
+						action: "unmute",
+						kind: "session",
+						id: chat.id,
+					}, `session:${chat.id}`, t("notifyMutedUnmute")),
+				]))));
+			}
+			rows.push(h("p", { className: "ma_hint", key: "hint" }, t("notifyMutedHint")));
+			if (facts.problem !== undefined) {
+				rows.push(h("p", { className: "ma_error", key: "problem" }, `${t("notifyMutedProblem")}${facts.problem}`));
+			}
+			if (notice !== null) {
+				rows.push(h("p", { className: "ma_error", key: "notice", role: "status" }, notice));
+			}
+
+			return h("div", { className: "ma_card" }, [
+				h("p", { className: "ma_label", key: "title" }, t("notifyMutedTitle")),
+				h("p", { className: "ma_intro", key: "intro" }, t("notifyMutedIntro")),
+				...rows,
+			]);
+		}
+
 		/** Phone glyph for the settings navigation row. */
 		function MobileAccessIcon({ size }) {
 			const edge = Number(size) || 16;
@@ -4724,8 +5214,12 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		 * changes nothing about when this plugin mounts — the `shell.overlay` slot it
 		 * already registers into is published by that same bundle, so the shell is here
 		 * in any composition that can mount this plugin at all.
+		 *
+		 * `contextMenus` is what the chat and workspace rows are contributed to. The
+		 * package is declared in `dsh.client.inject` as well: a bundle that names a
+		 * service it does not compose would otherwise mount against a missing one.
 		 */
-		const inject = ["slots", "locale", "connection", "layout"];
+		const inject = ["slots", "locale", "connection", "layout", "contextMenus"];
 
 		/**
 		 * How long a page must stay hidden before its socket is assumed lost.
@@ -4940,8 +5434,61 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 				locale: NS,
 				inject: () => ({
 					openSession: (sessionId) => openChatSession(ctx, sessionId),
+					// Read through the page's live workspace snapshot at the moment a turn
+					// finishes, so a chat created in a muted workspace is silent on its
+					// first answer instead of on the second after a refresh.
+					isMuted: (sessionId) => isMutedSession(sessionId, workspaceSnapshotOf(ctx)),
 				}),
 			}, AnswerNotifierSeat));
+
+			// The mark beside a muted chat: the same list, read fresh for each row.
+			ctx.slots.inject("sidebar.session.row.trailing", () => ctx.slots.register({
+				name: "sidebar.session.row.trailing",
+				id: "mobile-access.muted",
+				order: 0,
+				locale: NS,
+				inject: () => ({
+					isMuted: (sessionId) => isMutedSession(sessionId, workspaceSnapshotOf(ctx)),
+				}),
+			}, MutedChatMark));
+
+			// Glyphs for the two menu actions. A key the menu cannot resolve would
+			// render the row without its icon beside the shipped ones that have one.
+			ctx.slots.inject("contextMenu.icon", () => ctx.slots.register({
+				name: "contextMenu.icon",
+				key: "mobile-access.bell-off",
+			}, BellOffIcon));
+			ctx.slots.inject("contextMenu.icon", () => ctx.slots.register({
+				name: "contextMenu.icon",
+				key: "mobile-access.bell",
+			}, BellOnIcon));
+
+			registerNotificationMenus(ctx, t);
+
+			// The mute list is read on load and again on every return to the
+			// foreground: a chat muted from another device, or a workspace muted while
+			// this page slept, must silence the next banner without a reload.
+			ctx.effect(() => {
+				let live = true;
+				const refresh = () => {
+					void readMuteFacts().then((facts) => {
+						if (live) applyMuteFacts(facts);
+					}, () => {
+						// A read that failed leaves the previous list in place. A page that
+						// has never read one stays unmuted, which is the louder of the two
+						// failures and therefore the safe one.
+					});
+				};
+				refresh();
+				const onReturn = () => { if (document.visibilityState === "visible") refresh(); };
+				document.addEventListener("visibilitychange", onReturn);
+				window.addEventListener("focus", onReturn);
+				return () => {
+					live = false;
+					document.removeEventListener("visibilitychange", onReturn);
+					window.removeEventListener("focus", onReturn);
+				};
+			}, "mobile-access: muted chats");
 		}
 
 		exports.apply = apply;

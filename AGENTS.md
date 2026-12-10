@@ -10,3 +10,28 @@
 - `/new` uses the workspace that contains the bound session's id in `sessionIds`; the remembered id is only a fallback when there is no binding or the session is not listed.
 - `session/workspace-attach-failed`: user message EN+RU, no `bind`, previous binding kept.
 - If the registry is missing, the bot answers that the list is unavailable (RU: «недоступно»).
+
+## Mute notifications
+
+- One record on the Host: `mobile-access/notifications`, decoded and mutated by
+  `mute.js`. Both halves read it: `mutedNow` gates the `turn/end` push and the
+  prompt pushes, the page gates its own banner in `AnswerNotifier`.
+- Menu rows are structured `ctx.contextMenus` contributions for the `session` and
+  `workspace` targets (orders 350 and 250). The built-in session rows are data
+  contributions too; do not move this to the legacy
+  `sidebar.workspaces.session.menu.item` slot.
+- `sessions` and `workspaces` are separate lists: unmuting a workspace must not
+  unmute a chat muted on its own. `effective` in the payload is computed at read
+  time from the registry's `sessionIds`, never stored.
+- A broken record reads as "nothing is muted" (fail open) and is reported as
+  `problem`; the card renders it, the delivery paths ignore it and speak.
+- The chat row mark is the `sidebar.session.row.trailing` seat; it draws nothing
+  for an audible chat.
+- The Telegram mirror reads the same record (`readMuted` on the bot runtime): a
+  muted chat or workspace is not mirrored and an unbound Session announces
+  nothing. A prompt typed in Telegram is still answered — reply, not
+  notification — and approval/question prompts keep their buttons there.
+- `test/mute.mjs` covers the record; `test/gate.mjs` covers the route and the
+  muted delivery; `test/client.mjs` covers the menu, marker, card and notifier;
+  `test/client-mount.mjs` mounts the browser half against the shell services, so
+  a slot name or service declaration that broke the mount fails there.

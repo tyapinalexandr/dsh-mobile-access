@@ -282,6 +282,7 @@ function makeWorld (options = {}) {
   }
   const users = options.users ?? ['42']
   const echo = { on: options.echo === true }
+  const muted = new Set(options.muted ?? [])
   const bot = createTelegramBot({
     ctx,
     readToken: async () => options.token ?? TOKEN,
@@ -296,10 +297,17 @@ function makeWorld (options = {}) {
       if (options.echoThrow === true) throw new Error('the switch is unreadable')
       return echo.on
     },
+    // The mute list, as the Host answers it: a scenario adds a Session to the set
+    // to silence it, and reads the set through the returned world to prove the
+    // bot follows the record without a restart.
+    readMuted: async (sessionId) => {
+      if (options.mutedThrow === true) throw new Error('the mute list is unreadable')
+      return muted.has(sessionId)
+    },
     logger: ctx.logger,
   })
   const api = installBotApi({ fail: options.fail ?? {} })
-  return { bot, records, listeners, warnings, controller, uploads, questions, api, users, archive, echo }
+  return { bot, records, listeners, warnings, controller, uploads, questions, api, users, archive, echo, muted }
 }
 
 /** One private text message, as Telegram delivers it. */
@@ -2323,6 +2331,102 @@ scenario('a mirrored prompt and its answer share one ordinary caption', async ()
   assert.equal(bodyOf(answer), 'It restarted at 09:12.')
   assert.equal(/\u{1F7E2}/u.test(prompt), false, 'an answer mark never appears on a prompt')
   assert.equal(/\u{1F535}/u.test(answer), false, 'a prompt mark never appears on an answer')
+})
+
+scenario('a muted chat mirrors nothing, but the prompt typed there is still answered', async () => {
+  const world = makeWorld({ echo: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const sessionId = world.bot.bindings.get('42')
+  const session = { id: sessionId }
+  world.muted.add(sessionId)
+
+  // A desktop turn while the mirror is on: the chat is muted, so nothing leaves
+  // — no prompt copy, no typing indicator, no draft, no answer.
+  const quiet = world.api.length
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  world.listeners.get('session/event')(session, {
+    type: 'user/message',
+    data: {
+      id: 'm1',
+      content: [{ type: 'text', text: 'typed on the desktop' }],
+      source: { kind: 'user', rpcId: 'browser-1' },
+    },
+  })
+  world.listeners.get('agent/assistant-stream')({
+    agent: { session: { id: sessionId } },
+    frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text: 'thinking quietly' } },
+  })
+  await flush()
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Muted answer.' }] } },
+  })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  assert.deepEqual(
+    world.api.slice(quiet).map((call) => call.method),
+    [],
+    'a muted chat sends nothing to Telegram: no mirror, no typing, no answer',
+  )
+
+  // Muting silences notifications, not a reply: a prompt typed in this chat is
+  // answered here, because the operator is waiting in this chat.
+  await world.bot.handle(readUpdate(message('42', '42', 'is it done?')))
+  const own = world.controller.prompts.at(-1).requestId
+  const answered = world.api.length
+  world.listeners.get('session/event')(session, { type: 'turn/start', data: {} })
+  claimOwnPrompt(world, session, own)
+  world.listeners.get('session/event')(session, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'Yes, done.' }] } },
+  })
+  world.listeners.get('session/event')(session, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+  await flush()
+  const answers = world.api.slice(answered)
+    .filter((call) => call.method === 'sendRichMessage')
+    .map((call) => bodyOf(call.params.rich_message.markdown))
+  assert.ok(answers.includes('Yes, done.'), 'the answer to the chat own prompt still arrives')
+
+  // An unbound Session is announced to every allowlisted chat; a mute silences
+  // that announcement too.
+  world.muted.add('unbound-muted')
+  const announced = world.api.length
+  world.listeners.get('session/event')({ id: 'unbound-muted' }, {
+    type: 'user/message',
+    data: {
+      id: 'u1',
+      content: [{ type: 'text', text: 'from another session' }],
+      source: { kind: 'user', rpcId: 'browser-9' },
+    },
+  })
+  await flush()
+  assert.equal(world.api.length, announced, 'a muted unbound Session announces nothing')
+})
+
+scenario('a mute list that cannot be read keeps the mirror working', async () => {
+  // The list is a courtesy: a broken record must not silence a bot the operator
+  // is using, exactly as the Host's own push path fails open.
+  const world = makeWorld({ echo: true, mutedThrow: true })
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  const session = { id: world.bot.bindings.get('42') }
+  const mark = world.api.length
+  world.listeners.get('session/event')(session, {
+    type: 'user/message',
+    data: {
+      id: 'm1',
+      content: [{ type: 'text', text: 'still mirrored' }],
+      source: { kind: 'user', rpcId: 'browser-2' },
+    },
+  })
+  await flush()
+  assert.ok(
+    world.api.slice(mark).filter((call) => call.method === 'sendRichMessage').length >= 1,
+    'a broken mute record does not silence the mirror',
+  )
 })
 
 scenario('a header says unknown rather than guessing, and follows the chat language', async () => {

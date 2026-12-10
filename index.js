@@ -153,6 +153,7 @@ import {
   pushSubject,
   readSubscription,
 } from './push.js'
+import { isMuted, muteRecord, readMuteRecord, readMuteRequest, toggledMute } from './mute.js'
 import {
   COMMAND_MENU_BUTTON,
   deleteWebhook,
@@ -290,6 +291,15 @@ const GESTURES_ROUTE_PATH = '/api/mobile-access/gestures'
  * from a browser that is already signed in and from nowhere else.
  */
 const PUSH_ROUTE_PATH = '/api/mobile-access/push'
+
+/**
+ * Exact Fetch route that reads and changes the muted chats and workspaces.
+ *
+ * Apart from the status route because a `POST` there republishes the links: the
+ * page asks for the mute list on load and after every focus, and a read that
+ * republished would spend a Tailscale call each time the tab came back.
+ */
+export const NOTIFICATION_ROUTE_PATH = '/api/mobile-access/notifications'
 
 /**
  * Exact Fetch route that streams one file to the browser.
@@ -778,6 +788,25 @@ const GESTURE_FLAG_KEYS = ['edgeSwipe', 'swipeAnywhere', 'rightPanelSwipe', 'tra
  * store anyway, because losing it silently stops that phone's notifications.
  */
 const PUSH_RECORD = 'mobile-access/push'
+
+/**
+ * Chats and workspaces whose notifications are off.
+ *
+ * Its own record rather than a field on the push one: the mute list survives
+ * dropping the keypair (a phone that unsubscribed today may subscribe again
+ * tomorrow, and its muted chats are still muted), and a record the mute list
+ * cannot read must not break push the way a broken push record does.
+ */
+const NOTIFICATION_RECORD = 'mobile-access/notifications'
+
+/**
+ * How many muted chats are asked for their titles when the page reads the list.
+ *
+ * Every title is a Session-controller read, and the card only needs enough rows
+ * to recognise what it is unmuting; the rest keep their ids and can still be
+ * unmuted from the page's own chat list.
+ */
+const MUTE_TITLE_LIMIT = 40
 
 /**
  * How long one push delivery may wait for the push service.
@@ -1387,6 +1416,55 @@ async function writeGestureFlags (credentials, patch) {
     return Promise.resolve({ kind: 'grant', payload })
   })
   return gestureFlagsFrom(record?.payload)
+}
+
+/**
+ * The muted chats and workspaces now stored.
+ *
+ * A store that throws, and a record this plugin did not write, both answer the
+ * empty list plus the reason: the mute list is a courtesy, and a phone that
+ * hears nothing because a record got into an unknown shape would be the worse
+ * failure. The status route reports the reason, the delivery path ignores it and
+ * speaks.
+ *
+ * @param credentials - the persistent credential provider.
+ * @returns `{ sessions, workspaces }`, plus `problem` when the record could not be read.
+ */
+async function readMuteState (credentials) {
+  try {
+    const record = await credentials.readRecord(NOTIFICATION_RECORD)
+    const mute = readMuteRecord(record)
+    if (mute !== undefined) return mute
+    if (record === undefined) return { sessions: [], workspaces: [] }
+    return {
+      sessions: [],
+      workspaces: [],
+      problem: `${NOTIFICATION_RECORD} holds a record in an unexpected format; mute a chat again to replace it`,
+    }
+  } catch (cause) {
+    return { sessions: [], workspaces: [], problem: firstLine(cause) }
+  }
+}
+
+/**
+ * Mute or unmute one chat or workspace, against the record the write sees.
+ *
+ * The whole record is rebuilt inside `modifyRecord`, not from a copy read a
+ * moment earlier: two devices pressing different mutes would otherwise both
+ * succeed, and the later full payload would put the other one back. A record
+ * this plugin did not write is replaced, which is also what the reported problem
+ * tells the operator to do by pressing again.
+ *
+ * @param credentials - the persistent credential provider.
+ * @param request - `{ kind, id, muted }` from {@link readMuteRequest}.
+ * @returns the lists now stored.
+ */
+async function toggleMute (credentials, request) {
+  const record = await credentials.modifyRecord(NOTIFICATION_RECORD, (current) => {
+    const mute = readMuteRecord(current) ?? { sessions: [], workspaces: [] }
+    return Promise.resolve(muteRecord(toggledMute(mute, request.kind, request.id, request.muted)))
+  })
+  return readMuteRecord(record) ?? { sessions: [], workspaces: [] }
 }
 
 /**
@@ -2951,6 +3029,10 @@ export async function apply (ctx) {
       // Settings takes effect without a restart. Never rejects: an unreadable
       // setting leaves the bot quiet rather than costing an answer.
       readEcho: () => readTelegramEcho(ctx.credentials),
+      // The same mute record the page and the push path read: a chat silenced in
+      // the GUI must not keep mirroring into Telegram. Read when a message would
+      // leave rather than cached, so a mute applies to the turn already running.
+      readMuted: (sessionId) => mutedNow(sessionId),
       // The archive is the Workspace registry's own set, the same one the Host's
       // step gate reads. It is read through the outer context because the
       // injected context names only the three services the bot cannot work
@@ -3184,6 +3266,88 @@ export async function apply (ctx) {
     return ''
   }
 
+  /**
+   * The workspaces that account for one chat.
+   *
+   * The registry is what says a chat belongs to a workspace — its projected
+   * `sessionIds` are already filtered by the canonical cwd index — so a workspace
+   * mute silences exactly the chats that workspace shows. It is looked up on each
+   * delivery rather than cached: a chat opened in a muted workspace a minute ago
+   * must be silent on its first finished turn, and one that moved out must speak
+   * again, both without a Host restart.
+   *
+   * @param sessionId - the chat a notification is about.
+   * @returns the ids of the workspaces containing it; empty when none or when the registry is unavailable.
+   */
+  const workspaceIdsOf = (sessionId) => {
+    try {
+      const registry = ctx.get('workspaceRegistry')
+      if (registry === undefined || typeof registry.list !== 'function') return []
+      return registry
+        .list()
+        .filter((workspace) => Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(sessionId))
+        .map((workspace) => workspace.id)
+    } catch {
+      // A registry that refused costs the workspace share of the mute list only:
+      // a muted chat of its own stays muted.
+      return []
+    }
+  }
+
+  /**
+   * Whether a chat's notifications are off, read at the moment it would speak.
+   *
+   * Read on every delivery rather than cached: a mute pressed a minute ago must
+   * apply to the next finished turn without a restart, and the page's own banner
+   * consults the same record, so the two halves agree.
+   *
+   * @param sessionId - the chat about to announce an answer or a prompt.
+   * @returns whether the notification must stay silent.
+   */
+  const mutedNow = async (sessionId) => {
+    const mute = await readMuteState(ctx.credentials)
+    return isMuted(mute, sessionId, workspaceIdsOf(sessionId))
+  }
+
+  /**
+   * The mute lists as both the card and the page need them.
+   *
+   * The workspaces are all of them, muted or not, because the card offers a
+   * switch for each; the chats are only the muted ones, because the card's job is
+   * to bring them back. `effective` carries the chats a muted workspace silences
+   * at read time, which is the answer for a session the page's own snapshot does
+   * not contain yet (a chat archived into a muted workspace, for example).
+   *
+   * @returns the block the status route and the notification route both report.
+   */
+  const notificationFacts = async () => {
+    const mute = await readMuteState(ctx.credentials)
+    let workspaces = []
+    try {
+      const registry = ctx.get('workspaceRegistry')
+      if (registry !== undefined && typeof registry.list === 'function') workspaces = registry.list()
+    } catch {
+      workspaces = []
+    }
+    const effective = new Set(mute.sessions)
+    const workspaceList = workspaces.map((workspace) => {
+      const muted = mute.workspaces.includes(workspace.id)
+      if (muted) for (const id of workspace.sessionIds) effective.add(id)
+      return { id: workspace.id, title: workspace.title, muted }
+    })
+    const titled = mute.sessions.slice(0, MUTE_TITLE_LIMIT)
+    const mutedChats = await Promise.all(titled.map(async (id) => ({ id, title: await titleOf({ id }) })))
+    for (const id of mute.sessions.slice(MUTE_TITLE_LIMIT)) mutedChats.push({ id, title: '' })
+    return {
+      sessions: [...mute.sessions],
+      workspaces: [...mute.workspaces],
+      effective: [...effective],
+      workspaceList,
+      mutedChats,
+      ...(mute.problem === undefined ? {} : { problem: mute.problem }),
+    }
+  }
+
   /** Status payload for the Settings section; never cached by the browser. */
   const payload = async () => {
     const signIn = await signInState()
@@ -3235,6 +3399,10 @@ export async function apply (ctx) {
       // The gesture switches, so the page can put back what was stored without
       // a second route for the read. Absent in the store is reported as on.
       gestures: await readGestureFlags(ctx.credentials),
+      // Which chats and workspaces are muted, so the card can show and undo
+      // them; the page reads the same block on its own route, without the
+      // publications this one republishes.
+      notifications: await notificationFacts(),
     }, { headers: { 'cache-control': 'no-store' } })
   }
 
@@ -3748,6 +3916,75 @@ export async function apply (ctx) {
   }), 'mobile-access: push route')
 
   /**
+   * Read and change the muted chats and workspaces.
+   *
+   * A route of its own, apart from the status route: the page asks for the mute
+   * list when it loads and whenever it comes back to the foreground, and a `GET`
+   * on the status route would republish the links each time the phone woke. The
+   * body is JSON for a change — `{ action: 'mute' | 'unmute', kind: 'session' |
+   * 'workspace', id }` — and the answer carries the whole list back, so the card
+   * and the row markers update from one round trip.
+   *
+   * Exact routes answer only the owner Peer, which is the same audience the push
+   * subscription route accepts: the mute list is stored on this machine and
+   * belongs to nobody else.
+   */
+  ctx.effect(() => ctx.connection.fetch.register({
+    path: NOTIFICATION_ROUTE_PATH,
+    methods: ['GET', 'POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      const reply = (body, status = 200) => Response.json(body, {
+        status,
+        headers: { 'cache-control': 'no-store' },
+      })
+      if (request.method !== 'POST') {
+        try {
+          return reply({ ok: true, notifications: await notificationFacts() })
+        } catch (cause) {
+          return reply({ ok: false, message: firstLine(cause) }, 500)
+        }
+      }
+      let body
+      try {
+        body = await request.json()
+      } catch {
+        return reply({ ok: false, message: 'The request body is not JSON.' }, 400)
+      }
+      const change = readMuteRequest(body)
+      if (change === undefined) return reply({ ok: false, message: 'Unknown notification action.' }, 400)
+      const credentials = ctx.credentials
+      if (typeof credentials.modifyRecord !== 'function' || typeof credentials.readRecord !== 'function') {
+        return reply({ ok: false, message: 'The mounted credential provider cannot store values, so notifications cannot be muted here.' }, 503)
+      }
+      // A workspace that is no longer registered cannot be muted: the card would
+      // then offer to bring sound back to a row that has disappeared. Unknown is
+      // reported only when the registry can answer at all — an unavailable one is
+      // not a reason to refuse a mute the operator pressed.
+      if (change.kind === 'workspace') {
+        let known
+        try {
+          const registry = ctx.get('workspaceRegistry')
+          if (registry !== undefined && typeof registry.get === 'function') known = registry.get(change.id) !== undefined
+        } catch {
+          known = undefined
+        }
+        if (known === false) return reply({ ok: false, message: 'That workspace is unknown.' }, 404)
+      }
+      try {
+        await toggleMute(credentials, change)
+      } catch (cause) {
+        return reply({ ok: false, message: firstLine(cause) }, 500)
+      }
+      try {
+        return reply({ ok: true, notifications: await notificationFacts() })
+      } catch (cause) {
+        return reply({ ok: false, message: firstLine(cause) }, 500)
+      }
+    },
+  }), 'mobile-access: notification settings route')
+
+  /**
    * Download one file of any size.
    *
    * The preview link points here instead of `api/file`. That route caps every
@@ -3809,6 +4046,10 @@ export async function apply (ctx) {
     const endedAt = Date.now()
     const sessionId = session.id
     void (async () => {
+      // A muted chat is not news, whatever the turn produced: the same record
+      // silences the page's own banner, so the phone must not draw the one the
+      // window was told to skip.
+      if (await mutedNow(sessionId)) return
       const title = await titleOf(session)
       const body = answer === ''
         ? (typeof reason?.kind === 'string' && reason.kind !== 'completed' ? `The turn ended: ${reason.kind}.` : 'The answer is ready.')
@@ -3898,6 +4139,9 @@ export async function apply (ctx) {
       if (settled) return
       void (async () => {
         try {
+          // A muted chat is muted for prompts too: the operator asked not to be
+          // woken by this chat, and a confirmation is still this chat speaking.
+          if (await mutedNow(target.sessionId)) return
           const name = (await titleOf(target.session)) || 'DeepSeek Harness'
           // One tag per chat: a prompt replaces the previous one for that chat, so
           // asking twice does not leave two banners to dismiss. The chat still
