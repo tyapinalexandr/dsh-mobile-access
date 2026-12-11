@@ -1933,6 +1933,18 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			return doc.querySelector('[role="dialog"][data-shortcut-modal="settings"]');
 		}
 
+		/**
+		 * The in-page back control of a settings screen that is not the list.
+		 * DS Bot marks it; a shell that has none still closes the whole dialog.
+		 *
+		 * @param {Document | object | null | undefined} doc
+		 */
+		function settingsPageBack(doc) {
+			const button = settingsRoot(doc)?.querySelector?.("[data-settings-back]");
+			if (typeof button?.click !== "function" || button.disabled === true) return null;
+			return button;
+		}
+
 		/** @param {object | null | undefined} button */
 		function buttonCurrent(button) {
 			if (button == null) return false;
@@ -3216,6 +3228,8 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			const action = () => {
 				const overlay = backOverlay(doc);
 				if (overlay != null) return () => dismissBackOverlay(doc, overlay);
+				const pageBack = settingsPageBack(doc);
+				if (pageBack != null) return () => pageBack.click();
 				if (settingsRoot(doc) != null) return () => closeSettings(doc);
 				const panelId = readPanelId(ctx, doc);
 

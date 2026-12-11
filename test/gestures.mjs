@@ -4927,6 +4927,38 @@ async function test31_toast_swipe_dismiss () {
   assert.equal(host.count(), 0, 'test 31 toast swipe removes its listeners')
 }
 
+async function test32_settings_page_back () {
+  const nested = navigationHost()
+  const pageBack = {
+    clicks: 0,
+    disabled: false,
+    click () { this.clicks += 1 },
+  }
+  const prior = nested.dialog.querySelector
+  nested.dialog.querySelector = (sel) => (sel === '[data-settings-back]' ? pageBack : prior(sel))
+  nested.world.settings = true
+  bind(nested.host)
+  const nestedHandle = installNavigationGestures(nested.ctx, flagsWith('backInApp'), nested.host)
+  act(nested.host)
+  await settle()
+  const nestedStep = goBack(nested.host)
+  assert.notEqual(nestedStep.exited, true, 'test 32 Back inside a settings page stays in the app')
+  assert.equal(pageBack.clicks, 1, 'test 32 that Back uses the page back control')
+  assert.equal(nested.dialog.clicks, 0, 'test 32 that Back does not close Settings')
+  nestedHandle.stop()
+
+  const home = navigationHost()
+  home.world.settings = true
+  bind(home.host)
+  const homeHandle = installNavigationGestures(home.ctx, flagsWith('backInApp'), home.host)
+  act(home.host)
+  await settle()
+  const homeStep = goBack(home.host)
+  assert.notEqual(homeStep.exited, true, 'test 32 Back from the settings list stays in the app')
+  assert.equal(home.dialog.clicks, 1, 'test 32 Back from the settings list closes Settings')
+  homeHandle.stop()
+}
+
 async function runGestureTests () {
   const only = SCENARIO_ONLY
   if (only) {
@@ -4955,6 +4987,7 @@ async function runGestureTests () {
       29: () => test29_listbox_not_overlay_static_and_picker(),
       30: () => test30_back_home_or_leave(),
       31: () => test31_toast_swipe_dismiss(),
+      32: () => test32_settings_page_back(),
     }
     const run = runners[only]
     assert.ok(typeof run === 'function', `unknown GESTURES_SCENARIO ${only}`)
@@ -5003,6 +5036,7 @@ async function runGestureTests () {
   test17_flag_off_one_at_a_time()
   await test30_back_home_or_leave()
   await test31_toast_swipe_dismiss()
+  await test32_settings_page_back()
   await test_edge_close_R_middle_and_anywhere_both_open()
   console.log('gestures: decisions, history and listeners — OK')
 }
