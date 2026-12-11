@@ -7,9 +7,22 @@
 - Pagination matches `/chats` (10 per page, `u:` pages, `w:` pick, `n:` page chip for `kind === 'workspaces'`).
 - A successful pick calls `sessionController.create({ workspaceId })` without `sessionId`, then `bind`. Re-pick when the bound session is already in that workspace's `sessionIds` is "already here" with no `create`.
 - Remembered `workspaceId` per Telegram chat lives in `mobile-access/telegram-chats` under `payload.workspaces` and is merged in `rememberChats` with `knownOf` / `readBindings`.
-- `/new` uses the workspace that contains the bound session's id in `sessionIds`; the remembered id is only a fallback when there is no binding or the session is not listed.
+- `/new` uses the workspace that contains the bound session's id in `sessionIds`; the remembered id is only a fallback when there is no binding or the session is not listed. The hidden team workspace is skipped on both, so `/new` calls `create({})`.
 - `session/workspace-attach-failed`: user message EN+RU, no `bind`, previous binding kept.
 - If the registry is missing, the bot answers that the list is unavailable (RU: «недоступно»).
+
+## Hidden team workspace
+
+- DS Bot's hide switch is read through `ctx.get('dsBotRoster').hiddenTeamWorkspace()`
+  when that service is mounted. No service, or a roster without the method, lists
+  every chat. A throw from the reader lists every chat and is warned.
+- `/chats` and `/archive` drop sessions in that workspace's `sessionIds`. The chat
+  this Telegram conversation is already bound to stays, so it can be left.
+- `/workspace` drops that workspace id. `/new` does not create inside it, including
+  when the bound session or the remembered id points there.
+- A press on a menu that was drawn before the switch, and that still names a
+  hidden chat or that workspace, is refused as a stale menu. It does not bind
+  or create.
 
 ## Mute notifications
 

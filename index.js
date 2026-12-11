@@ -3033,6 +3033,13 @@ export async function apply (ctx) {
       // the GUI must not keep mirroring into Telegram. Read when a message would
       // leave rather than cached, so a mute applies to the turn already running.
       readMuted: (sessionId) => mutedNow(sessionId),
+      // The same switch that hides the team workspace from Classic Agent mode.
+      // Absent on a Host without DS Bot, and then every chat stays listed.
+      readTeamHidden: () => {
+        const roster = ctx.get('dsBotRoster')
+        if (typeof roster?.hiddenTeamWorkspace !== 'function') return undefined
+        return roster.hiddenTeamWorkspace()
+      },
       // The archive is the Workspace registry's own set, the same one the Host's
       // step gate reads. It is read through the outer context because the
       // injected context names only the three services the bot cannot work

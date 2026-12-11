@@ -195,6 +195,10 @@ export class TelegramBot {
    *   mirrored, but a prompt this bot submitted is still answered: the operator
    *   is waiting in that chat, and that answer is a reply, not a notification.
    *   Read at the moment a message would leave, so a mute applies without a restart.
+   * @param options.readTeamHidden - the team workspace DS Bot is hiding from
+   *   Classic Agent mode, `{ workspaceId, sessionIds }`, or undefined when that
+   *   switch is off or this Host has no such roster. Read when a list is drawn.
+   *   A throw lists every chat: a broken answer must not empty the picker.
    * @param options.logger - host logger; every failure that costs a message is reported here.
    */
   constructor ({
@@ -204,6 +208,7 @@ export class TelegramBot {
     readArchive = () => undefined,
     readEcho = async () => false,
     readMuted = async () => false,
+    readTeamHidden = () => undefined,
     logger,
   }) {
     this.ctx = ctx
@@ -212,6 +217,7 @@ export class TelegramBot {
     this.readArchive = readArchive
     this.readEcho = readEcho
     this.readMuted = readMuted
+    this.readTeamHidden = readTeamHidden
     this.logger = logger
     this.bindings = new Map()
     this.chats = new Map()
@@ -611,7 +617,9 @@ export class TelegramBot {
     // appear as an unnamed "Chat" row and make the list read as more chats than
     // the window shows. The one this Telegram chat is bound to stays, because
     // `/new` followed by `/chats` must still show where the conversation is.
+    // The same exception keeps a bound team chat visible, so it can be left.
     const bound = this.bindings.get(chatId)
+    const hiddenIds = new Set(this.teamHidden()?.sessionIds ?? [])
     let items
     try {
       const answer = await this.ctx.sessionController.list({}, AbortSignal.timeout(READ_TIMEOUT_MS))
@@ -621,6 +629,7 @@ export class TelegramBot {
         .filter((item) => item.origin !== 'subagent')
         .filter((item) => item.blank !== true || String(item.sessionId) === bound)
         .filter((item) => archivedIds.has(String(item.sessionId)) === archived)
+        .filter((item) => !hiddenIds.has(String(item.sessionId)) || String(item.sessionId) === bound)
         .map((item) => ({ sessionId: item.sessionId, title: titleOf(item) }))
     } catch (cause) {
       await this.say(chatId, `${messages.sendFailed}: ${firstLine(cause)}`)
@@ -656,8 +665,10 @@ export class TelegramBot {
     let items
     try {
       const listed = registry.list()
+      const hiddenWorkspaceId = this.teamHidden()?.workspaceId
       items = Array.isArray(listed)
-        ? listed.filter((entry) => entry !== null && typeof entry === 'object' && typeof entry.id === 'string')
+        ? listed.filter((entry) => entry !== null && typeof entry === 'object' && typeof entry.id === 'string'
+          && entry.id !== hiddenWorkspaceId)
         : []
     } catch (cause) {
       await this.say(chatId, `${messages.sendFailed}: ${firstLine(cause)}`)
@@ -990,12 +1001,55 @@ export class TelegramBot {
   }
 
   /**
+   * The team workspace currently hidden from Classic Agent mode, if any.
+   *
+   * Read on every list. A missing roster and a throw both mean "hide nothing":
+   * the picker must not go empty because DS Bot could not be asked.
+   *
+   * @returns `{ workspaceId, sessionIds }`, or undefined.
+   */
+  teamHidden () {
+    let value
+    try {
+      value = this.readTeamHidden()
+    } catch (cause) {
+      this.warn(`could not read the hidden team workspace: ${firstLine(cause)}`)
+      return undefined
+    }
+    if (value === null || typeof value !== 'object') return undefined
+    if (typeof value.workspaceId !== 'string' || value.workspaceId === '') return undefined
+    const sessionIds = []
+    if (Array.isArray(value.sessionIds)) {
+      for (const id of value.sessionIds) {
+        if (typeof id === 'string' && id !== '') sessionIds.push(id)
+      }
+    }
+    return { workspaceId: value.workspaceId, sessionIds }
+  }
+
+  /** Whether this Session is one the hidden team workspace accounts for. */
+  teamChatHidden (sessionId) {
+    return this.teamHidden()?.sessionIds.includes(sessionId) === true
+  }
+
+  /** Whether this workspace is the one Classic Agent mode is hiding. */
+  teamWorkspaceHidden (workspaceId) {
+    const hidden = this.teamHidden()?.workspaceId
+    return typeof hidden === 'string' && hidden !== '' && workspaceId === hidden
+  }
+
+  /**
    * The workspace a `/new` should target from the bound Session or remembered id.
+   *
+   * A workspace the team hide covers is not a place to open another chat: that
+   * chat would vanish from `/chats` as soon as it was created.
    *
    * @param chatId - Telegram chat.
    * @returns a registry id, or undefined for `create({})`.
    */
   workspaceIdForNew (chatId) {
+    const hiddenId = this.teamHidden()?.workspaceId
+    const open = (id) => typeof id === 'string' && id !== '' && id !== hiddenId
     const registry = this.workspaceRegistry()
     const sessionId = this.bindings.get(chatId)
     if (registry !== undefined && sessionId !== undefined) {
@@ -1003,14 +1057,14 @@ export class TelegramBot {
         const listed = registry.list()
         if (Array.isArray(listed)) {
           const found = listed.find((entry) => Array.isArray(entry?.sessionIds) && entry.sessionIds.includes(sessionId))
-          if (found !== undefined && typeof found.id === 'string' && found.id !== '') return found.id
+          if (open(found?.id)) return found.id
         }
       } catch (cause) {
         this.warn(`could not read the workspace list for /new: ${firstLine(cause)}`)
       }
     }
     const remembered = this.workspaces.get(chatId)
-    if (remembered === undefined || registry === undefined) return undefined
+    if (!open(remembered) || registry === undefined) return undefined
     try {
       if (typeof registry.get === 'function') {
         const entry = registry.get(remembered)
@@ -2237,6 +2291,13 @@ export class TelegramBot {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }
+    // A list drawn before the hide switched on can still name a team chat.
+    // Binding to it would put the conversation back into the workspace the
+    // operator asked not to see. The chat already bound stays pressable.
+    if (this.teamChatHidden(picked.sessionId) && String(picked.sessionId) !== this.bindings.get(update.chatId)) {
+      await this.answerCall(callbackId, messages.menuStale)
+      return
+    }
     // A chat picked out of the archive is restored first: binding to an archived
     // Session would leave the chat in a state where every turn is refused.
     if (menu.archived === true && !(await this.unarchive(picked.sessionId))) {
@@ -2254,7 +2315,7 @@ export class TelegramBot {
   async pickWorkspace (callbackId, update, menuId, index, messages) {
     const menu = this.menus.get(menuId, update.chatId)
     const entry = menu?.kind === 'workspaces' ? menu.items[Number(index)] : undefined
-    if (entry === undefined || typeof entry.id !== 'string') {
+    if (entry === undefined || typeof entry.id !== 'string' || this.teamWorkspaceHidden(entry.id)) {
       await this.answerCall(callbackId, messages.menuStale)
       return
     }

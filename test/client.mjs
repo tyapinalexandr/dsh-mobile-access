@@ -918,6 +918,7 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   // The Telegram mirror reads the same record, or a muted chat would keep
   // copying its prompts and answers into the bound chat.
   assert.match(host, /readMuted: \(sessionId\) => mutedNow\(sessionId\)/, 'the bot runtime is given the mute reader')
+  assert.match(host, /readTeamHidden: \(\) => \{[\s\S]*hiddenTeamWorkspace\(\)/, 'the bot runtime is given the team-workspace hide')
   for (const key of ['mobile-access.bell-off', 'mobile-access.bell']) {
     assert.match(client, new RegExp(`key: "${key.replace('.', '\\.')}"`), `the icon key ${key} is registered`)
   }

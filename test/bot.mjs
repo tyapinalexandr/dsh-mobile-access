@@ -283,6 +283,7 @@ function makeWorld (options = {}) {
   const users = options.users ?? ['42']
   const echo = { on: options.echo === true }
   const muted = new Set(options.muted ?? [])
+  const teamHidden = { current: options.teamHidden }
   const bot = createTelegramBot({
     ctx,
     readToken: async () => options.token ?? TOKEN,
@@ -304,10 +305,16 @@ function makeWorld (options = {}) {
       if (options.mutedThrow === true) throw new Error('the mute list is unreadable')
       return muted.has(sessionId)
     },
+    // The team workspace DS Bot is hiding, read on every list. A scenario
+    // replaces `current` to prove the running bot follows the switch.
+    readTeamHidden: () => {
+      if (options.teamHiddenThrow === true) throw new Error('the team workspace is unreadable')
+      return teamHidden.current
+    },
     logger: ctx.logger,
   })
   const api = installBotApi({ fail: options.fail ?? {} })
-  return { bot, records, listeners, warnings, controller, uploads, questions, api, users, archive, echo, muted }
+  return { bot, records, listeners, warnings, controller, uploads, questions, api, users, archive, echo, muted, teamHidden }
 }
 
 /** One private text message, as Telegram delivers it. */
@@ -975,6 +982,95 @@ scenario('the blank chat this conversation is bound to stays in the list', async
   world.controller.sessions.find((session) => session.sessionId === bound).blank = false
   await world.bot.handle(readUpdate(message('42', '42', '/chats')))
   assert.equal(lastKeyboard(world.api).length, 2)
+})
+
+scenario('/chats hides the team workspace while DS Bot asks to hide it', async () => {
+  const world = makeWorld({
+    archived: ['bot-old'],
+    workspaces: [
+      { id: 'team', path: `${HOME}/workspace`, title: 'DS Bot', sessionIds: ['bot-live', 'bot-old'] },
+      { id: 'proj', path: `${HOME}/proj`, title: 'Project', sessionIds: ['s1'] },
+    ],
+    teamHidden: { workspaceId: 'team', sessionIds: ['bot-live', 'bot-old'] },
+  })
+  world.controller.sessions.push(
+    { sessionId: 'bot-live', origin: 'main', projections: { values: { title: 'Chief' } } },
+    { sessionId: 'bot-old', origin: 'main', projections: { values: { title: 'Old bot' } } },
+  )
+  world.bot.start()
+  await flush()
+
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const live = sentTexts(world.api).at(-1)
+  assert.match(live, /Alpha chat/)
+  assert.equal(/Chief/.test(live), false, 'a team chat stays out of /chats')
+  assert.equal(lastKeyboard(world.api).length, 1)
+
+  await world.bot.handle(readUpdate(message('42', '42', '/archive')))
+  const archived = sentTexts(world.api).at(-1)
+  assert.match(archived, /no archived chats/)
+  assert.equal(/Old bot/.test(archived), false, 'an archived team chat stays out of /archive')
+
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const workspaceText = sentTexts(world.api).at(-1)
+  assert.match(workspaceText, /Project/)
+  assert.equal(/DS Bot/.test(workspaceText), false, 'the team workspace is not offered')
+
+  // The bound team chat stays visible, and /new does not open another one there
+  // even when the remembered workspace is that same area.
+  world.bot.bindings.set('42', 'bot-live')
+  world.bot.workspaces.set('42', 'team')
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const boundList = sentTexts(world.api).at(-1)
+  assert.match(boundList, /Chief/)
+  assert.match(boundList, /Alpha chat/)
+  assert.match(boundList, /current/)
+  await world.bot.handle(readUpdate(message('42', '42', '/new')))
+  assert.equal('workspaceId' in world.controller.createCalls.at(-1), false)
+
+  // The switch is read again on the next list, so turning it off needs no restart.
+  world.teamHidden.current = undefined
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  assert.match(sentTexts(world.api).at(-1), /Chief/)
+})
+
+scenario('a team chat picked from a menu drawn before the hide is refused', async () => {
+  const world = makeWorld({
+    workspaces: [
+      { id: 'team', path: `${HOME}/workspace`, title: 'DS Bot', sessionIds: ['bot-live'] },
+    ],
+  })
+  world.controller.sessions.push(
+    { sessionId: 'bot-live', origin: 'main', projections: { values: { title: 'Chief' } } },
+  )
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  const chief = lastKeyboard(world.api).flat().find((button) => /Chief/.test(button.text))
+  assert.ok(chief, 'the chat is listed while the hide is off')
+  await world.bot.handle(readUpdate(message('42', '42', '/workspace')))
+  const workspaceButton = lastKeyboard(world.api).flat().find((button) => button.callback_data.startsWith('w:'))
+  world.teamHidden.current = { workspaceId: 'team', sessionIds: ['bot-live'] }
+  await world.bot.handle(readUpdate(press('42', '42', chief.callback_data)))
+  assert.equal(world.bot.bindings.get('42'), undefined, 'a hidden team chat is not bound')
+  assert.equal(
+    world.api.filter((call) => call.method === 'answerCallbackQuery').at(-1).params.text,
+    'This menu is out of date. Send the command again.',
+  )
+  await world.bot.handle(readUpdate(press('42', '42', workspaceButton.callback_data)))
+  assert.equal(world.controller.createCalls.length, 0, 'the hidden workspace is not opened')
+})
+
+scenario('an unreadable team hide lists every chat', async () => {
+  const world = makeWorld({ teamHiddenThrow: true })
+  world.controller.sessions.push(
+    { sessionId: 'bot-live', origin: 'main', projections: { values: { title: 'Chief' } } },
+  )
+  world.bot.start()
+  await flush()
+  await world.bot.handle(readUpdate(message('42', '42', '/chats')))
+  assert.match(sentTexts(world.api).at(-1), /Chief/)
+  assert.ok(world.warnings.some((line) => /hidden team workspace/.test(line)))
 })
 
 scenario('a failed restore leaves the chat where it was', async () => {

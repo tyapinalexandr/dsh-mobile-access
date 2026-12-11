@@ -681,6 +681,12 @@ text: what a turn needs first, then what describes it, then the lists and the
 help. `/restart` sits just before `/help` when it is present, and it is not one
 of those buttons.
 
+When DS Bot's **Hide team workspace** switch is on, `/chats` and `/archive`
+leave out the chats of that workspace, and `/workspace` leaves out the workspace
+itself. The chat this conversation is already bound to stays in the list. The
+switch is read each time a list is drawn; a Host that does not answer lists
+every chat.
+
 `/settings` stays one message and is edited in place, including after **Refresh**.
 The card is the chat title, `area:` and the directory, then one line
 `Name · window · effort · fast` (the window, the effort and `fast` only when
