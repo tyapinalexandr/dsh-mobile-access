@@ -2310,13 +2310,27 @@ export async function apply (ctx) {
     })
   }
 
+  // A reload disposes this fiber while a publication is still awaiting the
+  // Tailscale CLI. Reading the required service then throws, and an unhandled
+  // rejection is a fatal load failure. Treat a stopped fiber like a listener
+  // that has not bound yet.
+  const readWebServer = () => {
+    try {
+      return ctx.webServer
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('inactive context')) return undefined
+      throw error
+    }
+  }
+
   const settleTailnet = async () => {
-    const port = ctx.webServer.port
-    if (port === undefined) {
+    const server = readWebServer()
+    const port = server?.port
+    if (server === undefined || port === undefined) {
       // The listener has not bound yet; the poll publishes once it does.
       return view
     }
-    const target = `${targetOrigin(ctx.webServer.host)}:${String(port)}`
+    const target = `${targetOrigin(server.host)}:${String(port)}`
     if (publishedTarget === target && view.state === 'serving') return view
     const cli = resolveCli()
     let dns
@@ -2377,8 +2391,9 @@ export async function apply (ctx) {
    * the grant or the token is missing.
    */
   const settleLan = async () => {
-    const port = ctx.webServer.port
-    if (port === undefined) return lanView
+    const server = readWebServer()
+    const port = server?.port
+    if (server === undefined || port === undefined) return lanView
     const address = detectLanAddress()
     if (address === undefined) {
       // The network this link was built for is gone, or this machine never had
@@ -2396,7 +2411,7 @@ export async function apply (ctx) {
       await closeBridge()
       let created
       try {
-        created = await openBridge(address, upstreamHost(ctx.webServer.host), port)
+        created = await openBridge(address, upstreamHost(server.host), port)
       } catch (cause) {
         return markFailed(lanView, cause)
       }
@@ -4953,7 +4968,9 @@ export async function apply (ctx) {
     let stopped = false
     const tick = () => {
       if (stopped) return
-      if (ctx.webServer.port === undefined) {
+      const server = readWebServer()
+      if (server === undefined) return
+      if (server.port === undefined) {
         // No listen event exists on the web server: poll until it binds.
         timer = setTimeout(tick, POLL_INTERVAL_MS)
         timer.unref?.()
@@ -5013,6 +5030,15 @@ export async function apply (ctx) {
         const retrying = wantsFast('tailnet', view.state) || wantsFast('lan', lanView.state)
         timer = setTimeout(tick, retrying ? RETRY_INTERVAL_MS : HEALTH_INTERVAL_MS)
         timer.unref?.()
+      }).catch((error) => {
+        if (stopped) return
+        if (error instanceof Error && error.message.includes('inactive context')) return
+        const message = error instanceof Error ? error.message : String(error)
+        try {
+          ctx.logger.warn(`mobile access: publication failed: ${message}`)
+        } catch {
+          // The fiber may already be gone; the failure must not become fatal.
+        }
       })
     }
     tick()
