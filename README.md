@@ -1020,6 +1020,16 @@ network gets its Wi-Fi link back without pressing **Try again**.
   warns, removes the row and keeps the rest of its work running; "add
   workspace" is then left without a browser. Removing the `disabled: true` and
   `directory-picker-browse-surface` rows restores the shipped behaviour.
+- While this bundle is enabled, the patch also disables the shipped
+  `remote-connection` row. Settings lists every section a plugin registers and
+  has no separate hide switch, so **Remote connection** leaves the nav only
+  when that plugin is unloaded. The Desktop window already omitted the item; a
+  phone and any other browser showed it beside this bundle's own section.
+  Unloading the row also stops its QR login, pairing approval, and admission of
+  browser cookies it has already issued. This bundle publishes its own links
+  and does not call that plugin. The `connection` transport row stays
+  untouched. Removing the `remote-connection` `disabled: true` row restores
+  the shipped section.
 - The tokenized link is only valid for this app process. Restarting the app
   publishes a fresh handler and a fresh token.
 - Changing the `connection` row's config (for example while another plugin is

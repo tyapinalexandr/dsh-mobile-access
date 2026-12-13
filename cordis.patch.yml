@@ -10,6 +10,9 @@
 # and confirms with `webserver/authorize` that the grant took effect before it
 # publishes anything.
 
+# A later row disables the shipped `remote-connection` settings plugin. That
+# row is not the `connection` transport named above.
+
 - insert:
     - id: mobile-access
       name: '@local/dsh-mobile-access'
@@ -44,3 +47,22 @@
 - insert:
     - id: directory-picker-browse-surface
       name: '@deepseek-ai/dsh-client-ui-directory-picker-browse'
+
+# Drop the shipped Remote connection entry from Settings.
+#
+# Settings lists every `settings.section` registration and has no hide flag.
+# The section's own client already returns before registering when the page is
+# the Desktop window (`dshDesktop` in globalThis), so the nav item only appears
+# in a browser: the phone, and any other tab this bundle is for. Replacing
+# `settings.remoteConnection.content` keeps the nav entry. A second registration
+# with the same id either throws at the same priority or adds another row,
+# because the shell reads the whole ledger, not the shadowing winner.
+#
+# Disabling the row is what removes the item. The row's package is
+# `@deepseek-ai/dsh-client-remote-connection`, Host and Client together, so QR
+# login, pairing approval, and admission of cookies that plugin already issued
+# stop for as long as this bundle is enabled. This bundle does not call it:
+# its links come from `trustedHosts` and `webserver/entry-url`. Deleting this
+# row restores the shipped section. It does not touch the `connection` row.
+- id: remote-connection
+  disabled: true
