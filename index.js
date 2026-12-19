@@ -5070,7 +5070,9 @@ export async function apply (ctx) {
  *
  * The bundle patch disables the shipped `directory-picker-auto` row; the backend
  * that takes its place is mounted here, for the reason given at
- * {@link PICKER_PACKAGE}. The surface half is a patch row and needs no help.
+ * {@link PICKER_PACKAGE}. The browse dialog stays registered by the client row
+ * in the patch, and this bundle's browser half occupies the directory-flow holes
+ * that the disabled adaptive row no longer fills.
  *
  * At boot the replaced row is disabled before this plugin activates, so the
  * first attempt succeeds. On a live recomposition the outgoing backend may still

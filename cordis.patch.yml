@@ -27,10 +27,13 @@
 # `__DSH_DIRECTORY_PICKER__` bridge, which only exists inside the Desktop window.
 # A phone then saw an interaction that could never finish.
 #
-# The seam carries one `ctx.directoryPicker` service, so only one face can be
-# mounted. The browse face serves every client over RPC (`directoryPicker/list`
-# and `directoryPicker/createDirectory`) and needs no host display, so pinning
-# it makes "add workspace" work on the phone and in any browser tab. The cost is
+# The seam carries one `ctx.directoryPicker` service, so only one backend can be
+# mounted. The browse backend serves every client over RPC (`directoryPicker/list`
+# and `directoryPicker/createDirectory`) and needs no host display. Disabling the
+# adaptive row also unloads its browser half, which is what occupies the three
+# directory-flow holes; without an occupant "Add workspace" is not rendered.
+# The browse client row below keeps the in-app dialog registered, and this
+# bundle's own client half occupies the holes with that dialog. The cost is
 # that the Desktop window also gets the in-app directory browser instead of the
 # native Finder dialog. Deleting this row and the surface below restores the
 # shipped behaviour.

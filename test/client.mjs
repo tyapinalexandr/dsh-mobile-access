@@ -927,6 +927,16 @@ for (const [line, word] of probeChain.matchAll(/(?<![\w.])(?:state|probed) === "
   // bundle declaring `contextMenus` without the package mounts against nothing.
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
   assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-context-menu'), 'the menu package is declared')
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-workspace'), 'the workspace holes are declared')
+  assert.ok(manifest.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-directory-picker-browse'), 'the browse dialog package is declared')
+  assert.match(client, /directory\.browser\.web/, 'add workspace opens the in-app directory browser')
+  for (const hole of [
+    'conversation.hero.workspace.directoryFlow',
+    'sidebar.workspaces.directoryFlow',
+    'workspace.picker.directoryFlow',
+  ]) {
+    assert.ok(client.includes(hole), `the client occupies ${hole}`)
+  }
   assert.ok(manifest.files.includes('mute.js'), 'the published bundle carries the mute record module')
 
   // The row marker: the trailing cell of a muted chat, drawn from the same list.

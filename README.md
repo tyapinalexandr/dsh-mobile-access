@@ -1009,7 +1009,10 @@ network gets its Wi-Fi link back without pressing **Try again**.
   disabled row has finished stopping. A patch row cannot do that: a patch cannot
   wait, and a removed row gives up `directoryPicker` a few turns later, so the
   backend arriving in its place is refused with
-  `service "directoryPicker" has been registered at …`. Auto resolves the picker
+  `service "directoryPicker" has been registered at …`. Disabling the adaptive
+  row also unloads its browser half, and that half is what occupies the three
+  directory-flow holes; an empty hole hides "Add workspace". This bundle's own
+  browser half occupies those holes and opens the in-app dialog. Auto resolves the picker
   once at boot from the bind host and `connection.allowsRemoteAuthorities`; at
   that moment the trusted-host list is still empty, so it always mounted the
   native face, whose dialog lives in the Desktop window and can never finish on

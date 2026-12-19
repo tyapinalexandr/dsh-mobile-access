@@ -213,8 +213,40 @@ for (const name of [
   'shell.overlay',
   'sidebar.session.row.trailing',
   'contextMenu.icon',
+  'conversation.hero.workspace.directoryFlow',
+  'sidebar.workspaces.directoryFlow',
+  'workspace.picker.directoryFlow',
 ]) {
   assert.ok(slotInjects.includes(name), `the page mounts into ${name}`)
+}
+
+// Add workspace is rendered only while these holes have an occupant. The
+// occupant must forward the hole conversation to the browse factory; a hole
+// filled with a component that draws nothing would show the button and then
+// open no dialog.
+for (const name of [
+  'conversation.hero.workspace.directoryFlow',
+  'sidebar.workspaces.directoryFlow',
+  'workspace.picker.directoryFlow',
+]) {
+  const flow = slots.find((entry) => entry.options.name === name)
+  assert.ok(flow !== undefined, `${name} is occupied`)
+  const calls = []
+  const rendered = flow.component({
+    open: true,
+    busy: false,
+    onPicked: () => {},
+    onCancel: () => {},
+    onError: () => {},
+    renderFactorySlot: (factory, owner, options) => {
+      calls.push({ factory, owner, options })
+      return { factory, owner }
+    },
+  })
+  assert.equal(calls.length, 1, `${name} renders one directory dialog`)
+  assert.equal(calls[0].factory, 'directory.browser.web', `${name} uses the in-app browser`)
+  assert.equal(calls[0].owner.open, true, `${name} forwards the open request`)
+  assert.equal(rendered.factory, 'directory.browser.web')
 }
 
 // The two menu contributions: the chat's and the workspace's. Both resolve to

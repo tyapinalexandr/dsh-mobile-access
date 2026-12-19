@@ -5221,6 +5221,36 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 		}
 
 		/**
+		 * Directory-flow holes `ui-workspace` leaves empty until a picker occupies them.
+		 *
+		 * The adaptive `directory-picker` row is disabled so a phone gets the in-app
+		 * browser instead of the Desktop chooser. That row's browser half is also what
+		 * fills these holes; with it gone, "Add workspace" is not rendered at all.
+		 * The browse factory stays registered by the web-app roster. This occupant
+		 * only forwards the hole's conversation to that factory.
+		 */
+		const DIRECTORY_FLOW_HOLES = [
+			"conversation.hero.workspace.directoryFlow",
+			"sidebar.workspaces.directoryFlow",
+			"workspace.picker.directoryFlow",
+		];
+
+		/**
+		 * Show the in-app directory browser for one add-workspace request.
+		 * @param props - the hole owner conversation and the framework factory renderer.
+		 */
+		function BrowseDirectoryFlow(props) {
+			if (typeof props.renderFactorySlot !== "function") return null;
+			return props.renderFactorySlot("directory.browser.web", {
+				open: props.open,
+				busy: props.busy,
+				onPicked: props.onPicked,
+				onCancel: props.onCancel,
+				onError: props.onError,
+			}, { fallback: null });
+		}
+
+		/**
 		 * Services this browser module registers into.
 		 *
 		 * `layout` is the shell's own controller: it owns the phone drawer, so the edge
@@ -5259,6 +5289,13 @@ textarea.ma_input{resize:vertical;min-height:64px;font-family:ui-monospace,SFMon
 			ctx.effect(() => {
 				ensureStyles();
 			}, "mobile-access: stylesheet");
+
+			// Add workspace is hidden while these holes are empty. Disabling the
+			// adaptive picker removes its occupant, so this bundle puts the browse
+			// dialog back on every add-workspace entry, including the phone.
+			for (const name of DIRECTORY_FLOW_HOLES) {
+				ctx.slots.inject(name, () => ctx.slots.register({ name }, BrowseDirectoryFlow));
+			}
 
 			// The phone's drawer is the shell's, but nothing in the shell opens it by
 			// gesture: below 768 px the sidebar is a modal panel behind a mask, and a
