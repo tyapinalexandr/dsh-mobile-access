@@ -500,6 +500,16 @@ const INSTALL_ASSETS = new Set([
   '/apple-touch-icon.png',
   '/favicon.svg',
   '/favicon-dark.svg',
+  // DS Bot's branding replaces the manifest link and the icons in the index
+  // with its own files under /ds-bot/. They are install metadata the browser
+  // fetches without credentials just like the root-level ones, so the public
+  // gate must let them through as well.
+  '/ds-bot/manifest.webmanifest',
+  '/ds-bot/icon.svg',
+  '/ds-bot/icon-192.png',
+  '/ds-bot/icon-512.png',
+  '/ds-bot/icon-maskable-512.png',
+  '/ds-bot/apple-touch-icon.png',
 ])
 
 /** Path of the install manifest this plugin answers itself. */

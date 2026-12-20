@@ -67,7 +67,8 @@ tailnet 处理程序（`tailscale serve --https=8443 off`）。其他端口上�
 - 其余一切——API 调用、模块、上传、websocket——在请求带上已签名的会话 Cookie 之前，一律以 `401` 拒绝。
 
 一个例外：浏览器在提出把页面安装为应用之前需要的文件——`manifest.webmanifest`，以及 `icon-192.png`、
-`icon-512.png`、`icon-maskable-512.png`、`apple-touch-icon.png` 图标和两枚 favicon。
+`icon-512.png`、`icon-maskable-512.png`、`apple-touch-icon.png` 图标和两枚 favicon。若安装了 DS-Bot，
+它的品牌化会把索引指向 `/ds-bot/` 下自己的清单和图标，这六个文件同样放行。
 Chrome 获取这些文件时不带 Cookie，清单上的 `401` 会取消安装。它们对每个访客都相同，也不携带数据，因此匿名应答；地址列表仍然适用，而
 `/` 和 `/mobile` 仍然需要会话。
 

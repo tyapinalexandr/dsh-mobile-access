@@ -98,9 +98,11 @@ answered by the gate below before any handler sees it:
 
 One exception: the files a browser needs before it will offer to install the
 page as an app — `manifest.webmanifest`, the `icon-192.png`, `icon-512.png`,
-`icon-maskable-512.png`, `apple-touch-icon.png` icons and both favicons. Chrome
-fetches those without the cookie, and a `401` on the manifest cancelled the
-install. They are identical for every visitor and carry no data, so they answer
+`icon-maskable-512.png`, `apple-touch-icon.png` icons and both favicons. When
+DS-Bot is installed, its branding points the index at its own manifest and
+icons under `/ds-bot/`, and those six files are exempted too. Chrome fetches
+them without the cookie, and a `401` on the manifest cancelled the install.
+They are identical for every visitor and carry no data, so they answer
 anonymously; the address list still applies, and `/` and `/mobile` still need a
 session.
 

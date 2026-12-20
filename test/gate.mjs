@@ -771,6 +771,13 @@ if (SIGN_IN) {
     '/apple-touch-icon.png',
     '/favicon.svg',
     '/favicon-dark.svg',
+    // DS Bot's branding points the index at these instead of the root files.
+    '/ds-bot/manifest.webmanifest',
+    '/ds-bot/icon.svg',
+    '/ds-bot/icon-192.png',
+    '/ds-bot/icon-512.png',
+    '/ds-bot/icon-maskable-512.png',
+    '/ds-bot/apple-touch-icon.png',
   ]
   for (const path of assets) {
     const { response, reached } = await drive({
